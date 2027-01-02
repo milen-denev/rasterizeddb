@@ -46,8 +46,19 @@ enum Phase {
     Stable,
 }
 
+/// Who a member is: what its client calls itself, where it connects from and
+/// the role it logged in as.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Client<'a> {
+    pub id: &'a str,
+    pub host: &'a str,
+    pub user: &'a str,
+}
+
 struct Member {
     client_id: String,
+    host: String,
+    user: String,
     session_timeout: Duration,
     rebalance_timeout: Duration,
     protocols: Vec<(String, Vec<u8>)>,
@@ -90,6 +101,27 @@ pub struct Joined {
     pub member_id: String,
     /// The members' ids and metadata, for the leader only.
     pub members: Vec<(String, Vec<u8>)>,
+}
+
+/// What DescribeGroups and ListGroups say of a group.
+#[derive(Clone, Debug, Default)]
+pub struct Description {
+    /// Kafka's name of the state.
+    pub state: &'static str,
+    pub protocol_type: String,
+    /// Empty while a round is in progress.
+    pub protocol: String,
+    pub members: Vec<MemberDescription>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct MemberDescription {
+    pub id: String,
+    pub client_id: String,
+    pub host: String,
+    pub user: String,
+    pub metadata: Vec<u8>,
+    pub assignment: Vec<u8>,
 }
 
 impl Joined {
@@ -137,7 +169,7 @@ impl Group {
     pub async fn join(
         &self,
         member_id: &str,
-        client_id: &str,
+        client: Client<'_>,
         session_timeout: Duration,
         rebalance_timeout: Duration,
         protocol_type: &str,
@@ -154,7 +186,7 @@ impl Group {
                 return Joined::error(INCONSISTENT_GROUP_PROTOCOL, member_id);
             }
             let id = if member_id.is_empty() {
-                let id = format!("{}-{}-{}", if client_id.is_empty() { "member" } else { client_id }, st.next_id, now_tag());
+                let id = format!("{}-{}-{}", if client.id.is_empty() { "member" } else { client.id }, st.next_id, now_tag());
                 st.next_id += 1;
                 if require_known_id {
                     // KIP-394: the client rejoins with this id.
@@ -171,7 +203,9 @@ impl Group {
             st.protocol_type = protocol_type.to_string();
             let fresh = !st.members.contains_key(&id);
             let m = st.members.entry(id.clone()).or_insert_with(|| Member {
-                client_id: client_id.to_string(),
+                client_id: client.id.to_string(),
+                host: client.host.to_string(),
+                user: client.user.to_string(),
                 session_timeout,
                 rebalance_timeout,
                 protocols: Vec::new(),
@@ -385,9 +419,37 @@ impl Group {
         }
     }
 
-    /// `(member, client id)` of every member, for logs and listings.
-    pub fn members(&self) -> Vec<(String, String)> {
-        self.state.lock().members.iter().map(|(k, m)| (k.clone(), m.client_id.clone())).collect()
+    pub fn describe(&self) -> Description {
+        let st = self.state.lock();
+        let settled = st.phase == Phase::Stable;
+        Description {
+            state: match st.phase {
+                Phase::Empty => "Empty",
+                Phase::Joining => "PreparingRebalance",
+                Phase::Syncing => "CompletingRebalance",
+                Phase::Stable => "Stable",
+            },
+            protocol_type: st.protocol_type.clone(),
+            protocol: if settled { st.protocol.clone() } else { String::new() },
+            members: st
+                .members
+                .iter()
+                .map(|(id, m)| MemberDescription {
+                    id: id.clone(),
+                    client_id: m.client_id.clone(),
+                    host: m.host.clone(),
+                    user: m.user.clone(),
+                    // As Kafka: what a member asked for and got is told once
+                    // the round is over.
+                    metadata: if settled {
+                        m.protocols.iter().find(|(p, _)| *p == st.protocol).map(|(_, d)| d.clone()).unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    },
+                    assignment: if settled { st.assignments.get(id).cloned().unwrap_or_default() } else { Vec::new() },
+                })
+                .collect(),
+        }
     }
 }
 
@@ -408,6 +470,22 @@ impl Groups {
 
     pub fn existing(&self, id: &str) -> Option<Arc<Group>> {
         self.groups.lock().get(id).cloned()
+    }
+
+    /// Every group that has members.
+    pub fn active(&self) -> Vec<Arc<Group>> {
+        self.groups.lock().values().filter(|g| !g.state.lock().members.is_empty()).cloned().collect()
+    }
+
+    /// Forgets a group without members; `false`, and it stays, while it has
+    /// any.
+    pub fn forget(&self, id: &str) -> bool {
+        let mut groups = self.groups.lock();
+        if groups.get(id).is_some_and(|g| !g.state.lock().members.is_empty()) {
+            return false;
+        }
+        groups.remove(id);
+        true
     }
 
     /// Once a second: session expiry.

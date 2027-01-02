@@ -348,6 +348,9 @@ impl Rewriter<'_> {
                     left_hint.extend(facts(&right, *i).iter().filter_map(|e| across(e, &rkeys, &lkeys, 0, 0)));
                 }
                 let there = |k: &BE| BE::new(K::IsNull(Box::new(k.clone()), true), Ty::Bool);
+                if k.is_const() && o.is_const() {
+                    continue;
+                }
                 if matches!(kind, JoinKind::Inner | JoinKind::Semi) {
                     left_hint.push(there(k));
                 }

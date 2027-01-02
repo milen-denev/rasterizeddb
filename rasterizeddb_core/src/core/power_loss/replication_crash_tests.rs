@@ -291,10 +291,11 @@ async fn a_peer_cut_anywhere_has_applied_each_transaction_once() {
 }
 
 /// A schema change applied from a peer, cut anywhere. A schema change makes
-/// itself durable over several syncs and is not undone by an abort, so a cut
-/// can leave the table there and its position not. The origin then offers
-/// the record again, and it must be taken: refused as already existing, the
-/// stream stalled until someone stepped in.
+/// itself durable over several syncs, so a cut can come with the table there
+/// and its position not: the next open drops it, as one of a block that did
+/// not commit, and the record is taken when the origin offers it again. Left
+/// there, it was refused as already existing, and the stream stalled until
+/// someone stepped in.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_schema_change_cut_anywhere_is_taken_when_it_is_offered_again() {
     let seeds = env_count("RDB_POWER_LOSS_SEEDS", 5, 1024);
@@ -336,7 +337,7 @@ async fn a_schema_change_cut_anywhere_is_taken_when_it_is_offered_again() {
     let img_dir = base.path().join("image");
     let img = img_dir.join("db");
     let mut problems = Vec::new();
-    let (mut stalls, mut lost, mut images) = (0usize, 0usize, 0usize);
+    let (mut again, mut lost, mut images) = (0usize, 0usize, 0usize);
     for point in &points {
         for seed in 0..seeds {
             point.write_image(seed, &img_dir);
@@ -353,8 +354,9 @@ async fn a_schema_change_cut_anywhere_is_taken_when_it_is_offered_again() {
             for seq in 1..=2u64 {
                 let there = db.has_table(&format!("made_{seq}"));
                 if there && position < seq {
-                    stalls += 1;
+                    problems.push(format!("{label}: made_{seq} is there and the position is {position}"));
                 }
+                again += usize::from(position < seq);
                 if !there && position >= seq {
                     lost += 1;
                     problems.push(format!("{label}: the position is {position} and made_{seq} is not there"));
@@ -379,19 +381,17 @@ async fn a_schema_change_cut_anywhere_is_taken_when_it_is_offered_again() {
             let _ = std::fs::remove_dir_all(&img_dir);
         }
     }
-    eprintln!("schema-change cuts: {images} images, {stalls} had the table ahead of its position, {lost} the position ahead of the table");
-    assert!(stalls > 0, "no cut left a table ahead of its position: the test shows nothing");
+    eprintln!("schema-change cuts: {images} images, {again} records to be sent again, {lost} positions ahead of the table");
+    assert!(again > 0, "no cut came before a position: the test shows nothing");
     assert!(problems.is_empty(), "{} problem(s):\n{}", problems.len(), problems.join("\n"));
 }
 
-/// A record that mixes a schema change with row writes, cut anywhere. It is
-/// tied to its transaction like any record of rows, and has no in-flight
-/// mark. What must hold is that a cut never leaves a silent difference: the
-/// position is never ahead of the table or its row, the row is never there
-/// twice, and when the origin offers the stream again each record is either
-/// applied whole or refused where anyone can see it.
+/// A record that mixes a schema change with row writes, cut anywhere. Both
+/// are undone with its transaction, so the table, its row and the position
+/// are there together or not at all, and when the origin offers the stream
+/// again each record is applied, once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_mixed_block_cut_anywhere_is_applied_whole_or_visibly_refused() {
+async fn a_mixed_block_cut_anywhere_is_applied_whole() {
     let seeds = env_count("RDB_POWER_LOSS_SEEDS", 5, 1024);
     let base = tempfile::tempdir().unwrap();
     let rec_dir = base.path().join("rec");
@@ -438,7 +438,7 @@ async fn a_mixed_block_cut_anywhere_is_applied_whole_or_visibly_refused() {
     let img_dir = base.path().join("image");
     let img = img_dir.join("db");
     let mut problems = Vec::new();
-    let (mut ahead, mut stalls, mut images) = (0usize, 0usize, 0usize);
+    let (mut again, mut images) = (0usize, 0usize);
     for point in &points {
         for seed in 0..seeds {
             point.write_image(seed, &img_dir);
@@ -455,8 +455,9 @@ async fn a_mixed_block_cut_anywhere_is_applied_whole_or_visibly_refused() {
             for seq in 1..=2u64 {
                 let there = db.has_table(&format!("mixed_{seq}"));
                 if there && position < seq {
-                    ahead += 1;
+                    problems.push(format!("{label}: mixed_{seq} is there and the position is {position}"));
                 }
+                again += usize::from(position < seq);
                 if position >= seq {
                     if !there {
                         problems.push(format!("{label}: the position is {position} and mixed_{seq} is not there"));
@@ -471,26 +472,8 @@ async fn a_mixed_block_cut_anywhere_is_applied_whole_or_visibly_refused() {
             // The origin sends its stream again from this node's position.
             let outcomes = crate::replication::server::apply_batch(&db, &db.replication, vec![mixed(1), mixed(2)], 1).await;
             let after = db.replication.applied().high_water(1);
-            let mut refused = false;
-            for outcome in &outcomes {
-                if outcome.status.is_settled() {
-                    continue;
-                }
-                refused = true;
-                // A refusal is a stop anyone can see, as long as the
-                // position stays behind it and says so.
-                if after >= outcome.seq {
-                    problems.push(format!(
-                        "{label}: {}:{} came back {} and the position is {after}",
-                        outcome.origin, outcome.seq, outcome.status
-                    ));
-                }
-                if outcome.message.is_empty() {
-                    problems.push(format!("{label}: {}:{} was refused without a reason", outcome.origin, outcome.seq));
-                }
-            }
-            if refused {
-                stalls += 1;
+            for outcome in outcomes.iter().filter(|outcome| !outcome.status.is_settled()) {
+                problems.push(format!("{label}: {}:{} came back {} ({})", outcome.origin, outcome.seq, outcome.status, outcome.message));
             }
             for seq in 1..=after.min(2) {
                 match rows(&db, seq).await {
@@ -498,14 +481,14 @@ async fn a_mixed_block_cut_anywhere_is_applied_whole_or_visibly_refused() {
                     other => problems.push(format!("{label}: mixed_{seq} holds {other:?} rows with the position at {after}")),
                 }
             }
-            if !refused && after != 2 {
-                problems.push(format!("{label}: nothing was refused and the position ends at {after}"));
+            if after != 2 {
+                problems.push(format!("{label}: the position ends at {after}"));
             }
             close(&img, db);
             let _ = std::fs::remove_dir_all(&img_dir);
         }
     }
-    eprintln!("mixed-block cuts: {images} images, {ahead} had the table ahead of its position, {stalls} stalled when the stream was sent again");
-    assert!(images > 0, "no image was examined");
+    eprintln!("mixed-block cuts: {images} images, {again} records to be sent again");
+    assert!(again > 0, "no cut came before a position: the test shows nothing");
     assert!(problems.is_empty(), "{} problem(s):\n{}", problems.len(), problems.join("\n"));
 }

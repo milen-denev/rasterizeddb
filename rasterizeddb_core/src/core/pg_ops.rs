@@ -150,7 +150,7 @@ impl PgOp {
                     | DbType::TSRANGE
                     | DbType::TSTZRANGE
                     | DbType::DATERANGE
-            ),
+            ) || (matches!(self, PgOp::Overlaps) && matches!(db_type, DbType::INET | DbType::CIDR)),
         }
     }
 }
@@ -193,6 +193,10 @@ pub fn evaluate(
         PgOp::NetContainedByOrEq => inet_relation(left, right, false, true),
         PgOp::NetContains => inet_relation(right, left, false, false),
         PgOp::NetContainsOrEq => inet_relation(right, left, false, true),
+        // Two networks have an address in common when one holds the other.
+        PgOp::Overlaps if matches!(left_type, DbType::INET | DbType::CIDR) => {
+            Some(inet_relation(left, right, false, true)? || inet_relation(right, left, false, true)?)
+        }
         PgOp::TextMatch => Some(text_match(left, right)),
         PgOp::KeyExists | PgOp::KeyExistsAny | PgOp::KeyExistsAll => {
             let _ = (left_type, right_type);
@@ -306,13 +310,16 @@ fn structural(
             _ => return None,
         }),
         DbType::ARRAY => {
-            let outer = crate::core::value_codec::format_array(left)?;
-            let inner = crate::core::value_codec::format_array(right)?;
-            let outer = array_elements(&outer);
-            let inner = array_elements(&inner);
+            // By what `=` compares an element by, and a NULL one is equal to
+            // nothing, a NULL included.
+            let (outer, inner) = pg_types::array_element_keys(left, right)?;
+            let held = |e: &Option<Vec<u8>>| {
+                crate::core::cancel::must_turn(outer.len() * 8);
+                e.is_some() && outer.contains(e)
+            };
             Some(match op {
-                PgOp::Contains => inner.iter().all(|e| outer.contains(e)),
-                PgOp::Overlaps => inner.iter().any(|e| outer.contains(e)),
+                PgOp::Contains => inner.iter().all(held),
+                PgOp::Overlaps => inner.iter().any(held),
                 _ => return None,
             })
         }
@@ -325,7 +332,18 @@ fn structural(
                 if op != PgOp::Contains {
                     return None;
                 }
-                let key = element_key_of(&element, right_type, right)?;
+                // A number that says its own scale may have more places than a
+                // key keeps.
+                if element == DbType::DECIMAL
+                    && *right_type == DbType::DECIMAL
+                    && crate::core::value_codec::is_numeric_cell_with_scale(right)
+                {
+                    return pg_types::numrange_contains_cell(left, right);
+                }
+                // A `tsrange`'s element is a `timestamp`, whose text drops an
+                // offset.
+                let as_text = if *t == DbType::TSRANGE { DbType::TIMESTAMP } else { element.clone() };
+                let key = element_key_of(&element, &as_text, right_type, right)?;
                 return pg_types::range_contains_key(t, left, key);
             }
             let (lo_a, hi_a, lo_inc_a, hi_inc_a) = match pg_types::range_bounds_key(t, left) {
@@ -394,12 +412,15 @@ fn is_geometry(db_type: &DbType) -> bool {
 ///
 /// So the operand is decoded here as what it is, and only then lifted onto the
 /// element's scale.
-fn element_key_of(element: &DbType, actual: &DbType, bytes: &[u8]) -> Option<i128> {
-    // Text is re-parsed at the element's own type, which yields a bound-shaped
-    // value and so goes through the bound reader.
+///
+/// `as_text` is the type the element's text is read by.
+fn element_key_of(element: &DbType, as_text: &DbType, actual: &DbType, bytes: &[u8]) -> Option<i128> {
+    // Text is read as a bound's is, so the bound reader takes it. Encoded as a
+    // column's value, a timestamp was in the other byte order and counted from
+    // 1970, and `r @> '…'::timestamp` compared another number.
     if matches!(actual, DbType::STRING) {
         let text = std::str::from_utf8(bytes).ok()?;
-        let encoded = crate::core::value_codec::encode_literal(element, text)?;
+        let encoded = pg_types::encode_range_element(as_text, text)?;
         return pg_types::range_element_key(element, &encoded);
     }
 
@@ -412,6 +433,10 @@ fn element_key_of(element: &DbType, actual: &DbType, bytes: &[u8]) -> Option<i12
         DbType::U16 => u16::from_le_bytes(bytes.get(0..2)?.try_into().ok()?) as i128,
         DbType::U32 => u32::from_le_bytes(bytes.get(0..4)?.try_into().ok()?) as i128,
         DbType::U64 => u64::from_le_bytes(bytes.get(0..8)?.try_into().ok()?) as i128,
+        // A number of a `numrange` alone; one that says its own scale is
+        // brought to the bounds'.
+        DbType::DECIMAL if *element != DbType::DECIMAL => return None,
+        DbType::DECIMAL if bytes.len() == 17 => crate::core::value_codec::decimal_at_engine_scale(bytes)?,
         DbType::DECIMAL => i128::from_le_bytes(bytes.get(0..16)?.try_into().ok()?),
         DbType::DATETIME => i64::from_le_bytes(bytes.get(0..8)?.try_into().ok()?) as i128,
         // `DATE` is one of the types stored in PostgreSQL's own layout, so its
@@ -434,7 +459,8 @@ fn element_key_of(element: &DbType, actual: &DbType, bytes: &[u8]) -> Option<i12
             if !matches!(actual, DbType::DATETIME) {
                 return None;
             }
-            raw - crate::core::value_codec::PG_EPOCH_OFFSET_US as i128
+            // (An infinity is the end of the range on both.)
+            i64::try_from(raw).map_or(raw, |us| i128::from(crate::core::value_codec::timestamp_wire_us(us)))
         }
         DbType::DATE => {
             if !matches!(actual, DbType::DATE) {
@@ -561,35 +587,6 @@ fn text_match(text: &[u8], query: &[u8]) -> bool {
     };
     let ts = |t| crate::core::text_search::to_tsvector("english", t);
     crate::core::text_search::matches(&ts(text), &crate::core::text_search::plainto_tsquery("english", query))
-}
-
-/// The elements of an array's text form, `{a,b,"c d"}`.
-fn array_elements(text: &str) -> Vec<String> {
-    let trimmed = text.trim();
-    let body = trimmed
-        .strip_prefix('{')
-        .and_then(|t| t.strip_suffix('}'))
-        .unwrap_or(trimmed);
-    let mut out = Vec::new();
-    let mut current = String::new();
-    let mut in_quotes = false;
-    let mut chars = body.chars().peekable();
-    while let Some(c) = chars.next() {
-        match c {
-            '"' => in_quotes = !in_quotes,
-            '\\' if in_quotes => {
-                if let Some(next) = chars.next() {
-                    current.push(next);
-                }
-            }
-            ',' if !in_quotes => out.push(std::mem::take(&mut current)),
-            _ => current.push(c),
-        }
-    }
-    if !current.is_empty() || !out.is_empty() {
-        out.push(current);
-    }
-    out.into_iter().map(|e| e.trim().to_string()).collect()
 }
 
 #[cfg(test)]
@@ -1095,6 +1092,29 @@ mod tests {
         }
     }
 
+    /// An element that comes as text, its cast dropped by the WHERE's lexer.
+    #[test]
+    fn a_range_contains_an_element_written_as_text() {
+        let holds = |t: DbType, range: &str, element: &str| {
+            let range = pg_types::parse_range(&t, range).unwrap();
+            evaluate(PgOp::Contains, &t, &range, &DbType::STRING, element.as_bytes())
+        };
+        let hours = "[2026-07-01 10:00,2026-07-01 12:00)";
+        for (element, expected) in
+            [("2026-07-01 10:00", true), ("2026-07-01 11:00", true), ("2026-07-01 12:00", false), ("2026-07-01 09:59", false)]
+        {
+            assert_eq!(holds(DbType::TSRANGE, hours, element), Some(expected), "tsrange {element}");
+            assert_eq!(holds(DbType::TSTZRANGE, hours, element), Some(expected), "tstzrange {element}");
+        }
+        // A `timestamp` drops the offset, a `timestamptz` applies it.
+        assert_eq!(holds(DbType::TSRANGE, hours, "2026-07-01 11:00+05"), Some(true));
+        assert_eq!(holds(DbType::TSTZRANGE, hours, "2026-07-01 11:00+05"), Some(false));
+        assert_eq!(holds(DbType::DATERANGE, "[2026-07-01,2026-07-03)", "2026-07-02"), Some(true));
+        assert_eq!(holds(DbType::DATERANGE, "[2026-07-01,2026-07-03)", "2026-07-03"), Some(false));
+        assert_eq!(holds(DbType::NUMRANGE, "[1.5,2.5)", "2.25"), Some(true));
+        assert_eq!(holds(DbType::INT4RANGE, "[1,5)", "5"), Some(false));
+    }
+
     #[test]
     fn two_ranges_overlap_when_they_share_a_value() {
         let a = pg_types::parse_range(&DbType::INT4RANGE, "[50,150)").unwrap();
@@ -1227,6 +1247,49 @@ mod tests {
             ),
             Some(false)
         );
+    }
+
+    /// Elements are compared as `=` compares them, whatever their text, and a
+    /// NULL one equals nothing.
+    #[test]
+    fn an_arrays_elements_are_compared_by_value() {
+        let array = |text: &str, oid: i32| crate::core::value_codec::parse_array_literal_as(text, oid).unwrap();
+        let ask = |op: PgOp, a: &[u8], b: &[u8]| evaluate(op, &DbType::ARRAY, a, &DbType::ARRAY, b);
+        let numbers = array("{1.0,2}", 1700);
+        // The literal's elements have no type of their own (25, text).
+        assert_eq!(ask(PgOp::Contains, &numbers, &array("{1}", 25)), Some(true));
+        assert_eq!(ask(PgOp::ContainedBy, &numbers, &array("{2.0,1,7}", 25)), Some(true));
+        assert_eq!(ask(PgOp::Overlaps, &numbers, &array("{9,2.00}", 1700)), Some(true));
+        assert_eq!(ask(PgOp::Overlaps, &numbers, &array("{1.1}", 1700)), Some(false));
+        assert_eq!(ask(PgOp::Contains, &array("{-0}", 701), &array("{0}", 701)), Some(true));
+        assert_eq!(ask(PgOp::Contains, &array("{t}", 16), &array("{true}", 25)), Some(true));
+        // A literal's elements are read as the other side's type.
+        for (stored, oid, literal, held) in [
+            ("{t}", 16, "{yes}", true),
+            ("{t}", 16, "{1}", true),
+            ("{t}", 16, "{on}", true),
+            ("{f}", 16, "{off}", true),
+            ("{f}", 16, "{on}", false),
+            ("{1}", 23, "{01}", true),
+            ("{1}", 23, "{+1}", true),
+            ("{1}", 23, "{x}", false),
+            ("{2024-01-01}", 1082, "{2024-1-1}", true),
+            ("{550e8400-e29b-41d4-a716-446655440000}", 2950, "{550E8400-E29B-41D4-A716-446655440000}", true),
+            ("{10}", 1700, "{1e1}", true),
+            ("{10}", 1700, "{+10}", true),
+            ("{-0.5}", 1700, "{-5e-1}", true),
+            ("{10}", 1700, "{1e2}", false),
+        ] {
+            assert_eq!(ask(PgOp::Contains, &array(stored, oid), &array(literal, 25)), Some(held), "{stored} @> {literal}");
+            assert_eq!(ask(PgOp::Overlaps, &array(literal, 25), &array(stored, oid)), Some(held), "{literal} && {stored}");
+        }
+        // Text stays text.
+        assert_eq!(ask(PgOp::Contains, &array("{1.0}", 25), &array("{1}", 25)), Some(false));
+        let null = array("{NULL,a}", 25);
+        assert_eq!(ask(PgOp::Contains, &null, &array("{NULL}", 25)), Some(false));
+        assert_eq!(ask(PgOp::Overlaps, &null, &array("{NULL}", 25)), Some(false));
+        assert_eq!(ask(PgOp::Contains, &null, &array("{a}", 25)), Some(true));
+        assert_eq!(ask(PgOp::Contains, &null, &array("{}", 25)), Some(true));
     }
 
     #[test]

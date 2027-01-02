@@ -94,20 +94,48 @@ fn count_prefix(prefix: &str) -> Option<&str> {
     Some(&trimmed[..trimmed.len() - 4])
 }
 
+/// The column list a derived table's alias may have, `rest` being what
+/// follows the alias (`x(a, b)`): its names as written, none without one, and
+/// what stands behind it. A count reads no column, so it passes the list by.
+pub(crate) fn past_column_list(rest: &str) -> (Vec<&str>, &str) {
+    let rest = rest.trim_start();
+    if !rest.starts_with('(') {
+        return (Vec::new(), rest);
+    }
+    let Some(close) = crate::core::sql_scan::matching_close(rest, 0) else { return (Vec::new(), rest) };
+    let names: Vec<&str> = crate::core::sql_scan::split_top_level(&rest[1..close], b',').into_iter().map(str::trim).collect();
+    if names.is_empty() || !names.iter().all(|name| crate::core::rql::table_column_lists::plain_name(name)) {
+        return (Vec::new(), rest);
+    }
+    (names, rest[close + 1..].trim_start())
+}
+
+/// Whether what follows the alias is a column list at most.
+fn nothing_follows(rest: &str) -> bool {
+    matches!(past_column_list(rest).1.trim_end(), "" | ";")
+}
+
+/// Whether `inner` is `SELECT * FROM t …` over a relation known to have
+/// `names` columns or more.
+fn has_columns(inner: &str, names: usize, columns_of: &dyn Fn(&str) -> Option<Vec<String>>) -> bool {
+    let (toks, _) = lock_set::tokens_spanned(inner);
+    toks.get(1) == Some(&Tok::Punct('*'))
+        && toks.get(2).is_some_and(|t| lock_set::is_kw(t, "FROM"))
+        && from_item(&toks, 3, columns_of).and_then(|((_, columns), _)| columns).is_some_and(|columns| columns.len() >= names)
+}
+
 /// Whether `sql` is `SELECT count(*) [AS name] FROM (…) alias` and nothing
 /// more, the derived table being the text at `start..end`: what its rows
 /// hold is not read, only how many there are.
 pub(crate) fn counts_all_of(sql: &str, start: usize, end: usize) -> bool {
-    let after = sql[end..].trim();
-    (after.is_empty() || after == ";") && count_prefix(&sql[..start]).is_some()
+    nothing_follows(&sql[end..]) && count_prefix(&sql[..start]).is_some()
 }
 
 /// The statement as a count of the derived table's FROM and WHERE, when it
 /// is that shape and the rewrite keeps its answer; `None` otherwise.
 pub fn rewrite(sql: &str) -> Option<String> {
     let (start, end, inner, _alias) = crate::core::rql::cte::next_derived_table(sql)?;
-    let after = sql[end..].trim();
-    if !(after.is_empty() || after == ";") {
+    if !nothing_follows(&sql[end..]) {
         return None;
     }
     let head = count_prefix(&sql[..start])?;
@@ -151,10 +179,15 @@ pub fn rewrite(sql: &str) -> Option<String> {
 /// statement counted rows where PostgreSQL reports 42703. Left as written,
 /// the derived table is run and reports it: `Err` is then the column, as
 /// PostgreSQL's message names it. `columns_of` gives a relation's columns,
-/// `None` for one it does not know.
+/// `None` for one it does not know. Nor where the alias names columns the
+/// FROM is not known to have: the derived table is run, and its rows tell.
 pub(crate) fn rewrite_known(sql: &str, columns_of: &dyn Fn(&str) -> Option<Vec<String>>) -> Option<Result<String, String>> {
     let counted = rewrite(sql)?;
-    let (_, _, inner, _) = crate::core::rql::cte::next_derived_table(sql)?;
+    let (_, end, inner, _) = crate::core::rql::cte::next_derived_table(sql)?;
+    let (names, _) = past_column_list(&sql[end..]);
+    if !names.is_empty() && !has_columns(&inner, names.len(), columns_of) {
+        return None;
+    }
     Some(match unknown_column(&inner, columns_of) {
         Some(column) => Err(column),
         None => Ok(counted),
@@ -306,7 +339,7 @@ pub(crate) fn read_count_from(sql: &str, start: usize, relation: &str) -> Option
 
 #[cfg(test)]
 mod tests {
-    use super::{rewrite, rewrite_known, unknown_column_error};
+    use super::{counts_all_of, rewrite, rewrite_known, unknown_column_error};
 
     #[test]
     fn a_list_naming_a_column_that_is_not_there_is_left_to_report_it() {
@@ -360,6 +393,27 @@ mod tests {
             Some(r#"SELECT COUNT(*) AS num_items FROM "r" WHERE "r"."d" = 'a(b'"#)
         );
         assert_eq!(rewrite("select count(1) from (select a, 1 from t join u on t.x = u.x) s;").as_deref(), Some("select count(1) from t join u on t.x = u.x"));
+    }
+
+    /// Breaks when a list after the alias stops the count: over a `*` the
+    /// statement then runs with the list and is a syntax error.
+    #[test]
+    fn a_column_list_after_the_alias_is_passed() {
+        let columns_of = |name: &str| (name == "t").then(|| vec!["id".to_string(), "p".to_string()]);
+        for alias in ["x(a)", "x (a)", "AS x(a, b);", "AS \"x\"(\"a b\")", "\"my x\" ( a )"] {
+            let sql = format!("SELECT count(*) FROM (SELECT * FROM t WHERE id > 1) {alias}");
+            assert_eq!(rewrite_known(&sql, &columns_of), Some(Ok("SELECT count(*) FROM t WHERE id > 1".to_string())), "{sql}");
+        }
+        // Left to its rows: more names than columns, or columns not known.
+        for (inner, alias) in [("t", "x(a, b, c)"), ("u", "x(a)"), ("generate_series(1, 3)", "x(a)")] {
+            let sql = format!("SELECT count(*) FROM (SELECT * FROM {inner}) {alias}");
+            assert_eq!(rewrite_known(&sql, &columns_of), None, "{sql}");
+            let (start, end, ..) = crate::core::rql::cte::next_derived_table(&sql).expect("a derived table");
+            assert!(counts_all_of(&sql, start, end), "{sql}");
+        }
+        for rest in ["x(a) WHERE a > 1", "x(a), t", "x(a b)", "x()", "x(1)"] {
+            assert_eq!(rewrite(&format!("SELECT count(*) FROM (SELECT * FROM t) {rest}")), None, "{rest}");
+        }
     }
 
     #[test]

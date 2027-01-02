@@ -27,7 +27,7 @@ impl Tok {
     }
 }
 
-const SYMS: &[&str] = &["!~*", "!~", "~*", "~", "[", "]", "<<=", ">>=", "<<", ">>", "<>", "!=", "<=", ">=", "||", "::", "(", ")", ",", ".", ";", "*", "+", "-", "/", "%", "=", "<", ">"];
+const SYMS: &[&str] = &["!~*", "!~", "~*", "~", "[", "]", "<<=", ">>=", "<<", ">>", "<>", "!=", "<=", ">=", "||", "::", "(", ")", ",", ".", ";", "*", "+", "-", "/", "%", "=", "<", ">", "&", "|", "#"];
 
 pub fn lex(sql: &str) -> Result<Vec<Tok>, String> {
     let b = sql.as_bytes();
@@ -40,9 +40,7 @@ pub fn lex(sql: &str) -> Result<Vec<Tok>, String> {
             continue;
         }
         if c == b'-' && b.get(i + 1) == Some(&b'-') {
-            while i < b.len() && b[i] != b'\n' {
-                i += 1;
-            }
+            i = crate::core::sql_scan::line_comment_end(b, i);
             continue;
         }
         if c == b'/' && b.get(i + 1) == Some(&b'*') {

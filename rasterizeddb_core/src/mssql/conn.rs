@@ -15,29 +15,74 @@
 use std::collections::HashMap;
 use std::io;
 use std::sync::Arc as StdArc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use rclite::Arc;
 use tokio::io::AsyncWriteExt;
 
 use crate::core::database::Database;
+use crate::pgwire::held_wire::HeldWire;
 use crate::core::rql::routine_rights::FrontEnd;
 use crate::pgwire::proxied::{
     BridgeOptions, Frame, OpenRefused, PgBridge, PgField, PgNotice, ProxiedLogin, data_row_cells,
     parse_row_description, tag_count,
 };
+use crate::pgwire::left_tables::{Later, MadeTables, end_session};
 use crate::sqlcompat::{Tok, Token, find_top, ident_sql, kw, split_commas};
 
+use super::catalog::{self, Extras};
+use super::cursors;
 use super::lex;
+use super::plan;
 use super::routines::{self, ProcDef};
 use super::tds::{self, ColType, Column, Message, ParamValue, Reader, TdsStream, Wire};
-use super::translate::{self, Env, Forward, Kind, NumberType, ParamSlot, Stmt, TsqlError, Value, held, number_type};
+use super::translate::{self, Env, Forward, Kind, ParamSlot, Stmt, TsqlError, Value};
 use super::{MsAuth, MsTls, Shared};
 
 const SERVER_NAME: &str = "rasterizeddb";
 const TOO_MANY_CONNECTIONS: &str =
     "Could not connect because the maximum number of user connections has already been reached.";
 const STATEMENT_SAVEPOINT: &str = "rdb_tds_statement";
+/// How often a write to a CTE that met another session's write is run again
+/// inside a transaction (`Session::forward_whole`).
+const CTE_WRITE_REPLAYS: usize = 8;
+
+/// The levels a recursive CTE fills with no `MAXRECURSION`: the anchor's and
+/// 100 more.
+const DEFAULT_LEVELS: u32 = 101;
+
+/// T-SQL's SET options that are accepted and change nothing here. Any name
+/// not known at all is error 195 (`Session::set_option`).
+const WITHOUT_EFFECT: &[&str] = &[
+    "ANSI_DEFAULTS",
+    "ANSI_NULLS",
+    "ANSI_NULL_DFLT_OFF",
+    "ANSI_NULL_DFLT_ON",
+    "ANSI_PADDING",
+    "ANSI_WARNINGS",
+    "ARITHABORT",
+    "ARITHIGNORE",
+    "CONCAT_NULL_YIELDS_NULL",
+    "CURSOR_CLOSE_ON_COMMIT",
+    "DATEFORMAT",
+    "DEADLOCK_PRIORITY",
+    "DISABLE_DEF_CNST_CHK",
+    "FIPS_FLAGGER",
+    "FORCEPLAN",
+    "IDENTITY_INSERT",
+    "NO_BROWSETABLE",
+    "NUMERIC_ROUNDABORT",
+    "OFFSETS",
+    "QUERY_GOVERNOR_COST_LIMIT",
+    "QUOTED_IDENTIFIER",
+    "REMOTE_PROC_TRANSACTIONS",
+    "RESULT_SET_CACHING",
+    "SHOWPLAN_ALL",
+    "SHOWPLAN_TEXT",
+    "SHOWPLAN_XML",
+    "STATISTICS",
+    "TEXTSIZE",
+];
 
 /// Whether a batch's errors end it as SQL Server's do (`BatchEnd`), and a
 /// batch that writes runs as one unit (`BatchUnit`) so that a compile error
@@ -79,9 +124,12 @@ enum BatchEnd {
 /// table the batch only ALTERs is compiled as it was, so not deferred).
 fn batch_end(e: &TsqlError, stmt: &Stmt, created: &[String]) -> BatchEnd {
     match e.number {
-        102 | 156 | 170 | 195 | 402 | 4121 => BatchEnd::Compile,
+        102 | 156 | 170 | 191 | 195 | 310 | 402 | 4121 => BatchEnd::Compile,
         207 if !stmt_names_any(stmt, created) => BatchEnd::Compile,
         207 | 208 => BatchEnd::Stop,
+        // A `WAITFOR` whose time is none (class 15): a batch with one is
+        // never run as a unit, so what it did before stays.
+        148 => BatchEnd::Stop,
         // 2714: an object of that name exists (rasterizeddb-ed's b32 against
         // SQL Server 2022: a CREATE TABLE ends the batch and the client's
         // transaction as a conversion error does).
@@ -187,8 +235,8 @@ struct Var {
     ansi: bool,
     /// The declared type, for converting assigned values.
     numeric: bool,
-    /// The type of numbers it was declared, if one.
-    number: Option<NumberType>,
+    /// The type as declared (`translate::type_tokens`).
+    declared: StdArc<[Token]>,
 }
 
 /// The parameters of an `sp_executesql` (or prepared) statement.
@@ -207,6 +255,106 @@ struct NameCache {
     columns: HashMap<String, Option<String>>,
     /// A constraint's or index's spelling, by the engine's name for it.
     objects: HashMap<String, String>,
+    /// The relation each table oid of a RowDescription stands for.
+    tables: HashMap<u32, String>,
+}
+
+/// A name as the engine keeps it: a space and punctuation in a quoted
+/// identifier are stand-ins there (`sql_scan::stored_identifier`), where the
+/// recorded names hold the bytes themselves.
+fn engine_key(name: &str) -> std::borrow::Cow<'_, str> {
+    crate::core::sql_scan::stored_identifier(name)
+}
+
+/// The engine type a column of `Forward::ticks` comes in: a COUNT(DISTINCT
+/// …)'s bigint, a catalogue view's integer, or the text of a time.
+fn tick_carrier(ty: &str) -> u32 {
+    match ty {
+        "int" => 20,
+        "tinyint" | "smallint" => 23,
+        _ => 25,
+    }
+}
+
+/// `at` as `YYYY-MM-DD HH:MM:SS.mmm`, UTC.
+fn utc_text(at: std::time::SystemTime) -> String {
+    let since = at.duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    let (days, rest) = (since.as_secs() / 86_400, since.as_secs() % 86_400);
+    // The civil date of a day count, in 400-year eras from March.
+    let z = days as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let day = z.rem_euclid(146_097);
+    let year = (day - day / 1460 + day / 36_524 - day / 146_096) / 365;
+    let of_year = day - (365 * year + year / 4 - year / 100);
+    let m = (5 * of_year + 2) / 153;
+    let month = if m < 10 { m + 3 } else { m - 9 };
+    format!(
+        "{:04}-{month:02}-{:02} {:02}:{:02}:{:02}.{:03}",
+        year + era * 400 + i64::from(month <= 2),
+        of_year - (153 * m + 2) / 5 + 1,
+        rest / 3600,
+        rest / 60 % 60,
+        rest % 60,
+        since.subsec_millis()
+    )
+}
+
+/// What a batch over the catalogue needs read (`Session::read_extras`), by
+/// the words in its text.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Wants {
+    any: bool,
+    views: bool,
+    columns: bool,
+    roles: bool,
+    sessions: bool,
+    comments: bool,
+    rows: bool,
+    sequences: bool,
+}
+
+impl Wants {
+    /// `lower`: the batch, in lower case. An ordinary batch has none of the
+    /// first words and is asked no more.
+    fn of(lower: &str) -> Wants {
+        let has = |words: &[&str]| words.iter().any(|w| lower.contains(w));
+        // A word that begins `prefix`, but for those `not` of the catalogue.
+        // One too many costs a read; one missed leaves the catalogue
+        // short, so the exceptions are listed and not the readers.
+        let word = |prefix: &str, not: &dyn Fn(&str) -> bool| {
+            let part = |c: char| c.is_ascii_alphanumeric() || c == '_';
+            lower.match_indices(prefix).any(|(at, _)| {
+                let rest = &lower[at..];
+                let end = rest.find(|c: char| !part(c)).unwrap_or(rest.len());
+                !lower[..at].ends_with(part) && !not(&rest[..end])
+            })
+        };
+        // `sys` and the old `sysobjects`; not `SYSDATETIME()` or a column
+        // `system_id`.
+        let reads = has(&["object_", "information_schema", "col_name", "ident_", "extendedprop", "xp_"])
+            || word("sys", &|w: &str| {
+                w.contains('_') || matches!(w, "sysdatetime" | "sysutcdatetime" | "sysdatetimeoffset" | "sysname" | "system")
+            })
+            || word("sp_", &|w: &str| matches!(w, "sp_executesql" | "sp_getapplock" | "sp_releaseapplock"));
+        if !reads {
+            return Wants::default();
+        }
+        Wants {
+            any: true,
+            views: true,
+            columns: has(&["columns", "col_name", "sp_help"]),
+            roles: has(&["principals", "role_members", "permissions", "sql_logins"]),
+            sessions: has(&["dm_exec_", "sysprocesses", "sp_who"]),
+            comments: has(&["extended"]),
+            rows: has(&["partition", "sysindexes", "sp_spaceused"]),
+            sequences: has(&["identity_columns", "ident_"]),
+        }
+    }
+}
+
+/// A name of the engine's as a person reads it: its spaces and dots.
+fn plain_name(name: &str) -> String {
+    lex::decode_dots(&crate::core::sql_scan::shown_spaces(name)).into_owned()
 }
 
 /// `translate::NAMES_TABLE`'s `rel` for databases' names, in the default
@@ -215,45 +363,119 @@ const DATABASES_REL: &str = "#databases";
 
 const NAMES_TTL: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// How long a read of the recorded names may wait for another session's
+/// lock on their table.
+const NAMES_WAIT: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// The seconds since midnight `text` names, as `WAITFOR` reads a time:
+/// `hh:mm[:ss[.mmm]]`, SQL Server's `hh:mm:ss:mmm`, `AM` or `PM` after it.
+/// `dated`: a date may stand before it, and is not read.
+fn time_of_day(text: &str, dated: bool) -> Option<f64> {
+    let mut text = text.trim();
+    if dated && let Some((date, time)) = text.split_once([' ', 'T']) && date.contains('-') {
+        text = time.trim();
+    }
+    let lower = text.to_ascii_lowercase();
+    let (clock, half) = match (lower.strip_suffix("am"), lower.strip_suffix("pm")) {
+        (Some(t), _) => (t.trim_end(), Some(0)),
+        (_, Some(t)) => (t.trim_end(), Some(12)),
+        _ => (lower.as_str(), None),
+    };
+    let number = |digits: &str, most: usize| -> Option<u32> {
+        let plain = (1..=most).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit());
+        plain.then(|| digits.parse().ok()).flatten()
+    };
+    let (clock, fraction) = match clock.split_once('.') {
+        Some((c, f)) => (c, number(f, 7)? as f64 / 10f64.powi(f.len() as i32)),
+        None => (clock, 0.0),
+    };
+    let parts: Vec<&str> = clock.split(':').collect();
+    let (hours, minutes, seconds, thousandths) = match parts[..] {
+        [h, m] if fraction == 0.0 => (h, m, "0", "0"),
+        [h, m, s] => (h, m, s, "0"),
+        [h, m, s, ms] if fraction == 0.0 => (h, m, s, ms),
+        _ => return None,
+    };
+    let mut hours = number(hours, 2)?;
+    if let Some(half) = half {
+        if !(1..=12).contains(&hours) {
+            return None;
+        }
+        hours = hours % 12 + half;
+    }
+    let (minutes, seconds, thousandths) = (number(minutes, 2)?, number(seconds, 2)?, number(thousandths, 3)?);
+    (hours < 24 && minutes < 60 && seconds < 60)
+        .then(|| (hours * 3600 + minutes * 60 + seconds) as f64 + fraction + thousandths as f64 / 1000.0)
+}
+
+/// A line of a definition as `sp_helptext` answers it: in rows of at most
+/// 255 UTF-16 units, the width of its column.
+fn text_rows(line: &str) -> Vec<String> {
+    let (mut rows, mut row, mut units) = (Vec::new(), String::new(), 0);
+    for c in line.chars() {
+        if units + c.len_utf16() > 255 {
+            rows.push(std::mem::take(&mut row));
+            units = 0;
+        }
+        units += c.len_utf16();
+        row.push(c);
+    }
+    rows.push(row);
+    rows
+}
+
+/// The line of `text` (from 1) that byte `at` is on.
+fn line_at(text: &str, at: usize) -> i32 {
+    1 + text.as_bytes()[..at.min(text.len())].iter().filter(|b| **b == b'\n').count() as i32
+}
+
 impl NameCache {
     /// A result column's name as declared: an all-lower-case name the
     /// engine reports (`SELECT *`, a plain column) shown with the spelling
-    /// every relation declared it with; any other name as it is.
-    fn column_shown(&self, name: &str) -> String {
+    /// every relation declared it with; any other name as it is. The
+    /// spelling of the column's own table first (`table`, its oid): two
+    /// tables may declare `CkCol` and `ckcol`.
+    fn column_shown(&self, name: &str, table: u32) -> String {
         if name.bytes().any(|b| b.is_ascii_uppercase()) {
             return name.to_string();
         }
-        match self.columns.get(name) {
+        let key = engine_key(name);
+        if let Some(relation) = self.tables.get(&table).and_then(|r| self.relations.get(r))
+            && let Some(shown) = relation.get(key.as_ref())
+        {
+            return shown.clone();
+        }
+        match self.columns.get(key.as_ref()) {
             Some(Some(shown)) => shown.clone(),
             _ => name.to_string(),
         }
     }
 
     fn shown(&self, relation: &str, column: &str) -> Option<String> {
-        self.relations.get(relation)?.get(column).cloned()
+        self.relations.get(engine_key(relation).as_ref())?.get(engine_key(column).as_ref()).cloned()
     }
 
     /// A relation, constraint or column name an engine message quotes, as
     /// declared: its dots real ones (`lex::NAME_DOT`).
     fn table_shown(&self, relation: &str) -> String {
-        self.shown(relation, "").unwrap_or_else(|| lex::decode_dots(relation).into_owned())
+        self.shown(relation, "").unwrap_or_else(|| plain_name(relation))
     }
 
     fn object_shown(&self, name: &str) -> String {
-        self.objects.get(name).cloned().unwrap_or_else(|| lex::decode_dots(name).into_owned())
+        self.objects.get(engine_key(name).as_ref()).cloned().unwrap_or_else(|| plain_name(name))
     }
 
     fn column_of(&self, relation: &str, column: &str) -> String {
-        self.shown(relation, column).unwrap_or_else(|| lex::decode_dots(column).into_owned())
+        self.shown(relation, column).unwrap_or_else(|| plain_name(column))
     }
 }
 
 /// A declared parameter: its name (without @), whether it is a string, the
-/// engine type sent for it (0: inferred), and whether it is a number.
-/// A parameter: name, string, engine oid, numeric, and single-byte text
-/// (`varchar`, as SqlClient's AnsiString declares it; sent as BIGVARCHAR),
-/// and the type of numbers it is declared, if one.
-type Decl = (String, bool, u32, bool, bool, Option<NumberType>);
+/// engine type sent for it (0: inferred, or a number's, [`number_oid`]),
+/// whether it is single-byte text (`varchar`, as SqlClient's AnsiString
+/// declares it; sent as BIGVARCHAR), and its type as declared
+/// (`translate::type_tokens`).
+type Decl = (String, bool, u32, bool, StdArc<[Token]>);
 
 struct ParamCtx {
     /// (name without @, string type, engine type)
@@ -266,7 +488,7 @@ struct ParamCtx {
 /// A prepared handle's statement.
 #[derive(Clone)]
 struct Prepared {
-    sql: String,
+    sql: StdArc<str>,
     decls: Vec<Decl>,
     /// Its place among what the session keeps, where that is counted.
     _kept: Option<StdArc<crate::core::kept::Kept>>,
@@ -298,6 +520,13 @@ struct CursorRows {
     rows: Vec<Vec<Option<String>>>,
     /// -1 before the first row, `rows.len()` after the last.
     pos: i64,
+}
+
+/// A cursor of `sp_cursoropen`. Its rows outlive the request that read them:
+/// they count in what its database's sessions keep, where that is counted.
+struct ApiCursor {
+    cursor: cursors::ServerCursor,
+    _kept: Option<crate::core::kept::Kept>,
 }
 
 /// An argument of EXEC: its parameter name if named, its value (`None` for
@@ -385,9 +614,9 @@ struct Session {
     cursors: HashMap<String, Cursor>,
     fetch_status: i32,
     temp_seq: u64,
-    /// `#tables` made at batch level: they last until the connection is
-    /// reset or closed.
-    session_temps: Vec<String>,
+    /// The tables that hold `#tables` and table variables. What no scope
+    /// drops lasts until the connection is reset or closed.
+    made: MadeTables,
     /// The database's procedures (name, definition), read when a batch
     /// looks at the catalogue.
     routine_cache: Option<Vec<(String, String)>>,
@@ -399,13 +628,35 @@ struct Session {
     /// SET FMTONLY ON: queries answer their columns and no rows; nothing
     /// else runs.
     fmtonly: bool,
+    /// SET SHOWPLAN_XML, _ALL or _TEXT ON: a batch answers its plan and
+    /// does not run.
+    plan: plan::PlanMode,
+    /// SET NOEXEC ON: a batch is read and not run, up to its SET NOEXEC OFF.
+    noexec: bool,
+    /// SET PARSEONLY ON: a batch's syntax is checked and nothing runs.
+    parseonly: bool,
+    /// SET ROWCOUNT: the most rows a statement answers or writes.
+    rowcount_limit: Option<u64>,
+    /// [`Self::rowcount_limit`] over the query being forwarded.
+    row_limit: Option<u64>,
+    /// What the batch asks of the catalogue besides the tables, as read for
+    /// it (`read_extras`); `extras_stale` once a statement of it may have
+    /// changed that.
+    extras: Extras,
+    extras_wants: Wants,
+    extras_stale: bool,
+    /// SET CONTEXT_INFO: 128 bytes, or none set.
+    context_info: Option<Vec<u8>>,
+    /// The client's address (`ip:port`), for CONNECTIONPROPERTY.
+    peer: String,
+    /// The cursors the client opened by sp_cursoropen, by their handle.
+    server_cursors: HashMap<i32, ApiCursor>,
+    /// Where in its text the statement being run starts (`line_at`).
+    statement_at: usize,
     /// The table an `INSERT BULK` named, which the next bulk load fills.
     bulk_target: Option<String>,
     /// This connection, as the owner of its `sp_getapplock` locks.
     conn_id: u64,
-    /// Whether each `$n` of the statement being forwarded is declared a
-    /// number (`inline_params` writes those bare, everything else quoted).
-    bound_numbers: Vec<bool>,
     /// The declared spellings of tables and columns (`translate::NAMES_TABLE`).
     names: NameCache,
     /// The statement being forwarded's explicit aliases
@@ -419,12 +670,21 @@ struct Session {
     /// The statement being forwarded's verb (`INSERT`, `UPDATE`, …), as a
     /// constraint violation's message names it ([`Session::engine_error`]).
     verb: &'static str,
+    /// The levels the statement translated last may recurse
+    /// (`translate::recursion_levels`), or SQL Server's default: what the
+    /// engine's session is told before it runs ([`Session::limit_recursion`]).
+    recursion_levels: AtomicU32,
+    /// Those of the MERGE under way, for the statements it is run as.
+    merge_levels: Option<u32>,
     /// The current database's name as CREATE DATABASE declared it
     /// (`Shared::database_names`); empty until read.
     database_shown: String,
     /// The database the login named, as it named it: a pooled connection's
     /// reset goes back to it, as SQL Server's does after a `USE`.
     login_shown: String,
+    /// Ends the connection: `KILL`, and `pg_terminate_backend` of its
+    /// session.
+    end: StdArc<crate::pgwire::proxied::ClientEnd>,
 }
 
 impl Drop for Session {
@@ -450,7 +710,12 @@ pub(crate) async fn serve_connection(
         }
     };
     #[cfg(not(unix))]
-    let watch = None;
+    let watch = {
+        use std::os::windows::io::AsSocket;
+        match &base {
+            tds::Base::Tcp(s) => crate::pgwire::proxied::peer_watch_of(s.as_socket()),
+        }
+    };
     let mut wire = Wire::new(TdsStream::Plain(tds::Shim::new(base, Vec::new())));
     let deadline = crate::core::arrivals::login_time(shared.config.limits.handshake_timeout);
     let login = crate::core::arrivals::FROM
@@ -539,15 +804,28 @@ pub(crate) async fn serve_connection(
         cursors: HashMap::new(),
         fetch_status: -1,
         temp_seq: 0,
-        session_temps: Vec::new(),
+        made: MadeTables::default(),
         routine_cache: None,
         rpc_outputs: Vec::new(),
         temp_prefix: crate::sqlcompat::temp_table_prefix("tds", conn_id),
         fmtonly: false,
+        plan: plan::PlanMode::Off,
+        noexec: false,
+        parseonly: false,
+        rowcount_limit: None,
+        row_limit: None,
+        extras: Extras::default(),
+        extras_wants: Wants::default(),
+        extras_stale: false,
+        context_info: None,
+        peer: peer.clone(),
+        server_cursors: HashMap::new(),
+        statement_at: 0,
         bulk_target: None,
+        recursion_levels: AtomicU32::new(DEFAULT_LEVELS),
+        merge_levels: None,
         conn_id,
         login_shown,
-        bound_numbers: Vec::new(),
         names: NameCache::default(),
         aliases: Vec::new(),
         ticks: Vec::new(),
@@ -557,6 +835,7 @@ pub(crate) async fn serve_connection(
         recovery: login_packet.recovery.is_some(),
         state_told: (true, 0),
         state_seq: 0,
+        end: Default::default(),
     };
     // A client reconnecting a connection that broke (a server restart under
     // a pool) says what its session was: the options are set again here.
@@ -571,6 +850,7 @@ pub(crate) async fn serve_connection(
     };
     match session.open(&database).await {
         Ok(()) => {
+            crate::pgwire::left_tables::claim(&session.login.user, || session.later());
             let out = session.wire.reply();
             tds::env_change_text(out, 1, &shown, "master");
             tds::message(
@@ -608,13 +888,21 @@ pub(crate) async fn serve_connection(
             return Ok(());
         }
     }
-    let result = session.request_loop().await;
+    let end = session.end.clone();
+    let result = tokio::select! {
+        biased;
+        done = session.request_loop() => done,
+        // Ended, and still waiting for a client that does not read.
+        _ = end.overdue() => Ok(()),
+    };
     session.wire.stop_listening();
-    session.drop_temps_at_close().await;
-    if let Some(bridge) = session.bridge.take() {
-        bridge.terminate().await;
-    }
-    let _ = session.wire.stream.shutdown().await;
+    let clean = result.is_ok() && !end.is_ended();
+    let (bridge, made) = (session.bridge.take(), std::mem::take(&mut session.made));
+    let later = (!made.is_empty()).then(|| session.later());
+    Box::pin(end_session(bridge, made, clean, later)).await;
+    // (A client that does not read would keep its place.)
+    let wait = if end.is_ended() || result.is_err() { 1 } else { 10 };
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(wait), session.wire.stream.shutdown()).await;
     let _ = peer;
     result
 }
@@ -857,10 +1145,10 @@ struct Scope<'a> {
 
 impl Env for Scope<'_> {
     fn shown(&self, relation: &str, column: Option<&str>) -> Option<String> {
-        self.s.names.relations.get(relation)?.get(column.unwrap_or("")).cloned()
+        self.s.names.shown(relation, column.unwrap_or(""))
     }
     fn shown_object(&self, name: &str) -> Option<String> {
-        self.s.names.objects.get(name).cloned()
+        self.s.names.objects.get(engine_key(name).as_ref()).cloned()
     }
     fn case_insensitive(&self) -> bool {
         self.s.shared.config.case_insensitive
@@ -904,13 +1192,6 @@ impl Env for Scope<'_> {
     fn variable_is_ansi(&self, name: &str) -> bool {
         self.s.vars.get(name).is_some_and(|v| v.ansi)
     }
-    fn number(&self, name: &str) -> Option<(NumberType, Option<String>)> {
-        if let Some(d) = self.params.and_then(|p| p.decls.iter().find(|d| d.0 == name)) {
-            return Some((d.5?, self.param_text(name).flatten()));
-        }
-        let v = self.s.vars.get(name)?;
-        Some((v.number?, v.value.text()))
-    }
     fn param_text(&self, name: &str) -> Option<Option<String>> {
         let p = self.params?;
         let k = p.decls.iter().position(|d| d.0 == name)?;
@@ -919,6 +1200,11 @@ impl Env for Scope<'_> {
             tds::ParamValue::Text(t) => Some(t.clone()),
             tds::ParamValue::Bytes(b) => Some(String::from_utf8_lossy(b).into_owned()),
         })
+    }
+    fn declared_type(&self, name: &str) -> Option<StdArc<[Token]>> {
+        let of_params = self.params.and_then(|p| p.decls.iter().find(|d| d.0 == name));
+        let ty = of_params.map(|d| &d.4).or_else(|| self.s.vars.get(name).map(|v| &v.declared))?;
+        (!ty.is_empty()).then(|| ty.clone())
     }
     fn param(&self, name: &str) -> Option<ParamSlot> {
         let p = self.params?;
@@ -934,7 +1220,7 @@ impl Env for Scope<'_> {
         Some(ParamSlot {
             index,
             string: p.decls[k].1,
-            ansi: p.decls[k].4,
+            ansi: p.decls[k].3,
         })
     }
     fn system(&self, name: &str) -> Option<Value> {
@@ -971,6 +1257,34 @@ impl Env for Scope<'_> {
             _ => return None,
         })
     }
+    fn extras(&self) -> std::borrow::Cow<'_, Extras> {
+        // Not read for this text: a plain login sees nothing by them, never
+        // what `Extras::default` leaves open.
+        if !self.s.extras_wants.any && !self.s.login.superuser {
+            return std::borrow::Cow::Owned(Extras {
+                visible: Some(Default::default()),
+                defined: Some(Default::default()),
+                ..Extras::default()
+            });
+        }
+        std::borrow::Cow::Borrowed(&self.s.extras)
+    }
+    fn connection_property(&self, name: &str) -> Value {
+        let local = self.s.wire.stream.is_unix();
+        let text = |t: &str| Value::Str(t.to_string());
+        match name {
+            "net_transport" => text(if local { "Shared memory" } else { "TCP" }),
+            "physical_net_transport" => text(if local { "Shared memory" } else { "TCP" }),
+            "protocol_type" => text("TSQL"),
+            "auth_scheme" => text("SQL"),
+            "client_net_address" if local => text("<local machine>"),
+            "client_net_address" => {
+                self.s.peer.parse::<std::net::SocketAddr>().map_or(Value::Null, |a| Value::Str(a.ip().to_string()))
+            }
+            // The server's own address is not told.
+            _ => Value::Null,
+        }
+    }
     fn routines(&self) -> Vec<(String, String)> {
         self.s.routine_cache.clone().unwrap_or_default()
     }
@@ -996,7 +1310,7 @@ impl Env for Scope<'_> {
                 .unwrap_or(Value::Null),
             "ERROR_SEVERITY" => e.map(|e| Value::Int(e.class as i64)).unwrap_or(Value::Null),
             "ERROR_STATE" => e.map(|e| Value::Int(e.state as i64)).unwrap_or(Value::Null),
-            "ERROR_LINE" => e.map(|_| Value::Int(1)).unwrap_or(Value::Null),
+            "ERROR_LINE" => e.map(|e| Value::Int(e.line.max(1) as i64)).unwrap_or(Value::Null),
             "ERROR_PROCEDURE" => Value::Null,
             "XACT_STATE" => Value::Int((s.trancount > 0) as i64),
             "IS_SRVROLEMEMBER" | "IS_MEMBER" => {
@@ -1004,6 +1318,7 @@ impl Env for Scope<'_> {
             }
             "HAS_DBACCESS" => Value::Int(1),
             "SESSIONPROPERTY" => Value::Int(1),
+            "CONTEXT_INFO" => s.context_info.clone().map_or(Value::Null, Value::Bytes),
             _ => return None,
         })
     }
@@ -1011,13 +1326,13 @@ impl Env for Scope<'_> {
 
 /// Room to read a long batch (`large_memory::text_need`), held while it is
 /// taken apart: the engine asks for its own once the statement is sent.
-async fn room_to_read(text: &str) -> Result<Option<crate::core::large_memory::Room>, TsqlError> {
-    use crate::core::large_memory::{room_for_text, text_need_by};
+async fn room_to_read(database: &str, text: &str) -> Result<Option<crate::core::large_memory::Room>, TsqlError> {
+    use crate::core::large_memory::{room_for_text_in, text_need_by};
     let need = text_need_by(text.as_bytes(), lex::skip);
     if need == 0 {
         return Ok(None);
     }
-    match Box::pin(room_for_text(text.len() as u64, need)).await {
+    match Box::pin(room_for_text_in(database, text.len() as u64, need)).await {
         Ok(room) => Ok(Some(room)),
         Err(e) => Err(error_from_engine(&PgNotice { code: "53200".into(), message: e.to_string(), ..Default::default() })),
     }
@@ -1025,11 +1340,23 @@ async fn room_to_read(text: &str) -> Result<Option<crate::core::large_memory::Ro
 
 /// A PostgreSQL error in SQL Server's numbering; the PostgreSQL code is kept.
 fn error_from_engine(n: &PgNotice) -> TsqlError {
+    // Past its MAXRECURSION (`Session::limit_recursion`), which does not
+    // count the anchor's level.
+    if let Some(levels) = crate::core::rql::cte::recursion_stopped_after(&n.message) {
+        let message = format!(
+            "The statement terminated. The maximum recursion {} has been exhausted before statement completion. (SQLSTATE {})",
+            levels.saturating_sub(1),
+            n.code
+        );
+        return TsqlError::new(530, message);
+    }
     let (number, class): (i32, u8) = match n.code.as_str() {
         "23505" => (2627, 14),
         "23502" => (515, 16),
-        "23503" => (547, 16),
-        "23514" => (547, 16),
+        "23503" | "23001" => (547, 16),
+        "23514" | "23P01" => (547, 16),
+        // A view's WITH CHECK OPTION.
+        "44000" => (550, 16),
         "42P01" => (208, 16),
         "42703" => (207, 16),
         "42601" => (102, 15),
@@ -1045,6 +1372,8 @@ fn error_from_engine(n: &PgNotice) -> TsqlError {
         "55P03" => (1222, 16),
         "57014" => (3980, 16),
         "54001" => (191, 15),
+        // "Could not allocate space …": the database's limit or the disk's.
+        "53100" => (1105, 17),
         "22001" => (2628, 16),
         "22003" => (8115, 16),
         "22012" => (8134, 16),
@@ -1053,6 +1382,10 @@ fn error_from_engine(n: &PgNotice) -> TsqlError {
         "22007" | "22008" => (241, 16),
         "0A000" => (40000, 16),
         "25P02" | "25P03" => (3998, 16),
+        // The connection was ended: `KILL`, `pg_terminate_backend`.
+        "57P01" => (596, 21),
+        // What is prepared through a session may take no more memory.
+        crate::core::kept::Full::SQLSTATE if n.message.contains("prepared statements") => (701, 17),
         _ => (50000, 16),
     };
     // A NOT NULL column added with no DEFAULT to a table with rows: SQL
@@ -1077,6 +1410,7 @@ fn error_from_engine(n: &PgNotice) -> TsqlError {
         // SQL Server 2022 names the table, column and value; the engine's
         // message has none of them.
         2628 => Some("String or binary data would be truncated.".to_string()),
+        596 => Some("Cannot continue the execution because the session is in the kill state.".to_string()),
         8115 => {
             let ty = match n.message.split_whitespace().next() {
                 Some("integer") => "int",
@@ -1100,6 +1434,7 @@ fn error_from_engine(n: &PgNotice) -> TsqlError {
         class,
         state: 1,
         message,
+        line: 0,
     }
 }
 
@@ -1133,23 +1468,16 @@ fn quoted_names(message: &str) -> Vec<&str> {
     message.split('"').skip(1).step_by(2).collect()
 }
 
-/// A duplicate's values from the engine's `…: a = 'x', b = 2` tail, as
+/// A duplicate's values from its DETAIL (`Key (a, b)=(x, 2) already exists.`), as
 /// SQL Server lists them (`x, 2`).
-fn duplicate_values(message: &str) -> Option<String> {
-    let (_, tail) = message.split_once("): ")?;
-    let tail = tail.split("; the row being updated is").next().unwrap_or(tail);
-    let mut values = Vec::new();
-    for part in tail.split(", ") {
-        let (column, v) = part.split_once(" = ")?;
-        // A case-insensitive key compares its folded companion, whose
-        // value is not the one written: none shown rather than a wrong one.
-        if column.starts_with("__ci_") {
-            return None;
-        }
-        let v = v.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')).unwrap_or(v);
-        values.push(v.replace("''", "'"));
+fn duplicate_values(detail: &str) -> Option<String> {
+    let (columns, values) = detail.strip_prefix("Key (")?.split_once(")=(")?;
+    // A case-insensitive key compares its folded companion, whose value is
+    // not the one written: none shown rather than a wrong one.
+    if columns.contains("__ci_") || columns.contains("__cia_") {
+        return None;
     }
-    Some(values.join(", "))
+    values.strip_suffix(") already exists.").map(str::to_string)
 }
 
 /// A time parameter's type as bound: none (read as its text, as a literal
@@ -1182,6 +1510,25 @@ fn value_of(oid: u32, text: Option<String>) -> Value {
     }
 }
 
+/// The engine type a parameter declared a number is sent as: its own, so that
+/// `@f / 2` over a float 5 is 2.5, and `@p + 1` over an int is an int and
+/// overflows as one. A value past its declared whole type stays a bigint, and
+/// a fraction there a numeric: neither is cut. 0 for what is no number. A
+/// NULL (`value` of `None`) has its type where `nulls`.
+fn number_oid(declared: &[Token], value: Option<&str>, nulls: bool) -> u32 {
+    let Some((_, oid)) = translate::number_type(declared) else { return 0 };
+    let Some(t) = value.map(str::trim) else { return if nulls { oid } else { 0 } };
+    if t.is_empty() || !t.parse::<f64>().is_ok_and(f64::is_finite) {
+        return 0;
+    }
+    match (translate::whole_range(declared), t.parse::<i64>()) {
+        (None, _) => oid,
+        (Some(range), Ok(n)) if range.contains(&n) => oid,
+        (Some(_), Ok(_)) => 20,
+        (Some(_), Err(_)) => 1700,
+    }
+}
+
 /// `@a int, @b nvarchar(10) OUTPUT` as (name, string, oid).
 fn parse_declarations(text: &str) -> Result<Vec<Decl>, TsqlError> {
     let tokens = lex::lex(text).map_err(|e| TsqlError::syntax(e.0))?;
@@ -1196,6 +1543,7 @@ fn parse_declarations(text: &str) -> Result<Vec<Decl>, TsqlError> {
             )));
         };
         let ty = part.get(1).and_then(|t| t.upper()).unwrap_or_default();
+        let declared = translate::type_tokens(&part[1 + usize::from(kw(&part, 1, "AS"))..]);
         let string = matches!(
             ty.as_str(),
             "CHAR" | "NCHAR" | "VARCHAR" | "NVARCHAR" | "TEXT" | "NTEXT" | "SYSNAME" | "XML"
@@ -1204,12 +1552,8 @@ fn parse_declarations(text: &str) -> Result<Vec<Decl>, TsqlError> {
             "VARBINARY" | "BINARY" | "IMAGE" => 17,
             _ => 0,
         };
-        let number = matches!(
-            ty.as_str(),
-            "TINYINT" | "SMALLINT" | "INT" | "BIGINT" | "DECIMAL" | "NUMERIC" | "MONEY" | "SMALLMONEY" | "FLOAT" | "REAL"
-        );
         let ansi = matches!(ty.as_str(), "CHAR" | "VARCHAR" | "TEXT");
-        out.push((name.clone(), string, oid, number, ansi, number_type(&part[1..])));
+        out.push((name.clone(), string, oid, ansi, declared));
     }
     Ok(out)
 }
@@ -1239,6 +1583,19 @@ async fn answer<'a>(bridge: &'a mut PgBridge, wire: &mut Wire) -> io::Result<Fra
         }
     }
     bridge.take()
+}
+
+/// Whether the client asks now that what runs stop, looked at without
+/// waiting: rows that are always there leave [`answer`] no other moment.
+async fn asks_to_stop(wire: &mut Wire) -> bool {
+    if !wire.listening() {
+        return false;
+    }
+    tokio::select! {
+        biased;
+        stop = wire.heard() => stop,
+        _ = std::future::ready(()) => false,
+    }
 }
 
 /// Waits `span`, or with none only lets the thread's other tasks run.
@@ -1288,7 +1645,7 @@ impl Session {
         bridge.look().map_err(|n| error_from_engine(&n))
     }
 
-    /// `WAITFOR DELAY`: a wait that ends with the batch.
+    /// `WAITFOR`: a wait that ends with the batch.
     async fn wait(&mut self, span: std::time::Duration) -> Result<(), TsqlError> {
         let end = std::time::Instant::now() + span;
         loop {
@@ -1323,7 +1680,23 @@ impl Session {
         params: Option<&ParamCtx>,
         pass: impl FnOnce(Vec<Token>, &dyn Env) -> Result<T, TsqlError>,
     ) -> Result<T, TsqlError> {
+        // The statement's own, else its MERGE's: no later one keeps it.
+        // A view is made of its query, not of its rows, which the engine may
+        // read for their columns: how deep is for its readers to say.
+        let view = (kw(&tokens, 0, "CREATE") || kw(&tokens, 0, "ALTER")) && tokens.iter().take(4).any(|t| t.is_word("VIEW"));
+        let levels = translate::recursion_levels(&tokens)?.or(self.merge_levels);
+        let levels = levels.unwrap_or(if view { u32::MAX } else { DEFAULT_LEVELS });
+        self.recursion_levels.store(levels, Ordering::Relaxed);
         self.reading(tokens.len() * 4, || pass(tokens, &Scope { s: self, params }))
+    }
+
+    /// Before the statement translated last runs: tells the engine's session
+    /// how deep it may recurse, when that is not what the last one had.
+    /// A read for the columns alone has no limit (`u32::MAX`): SQL Server runs
+    /// nothing to describe a query, the engine a recursive CTE.
+    async fn limit_recursion(&mut self) -> Result<(), PgNotice> {
+        let levels = *self.recursion_levels.get_mut();
+        self.bridge().limit_recursion(levels).await
     }
 
     /// The tokens of a client's batch, refused when it nests too deep.
@@ -1351,6 +1724,7 @@ impl Session {
             implicit_assignment: true,
             room_given: false,
             port: Some("tds"),
+            end: Some(self.end.clone()),
         }
     }
 
@@ -1485,16 +1859,42 @@ impl Session {
         }
     }
 
+    /// The server stops before the transaction ended: what SQL Server says,
+    /// at a severity that has the driver close its end too.
+    async fn say_goodbye(&mut self) {
+        let out = self.wire.reply();
+        tds::message(out, true, 6005, 1, 20, "SHUTDOWN is in progress.", SERVER_NAME, 1);
+        tds::done(out, tds::TOKEN_DONE, tds::DONE_ERROR, 0, 0);
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(1), self.wire.send(tds::PT_REPLY)).await;
+    }
+
     async fn request_loop(&mut self) -> io::Result<()> {
         let mut stopping = self.shared.stopping.subscribe();
+        let end = self.end.clone();
         loop {
+            // A stop leaves an open transaction its time (`MsServer::drain`).
+            let in_block = self.bridge.as_ref().is_some_and(|b| b.in_block());
+            let close_at = if in_block { super::CLOSING_ALL } else { super::CLOSING };
             let message = tokio::select! {
+                biased;
+                _ = end.wait() => return Ok(()),
                 m = self.wire.read() => match m {
                     Ok(m) => m,
                     Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
                     Err(e) => return Err(e),
                 },
-                _ = stopping.wait_for(|s| *s) => return Ok(()),
+                // The value is let go here: its guard must not be held while the
+                // client is told.
+                _ = async { let _ = stopping.wait_for(|s| *s >= close_at).await; } => {
+                    // Only a session cut in its transaction is told. SqlClient
+                    // finds an idle connection closed and opens another without
+                    // a word; with a message waiting in it, the application's
+                    // next command failed instead.
+                    if in_block {
+                        self.say_goodbye().await;
+                    }
+                    return Ok(());
+                }
             };
             self.last_done = None;
             if message.status & (tds::ST_RESET_CONNECTION | tds::ST_RESET_CONNECTION_SKIP_TRAN) != 0
@@ -1525,7 +1925,12 @@ impl Session {
                 }
                 tds::PT_BULK => {
                     self.in_rpc = false;
-                    match self.bulk_load(&message).await {
+                    let loaded = if self.holds_back() {
+                        Err(TsqlError::unsupported("a bulk load under SET SHOWPLAN, NOEXEC or PARSEONLY"))
+                    } else {
+                        self.bulk_load(&message).await
+                    };
+                    match loaded {
                         Ok(n) => {
                             self.rowcount = n as i64;
                             self.statement_done(tds::DONE_COUNT, 0, n);
@@ -1551,6 +1956,9 @@ impl Session {
                 super::applock::release_all(self.conn_id, Some(super::applock::Owner::Transaction));
             }
             self.tell_session_state(message.status & (tds::ST_RESET_CONNECTION | tds::ST_RESET_CONNECTION_SKIP_TRAN) != 0);
+            if self.wire.reply_len() > 64 * 1024 {
+                self.limit_writes();
+            }
             self.wire.send(tds::PT_REPLY).await?;
             // An attention sent while the request ran is answered after it.
             if self.wire.attention_buffered() {
@@ -1570,22 +1978,28 @@ impl Session {
         }
         self.vars.clear();
         self.cursors.clear();
+        self.server_cursors.clear();
+        self.context_info = None;
         self.fetch_status = -1;
-        for t in std::mem::take(&mut self.session_temps) {
-            let _ = self
-                .silent(&format!("DROP TABLE IF EXISTS {}", ident_sql(&t)))
-                .await;
-        }
+        self.drop_temps().await;
         self.nocount = false;
         self.xact_abort = false;
         self.implicit_transactions = false;
+        self.fmtonly = false;
+        self.plan = plan::PlanMode::Off;
+        self.noexec = false;
+        self.parseonly = false;
+        self.rowcount_limit = None;
+        self.bulk_target = None;
         self.prepared.clear();
         self.last_identity = None;
         self.rowcount = 0;
         self.last_error = None;
         self.error_number = 0;
         if !self.bridge().in_block() {
-            let _ = self.silent("RESET ALL").await;
+            let done = self.silent("RESET ALL").await.is_ok();
+            self.bridge().settings_reset(done, "tds");
+            let _ = self.bridge().tell_the_cluster().await;
             let login_db = resolve_database(&self.shared, &self.login_shown);
             let old = self.bridge().database_name.clone();
             if old != login_db && self.shared.catalog.get(&login_db).is_some() {
@@ -1606,6 +2020,21 @@ impl Session {
             self.error_number = e.number;
             return;
         }
+        // Whatever failed because the connection was ended says so.
+        let ended;
+        let e = if self.end.is_ended() && e.number != 596 {
+            ended = TsqlError {
+                line: e.line,
+                ..error_from_engine(&PgNotice {
+                    code: "57P01".into(),
+                    message: crate::pgwire::proxied::ENDED.into(),
+                    ..Default::default()
+                })
+            };
+            &ended
+        } else {
+            e
+        };
         tds::message(
             self.wire.reply(),
             true,
@@ -1614,7 +2043,7 @@ impl Session {
             e.class,
             &e.message,
             SERVER_NAME,
-            1,
+            e.line.max(1),
         );
         // As the PostgreSQL front end logs a failed statement: the T-SQL
         // text with it, so an application's failure can be found.
@@ -1674,10 +2103,15 @@ impl Session {
         if reset {
             self.state_told = (true, 0);
         }
+        if !self.made.is_empty()
+            && let Some(bridge) = &self.bridge
+        {
+            self.made.prune(bridge);
+        }
         let options = u8::from(self.nocount) | u8::from(self.xact_abort) << 1 | u8::from(self.implicit_transactions) << 2;
         let recoverable = self.trancount == 0
             && !self.bridge().in_block()
-            && self.session_temps.is_empty()
+            && self.made.is_empty()
             && self.cursors.is_empty()
             && !super::applock::holds_any(self.conn_id, super::applock::Owner::Session);
         if self.state_told == (recoverable, options) || !self.wire.reopen_last_done() {
@@ -1687,6 +2121,17 @@ impl Session {
         tds::session_state(self.wire.reply(), self.state_seq, recoverable, options);
         tds::done(self.wire.reply(), tds::TOKEN_DONE, 0, 0, 0);
         self.state_told = (recoverable, options);
+    }
+
+    /// Sends what is complete of the reply, to a client that reads it within
+    /// the time a statement has ([`PgBridge::longest_write`]).
+    async fn send_part(&mut self) -> io::Result<()> {
+        self.limit_writes();
+        self.wire.flush_partial(tds::PT_REPLY).await
+    }
+
+    fn limit_writes(&mut self) {
+        self.wire.write_limit = self.bridge.as_ref().and_then(|b| b.longest_write());
     }
 
     /// Ends a batch: its last DONE loses MORE, or a final one is added.
@@ -1782,6 +2227,9 @@ impl Session {
         params: &[(i16, Option<Vec<u8>>, u32)],
         system: bool,
     ) -> Result<(Vec<PgField>, Vec<Vec<Option<String>>>, String), PgNotice> {
+        if !system {
+            self.limit_recursion().await?;
+        }
         let b = self.bridge.as_mut().expect("an open session has a bridge");
         if system {
             debug_assert!(params.is_empty(), "a catalogue statement carries its values as literals");
@@ -1801,6 +2249,7 @@ impl Session {
         let mut error = None;
         let mut fields = Vec::new();
         let mut rows = Vec::new();
+        let mut kept = crate::pgwire::proxied::KeptRows::default();
         let mut tag = String::new();
         loop {
             let frame = match answer(b, &mut self.wire).await {
@@ -1819,8 +2268,14 @@ impl Session {
                         String::from_utf8_lossy(frame.body.strip_suffix(&[0]).unwrap_or(frame.body))
                             .into_owned()
                 }
+                b'D' if error.is_some() => {}
                 b'D' => {
                     if let Ok(cells) = data_row_cells(frame.body) {
+                        if let Err(full) = kept.keep(frame.body.len(), cells.len()) {
+                            rows = Vec::new();
+                            error = Some(full);
+                            continue;
+                        }
                         rows.push(
                             cells
                                 .iter()
@@ -1839,35 +2294,6 @@ impl Session {
         }
     }
 
-    /// The types `params` are parsed with: a value whose parameter was
-    /// declared a number (`@p int`, `@p decimal(9,2)`) as one, bigint or
-    /// numeric, as the MySQL front end types a bound number
-    /// (`retype_for_numbers`). Untyped, `@P2 < @P3` bound to -7 and -9
-    /// compared the two as text and answered true. A value that does not
-    /// read as a number, and every other parameter, stays as declared.
-    fn declared_oids(&self, params: &[(i16, Option<Vec<u8>>, u32)]) -> Vec<u32> {
-        params
-            .iter()
-            .enumerate()
-            .map(|(k, (format, value, oid))| {
-                let number = self.bound_numbers.get(k).copied().unwrap_or(false);
-                match value.as_deref().and_then(|v| std::str::from_utf8(v).ok()) {
-                    Some(t) if number && *oid == 0 && *format == 0 => {
-                        let t = t.trim();
-                        if t.parse::<i64>().is_ok() {
-                            20
-                        } else if !t.is_empty() && t.parse::<f64>().is_ok_and(f64::is_finite) {
-                            1700
-                        } else {
-                            *oid
-                        }
-                    }
-                    _ => *oid,
-                }
-            })
-            .collect()
-    }
-
     /// One statement on the engine, its rows streamed to the client.
     async fn exchange(
         &mut self,
@@ -1876,12 +2302,15 @@ impl Session {
         capture: bool,
         extra: Option<&(String, Vec<String>)>,
     ) -> io::Result<Outcome> {
-        let oids = self.declared_oids(params);
+        if let Err(refused) = self.limit_recursion().await {
+            return Ok(Outcome::Failed(refused, false));
+        }
         {
             let b = self.bridge.as_mut().unwrap();
             if params.is_empty() {
                 b.query(sql);
             } else {
+                let oids: Vec<u32> = params.iter().map(|p| p.2).collect();
                 b.parse("", sql, &oids);
                 let refs: Vec<(i16, Option<&[u8]>)> =
                     params.iter().map(|(f, v, _)| (*f, v.as_deref())).collect();
@@ -1897,28 +2326,25 @@ impl Session {
         // reached the client yet.
         let mut undescribed = false;
         // Numeric columns with no declared scale: rows held until their
-        // scale is known.
-        let mut held: Option<Vec<Vec<Option<Vec<u8>>>>> = None;
+        // scale is known: the most digits before and after the point that
+        // any value of each such column has.
+        let mut held: Option<HeldWire> = None;
+        let mut not_kept: Option<String> = None;
+        let mut shapes: Vec<Option<(usize, usize)>> = Vec::new();
         let mut count = 0u64;
         let mut identity: Option<i64> = None;
         let mut error: Option<PgNotice> = None;
         let mut tag = String::new();
         let mut encode_error: Option<String> = None;
-        let retyped = params.iter().map(|p| p.2).ne(oids.iter().copied());
-        let mut parsed = false;
-        // The session ended after its error: nothing runs in it again.
-        let mut ended = false;
+        let target = self.bridge.as_ref().map_or((0, 0), |b| (b.pid, b.key));
         loop {
             let b = self.bridge.as_mut().unwrap();
             let frame = match answer(b, &mut self.wire).await {
-                Err(_) if error.is_some() => {
-                    ended = true;
-                    break;
-                }
+                // The session ended after its error, which says why.
+                Err(_) if error.is_some() => break,
                 read => read?,
             };
             match frame.tag {
-                b'1' => parsed = true,
                 b'T' => {
                     let fields = parse_row_description(frame.body)?;
                     let mut unknown = false;
@@ -1927,12 +2353,20 @@ impl Session {
                         .map(|f| {
                             // A time read with its 100 ns digit, as text;
                             // a COUNT(DISTINCT …) as SQL Server's int.
-                            let tick = matches!(f.type_oid, 25 | 20)
-                                .then(|| self.ticks.iter().find(|(n, _)| *n == f.name).map(|(_, t)| *t))
-                                .flatten()
-                                .filter(|t| (*t == "int") == (f.type_oid == 20));
+                            // And the catalogue's small integers in their
+                            // width.
+                            let tick = matches!(f.type_oid, 25 | 20 | 23)
+                                .then(|| {
+                                    self.ticks
+                                        .iter()
+                                        .find(|(n, t)| *n == f.name && tick_carrier(t) == f.type_oid)
+                                        .map(|(_, t)| *t)
+                                })
+                                .flatten();
                             let ty = match tick {
                                 Some("int") => Some(tds::ColType::Int(4)),
+                                Some("tinyint") => Some(tds::ColType::Int(1)),
+                                Some("smallint") => Some(tds::ColType::Int(2)),
                                 Some("datetimeoffset") => Some(tds::ColType::DateTimeOffset),
                                 Some("time") => Some(tds::ColType::Time),
                                 Some(_) => Some(tds::ColType::DateTime2),
@@ -1954,7 +2388,7 @@ impl Session {
                                     // A table's column read as it is (`SELECT *`, an
                                     // unaliased column): its declared spelling. Never
                                     // an alias, which is the client's own.
-                                    self.names.column_shown(&f.name)
+                                    self.names.column_shown(&f.name, f.table_oid)
                                 } else {
                                     f.name.clone()
                                 },
@@ -1978,7 +2412,9 @@ impl Session {
                     }
                     if !capture {
                         if unknown {
-                            held = Some(Vec::new());
+                            held = Some(HeldWire::new(&b.database));
+                            let unscaled = ColType::Decimal { precision: 38, scale: 0 };
+                            shapes = cols.iter().map(|c| (c.oid == 1700 && c.ty == unscaled).then_some((1, 0))).collect();
                         } else {
                             tds::col_metadata(self.wire.reply(), &cols);
                         }
@@ -1988,6 +2424,8 @@ impl Session {
                 b'D' if columns.is_none() && !capture && !params.is_empty() => {
                     undescribed = true;
                 }
+                // Past SET ROWCOUNT, or for a client that cancelled.
+                b'D' if !capture && (self.wire.attention_buffered() || self.row_limit.is_some_and(|l| count >= l)) => {}
                 b'D' => {
                     let cells = data_row_cells(frame.body)?;
                     count += 1;
@@ -2001,12 +2439,16 @@ impl Session {
                         .and_then(|(_, values)| values.get(count as usize - 1))
                         .map(|v| v.as_bytes().to_vec());
                     if let Some(rows) = held.as_mut() {
-                        let mut row: Vec<Option<Vec<u8>>> =
-                            cells.iter().map(|c| c.map(|v| v.to_vec())).collect();
-                        if extra.is_some() {
-                            row.push(extra_value);
+                        for (shape, cell) in shapes.iter_mut().zip(&cells) {
+                            if let (Some((int, frac)), Some(v)) = (shape, cell) {
+                                let (i, f) = tds::decimal_shape(&String::from_utf8_lossy(v));
+                                *int = (*int).max(i);
+                                *frac = (*frac).max(f);
+                            }
                         }
-                        rows.push(row);
+                        if not_kept.is_none() {
+                            not_kept = rows.push_row(frame.body).err();
+                        }
                         continue;
                     }
                     if encode_error.is_some() {
@@ -2037,7 +2479,13 @@ impl Session {
                         self.wire.commit(frame);
                     }
                     if self.wire.reply_len() > 64 * 1024 {
-                        self.wire.flush_partial(tds::PT_REPLY).await?;
+                        drop(cells);
+                        self.send_part().await?;
+                        // Rows that never keep us waiting leave no other
+                        // moment to hear a cancel.
+                        if asks_to_stop(&mut self.wire).await {
+                            crate::pgwire::proxied::cancel(target.0, target.1);
+                        }
                     }
                 }
                 b'C' => {
@@ -2056,14 +2504,6 @@ impl Session {
                 _ => {}
             }
         }
-        if retyped && !parsed && error.is_some() && !ended {
-            // The numbers' types refused at Parse: nothing ran, and the
-            // statement runs with its values untyped, as before.
-            let numbers = std::mem::take(&mut self.bound_numbers);
-            let r = Box::pin(self.exchange(sql, params, capture, extra)).await;
-            self.bound_numbers = numbers;
-            return r;
-        }
         if undescribed && error.is_none() {
             // The engine described the bound statement as rowless and then
             // returned rows: a client given rows with no COLMETADATA loses
@@ -2075,7 +2515,7 @@ impl Session {
             let shown = crate::core::redact::in_database(&self.bridge.as_ref().unwrap().database_name, || {
                 crate::core::redact::for_log(sql)
             });
-            if let Some(text) = rerun.then(|| inline_params(sql, params, &self.bound_numbers)).flatten() {
+            if let Some(text) = rerun.then(|| inline_params(sql, params)).flatten() {
                 log::warn!("SQL Server session: a bound SELECT was described as rowless and runs again with its values inlined: {}", shown);
                 return Box::pin(self.exchange(&text, &[], capture, extra)).await;
             }
@@ -2091,26 +2531,10 @@ impl Session {
                 false,
             ));
         }
-        if let (Some(rows), Some(cols)) = (held, columns.as_mut()) {
+        if let (Some(mut rows), Some(cols)) = (held, columns.as_mut()) {
             // The scale of each undeclared numeric: the most any value has.
-            for (k, c) in cols.iter_mut().enumerate() {
-                if c.oid == 1700
-                    && matches!(
-                        c.ty,
-                        ColType::Decimal {
-                            precision: 38,
-                            scale: 0
-                        }
-                    )
-                {
-                    let (mut int, mut frac) = (1usize, 0usize);
-                    for r in &rows {
-                        if let Some(Some(v)) = r.get(k) {
-                            let (i, f) = tds::decimal_shape(&String::from_utf8_lossy(v));
-                            int = int.max(i);
-                            frac = frac.max(f);
-                        }
-                    }
+            for (c, shape) in cols.iter_mut().zip(&shapes) {
+                if let Some((int, frac)) = *shape {
                     let frac = frac.min(38 - int.min(38));
                     c.ty = ColType::Decimal {
                         precision: (int + frac).clamp(1, 38) as u8,
@@ -2119,7 +2543,21 @@ impl Session {
                 }
             }
             tds::col_metadata(self.wire.reply(), cols);
-            for r in rows {
+            let mut n = 0usize;
+            while not_kept.is_none() && !self.wire.attention_buffered() {
+                let row = match rows.next() {
+                    Ok(Some(row)) => row,
+                    Ok(None) => break,
+                    Err(e) => {
+                        not_kept = Some(e);
+                        break;
+                    }
+                };
+                let mut r = data_row_cells(&row[5..])?;
+                if let Some((_, values)) = extra {
+                    r.push(values.get(n).map(|v| v.as_bytes()));
+                }
+                n += 1;
                 let mut frame = self.wire.frame();
                 let out = self.wire.reply();
                 let at = out.len();
@@ -2129,7 +2567,7 @@ impl Session {
                         .get(k)
                         .map(|c| c.ty.clone())
                         .unwrap_or(ColType::NVarChar(None));
-                    if let Err(e) = tds::put_value(out, &ty, cell.as_deref(), &mut frame) {
+                    if let Err(e) = tds::put_value(out, &ty, *cell, &mut frame) {
                         out.truncate(at);
                         encode_error = Some(e);
                         break;
@@ -2139,11 +2577,28 @@ impl Session {
                     break;
                 }
                 self.wire.commit(frame);
+                if self.wire.reply_len() > 64 * 1024 {
+                    self.send_part().await?;
+                    // (Its attention, or its leaving: the rest is not sent.)
+                    if asks_to_stop(&mut self.wire).await {
+                        break;
+                    }
+                }
             }
         }
         let started = columns.is_some() && !capture;
         if let Some(e) = error {
             return Ok(Outcome::Failed(e, started));
+        }
+        if let Some(e) = not_kept {
+            return Ok(Outcome::Failed(
+                PgNotice {
+                    code: "53200".into(),
+                    message: e,
+                    ..Default::default()
+                },
+                started,
+            ));
         }
         if let Some(e) = encode_error {
             return Ok(Outcome::Failed(
@@ -2261,13 +2716,56 @@ impl Session {
         r.map(|_| ())
     }
 
+    /// Whether a SET option keeps statements from running (SHOWPLAN,
+    /// NOEXEC, PARSEONLY).
+    fn holds_back(&self) -> bool {
+        self.noexec || self.parseonly || self.plan != plan::PlanMode::Off
+    }
+
     /// Runs a translated statement and answers for it. `Err` is the
     /// statement's error, not yet written.
+    ///
+    /// Under SET ROWCOUNT a write runs in a transaction, its own when none
+    /// is open: one that touches more rows than the limit is undone.
     async fn forward(
         &mut self,
         forward: Forward,
         params: Option<&ParamCtx>,
     ) -> io::Result<Result<(), TsqlError>> {
+        if self.rowcount_limit.is_none() {
+            return self.forward_whole(forward, params).await;
+        }
+        if forward.kind == Kind::Query {
+            self.row_limit = self.rowcount_limit;
+        }
+        let own = matches!(forward.kind, Kind::Write | Kind::Insert { .. })
+            && self.batch.is_none()
+            && self.bridge().status == b'I'
+            && !(self.implicit_transactions && self.trancount == 0);
+        if own {
+            if let Err(e) = self.silent("BEGIN").await {
+                return Ok(Err(self.engine_error(&e)));
+            }
+            self.batch = Some(BatchUnit::Transaction);
+        }
+        let r = Box::pin(self.forward_whole(forward, params)).await;
+        self.row_limit = None;
+        if own {
+            let compile = std::mem::replace(&mut self.batch_compile_error, false);
+            self.end_batch_unit().await;
+            self.batch_compile_error = compile;
+        }
+        r
+    }
+
+    async fn forward_whole(
+        &mut self,
+        forward: Forward,
+        params: Option<&ParamCtx>,
+    ) -> io::Result<Result<(), TsqlError>> {
+        let write_limit = self
+            .rowcount_limit
+            .filter(|_| matches!(forward.kind, Kind::Write | Kind::Insert { .. }) || self.row_limit.is_none() && forward.kind != Kind::Ddl);
         let ddl = forward.kind == Kind::Ddl;
         if ddl {
             self.names.dirty = true;
@@ -2283,7 +2781,10 @@ impl Session {
                 return Ok(Err(e));
             }
         }
-        let guarded = self.bridge().in_block() && !self.xact_abort;
+        if !forward.system.is_empty() && self.bridge().in_block() {
+            self.make_names_table().await;
+        }
+        let guarded = self.bridge().in_block() && (!self.xact_abort || write_limit.is_some());
         if guarded {
             if let Err(e) = self
                 .silent(&format!("SAVEPOINT {STATEMENT_SAVEPOINT}"))
@@ -2292,48 +2793,51 @@ impl Session {
                 return Ok(Err(self.engine_error(&e)));
             }
         }
-        let bound: Vec<(i16, Option<Vec<u8>>, u32)> = match params {
-            Some(p) => p
-                .used
-                .lock()
-                .iter()
-                .map(|&k| {
-                    let oid = p.decls[k].2;
-                    match p.values.get(k).cloned().unwrap_or(ParamValue::Null) {
-                        ParamValue::Null => (0, None, oid),
-                        ParamValue::Text(t) => {
-                            (0, Some(t.into_bytes()), if oid == 17 { 0 } else { untyped_time(oid) })
-                        }
-                        ParamValue::Bytes(b) => (1, Some(b), 17),
-                    }
-                })
-                .collect(),
-            None => Vec::new(),
-        };
-        self.bound_numbers = match params {
-            Some(p) => p.used.lock().iter().map(|&k| p.decls[k].3).collect(),
-            None => Vec::new(),
-        };
         let capture = matches!(forward.kind, Kind::Insert { identity: Some(_), .. });
         let mut last = None;
         let mut affected = 0u64;
         self.aliases = forward.aliases.clone();
         self.ticks = forward.ticks.clone();
         self.binary_lengths = forward.binary_lengths.clone();
-        // The statement's verb, as SQL Server's messages name it.
-        self.verb = forward
-            .statements
-            .iter()
-            .rev()
-            .find(|s| !s.is_empty())
-            .and_then(|s| s.split_whitespace().next())
+        // The statement's verb, as SQL Server's messages name it: behind
+        // its CTEs.
+        let last_sql = forward.statements.iter().rev().find(|s| !s.is_empty()).map_or("", |s| s.as_str());
+        let behind = match crate::core::rql::cte::split_with(last_sql) {
+            Ok(Some((_, rest))) => Some(rest),
+            _ => None,
+        };
+        self.verb = behind
+            .as_deref()
+            .unwrap_or(last_sql)
+            .split_whitespace()
+            .next()
             .and_then(|w| ["INSERT", "UPDATE", "DELETE", "MERGE"].into_iter().find(|v| w.eq_ignore_ascii_case(v)))
             .unwrap_or("INSERT");
+        // A write to a CTE is held to the rows as it chose them, and one that
+        // another session changed is a conflict. The engine runs it again
+        // outside a block only; in one it is undone to its savepoint and
+        // run again here, where SQL Server would have waited for the row.
+        let again = guarded
+            && forward.statements.len() == 1
+            && behind.is_some()
+            && last_sql.contains(&format!(" AS {} ", crate::core::rql::executor::CHOSEN_BEFORE));
+        let mut replays = if again { CTE_WRITE_REPLAYS } else { 0 };
         self.creating = forward.statements.iter().find_map(|s| created_table(s));
         for sql in forward.statements.iter().filter(|s| !s.is_empty()) {
-            let outcome = self
-                .exchange(sql, &bound, capture, forward.extra_column.as_ref())
-                .await;
+            let bound = bound_values(params, sql);
+            let outcome = loop {
+                let outcome = self
+                    .exchange(sql, &bound, capture, forward.extra_column.as_ref())
+                    .await;
+                let conflict = matches!(&outcome, Ok(Outcome::Failed(n, false)) if n.code == "40001");
+                if !conflict || replays == 0 {
+                    break outcome;
+                }
+                replays -= 1;
+                if self.silent(&format!("ROLLBACK TO SAVEPOINT {STATEMENT_SAVEPOINT}")).await.is_err() {
+                    break outcome;
+                }
+            };
             let outcome = match outcome {
                 Ok(o) => o,
                 Err(e) => {
@@ -2355,12 +2859,42 @@ impl Session {
         self.aliases.clear();
         self.ticks.clear();
         self.binary_lengths.clear();
+        // More rows written than SET ROWCOUNT allows: undone, where SQL
+        // Server writes that many and leaves the rest.
+        if let Some(limit) = write_limit {
+            let (written, started) = match &last {
+                Some(Outcome::Rows { count }) => (*count, true),
+                Some(Outcome::Done { .. }) => (affected, false),
+                _ => (0, false),
+            };
+            if written > limit {
+                last = Some(Outcome::Failed(
+                    PgNotice {
+                        code: "0A000".into(),
+                        message: format!(
+                            "a write of {written} rows under SET ROWCOUNT {limit} is not supported (use TOP); nothing was written"
+                        ),
+                        ..Default::default()
+                    },
+                    started,
+                ));
+            }
+        }
         // The DDL's record in this front end's catalogue (its declared
         // names), once the DDL has run: the front end's own statements,
         // past the session's catalogue guard.
         if !forward.system.is_empty() && !matches!(last, Some(Outcome::Failed(..))) {
             for sql in &forward.system {
+                if self.names_table_is_made(sql) {
+                    continue;
+                }
                 if let Err(notice) = self.silent_as(sql, true).await {
+                    // Without the engine's text beside it a view shows the
+                    // engine's own: no reason to fail its CREATE VIEW.
+                    if sql.contains(translate::STORED_MARK) && !self.bridge().in_block() {
+                        log::warn!("SQL Server session: a view's definition was not recorded: {}", notice.message);
+                        continue;
+                    }
                     last = Some(Outcome::Failed(notice, false));
                     break;
                 }
@@ -2376,6 +2910,7 @@ impl Session {
                 if started {
                     // The result had begun: it is ended here, with its
                     // error, before anything else is written.
+                    e.line = line_at(&self.current_text, self.statement_at);
                     if self.try_depth == 0 {
                         self.error_token(&e);
                     }
@@ -2462,7 +2997,6 @@ impl Session {
     // -----------------------------------------------------------------------
 
     async fn sql_batch(&mut self, message: &Message) -> io::Result<()> {
-        self.ensure_names().await;
         let mut r = Reader::new(&message.payload);
         if message.payload.len() >= 4 {
             let total = u32::from_le_bytes(message.payload[0..4].try_into().unwrap()) as usize;
@@ -2474,6 +3008,11 @@ impl Session {
         log::debug!("T-SQL batch: {text}");
         self.in_rpc = false;
         let whole = self.begin_whole();
+        if whole {
+            self.bridge().doing(text.as_bytes());
+        }
+        // A part of it: a cancel that comes meanwhile stops the batch.
+        self.ensure_names().await;
         let ran = self.batch(&text, None).await;
         if whole {
             self.bridge().end_whole();
@@ -2488,7 +3027,7 @@ impl Session {
     async fn batch(&mut self, text: &str, params: Option<&ParamCtx>) -> io::Result<Flow> {
         self.current_text.clear();
         self.current_text.push_str(text);
-        let room = match room_to_read(text).await {
+        let room = match room_to_read(self.bridge.as_ref().map_or("", |b| b.database.name.as_str()), text).await {
             Ok(room) => room,
             Err(e) => {
                 self.error_token(&e);
@@ -2496,7 +3035,7 @@ impl Session {
                 return Ok(Flow::Abort);
             }
         };
-        let tokens = match self.tokens_of(text) {
+        let mut tokens = match self.tokens_of(text) {
             Ok(t) => t,
             Err(e) => {
                 self.error_token(&e);
@@ -2505,6 +3044,16 @@ impl Session {
             }
         };
         drop(room);
+        if let Some(held) = self.held_back(text, &mut tokens) {
+            return Ok(match held {
+                Ok(flow) => flow,
+                Err(e) => {
+                    self.error_token(&e);
+                    self.statement_done(tds::DONE_ERROR, 0, 0);
+                    Flow::Abort
+                }
+            });
+        }
         self.refresh_routines_for(text).await;
         if let Some(r) = self.procedure_ddl(text, &tokens).await {
             return Ok(match r {
@@ -2543,7 +3092,7 @@ impl Session {
             Ok(Err(e)) => {
                 // Only past a TRY (`try_depth`): whole statements were not
                 // classified, so only a plain compile error is undone.
-                self.batch_compile_error |= matches!(e.number, 102 | 156 | 170 | 195 | 4121);
+                self.batch_compile_error |= matches!(e.number, 102 | 156 | 170 | 191 | 195 | 4121);
                 self.error_token(&e);
                 self.statement_done(tds::DONE_ERROR, 0, 0);
                 Flow::Abort
@@ -2735,7 +3284,28 @@ impl Session {
             if let Err(e) = self.step().await {
                 return Ok(Err(e));
             }
-            match stmt {
+            // What a loop says without a row (PRINT, its row counts) adds up.
+            if self.wire.reply_len() > 64 * 1024 {
+                self.send_part().await?;
+            }
+            // Procedures that run each other add up.
+            if crate::core::stack_limit::low_for_a_statement() {
+                return Ok(Err(TsqlError::too_deep()));
+            }
+            // SET NOEXEC ON: a block is read for its SET NOEXEC OFF.
+            if self.noexec && matches!(stmt, Stmt::If { .. } | Stmt::While { .. }) {
+                return Ok(Ok(Flow::Next));
+            }
+            let first = match stmt {
+                Stmt::Simple(tokens) => tokens.first(),
+                Stmt::If { condition, .. } | Stmt::While { condition, .. } => condition.first(),
+                Stmt::Block(_) | Stmt::Try { .. } => None,
+            };
+            let at = first.map(|t| t.span.0);
+            if let Some(at) = at {
+                self.statement_at = at;
+            }
+            let mut r = async { match stmt {
                 Stmt::Simple(tokens) => self.simple(text, tokens, params).await,
                 Stmt::Block(body) => self.run_list(text, body, params).await,
                 Stmt::If {
@@ -2799,7 +3369,14 @@ impl Session {
                         }
                     }
                 }
+            } }.await;
+            // The line the statement starts on, the innermost that failed.
+            if let (Ok(Err(e)), Some(at)) = (&mut r, at)
+                && e.line == 0
+            {
+                e.line = line_at(text, at);
             }
+            r
         })
     }
 
@@ -2816,11 +3393,12 @@ impl Session {
             }
             None => tokens,
         };
+        self.fresh_extras().await;
         if let Some(p) = params {
             p.used.lock().clear();
         }
         let sql = self.translated(tokens.to_vec(), params, |t, env| translate::condition_query(t, env))?;
-        let bound = bound_values(params);
+        let bound = bound_values(params, &sql);
         let (_, rows) = self
             .fetch(&sql, &bound)
             .await
@@ -2849,7 +3427,8 @@ impl Session {
         match tokens {
             [t] => match &t.tok {
                 Tok::Str(s) => return Ok(Value::Str(String::from_utf8_lossy(s).into_owned())),
-                Tok::Num(n) => {
+                // (Not one the lexer wrote as a cast, `1e30`.)
+                Tok::Num(n) if is_plain_number(n) => {
                     return Ok(n
                         .parse::<i64>()
                         .map(Value::Int)
@@ -2867,7 +3446,9 @@ impl Session {
                 _ => {}
             },
             [m, t] if m.is_op("-") => {
-                if let Tok::Num(n) = &t.tok {
+                if let Tok::Num(n) = &t.tok
+                    && is_plain_number(n)
+                {
                     return Ok(n
                         .parse::<i64>()
                         .map(|v| Value::Int(-v))
@@ -2876,11 +3457,12 @@ impl Session {
             }
             _ => {}
         }
+        self.fresh_extras().await;
         if let Some(p) = params {
             p.used.lock().clear();
         }
         let sql = self.translated(tokens.to_vec(), params, |t, env| translate::value_query(t, env))?;
-        let bound = bound_values(params);
+        let bound = bound_values(params, &sql);
         let (oids, rows) = self
             .fetch(&sql, &bound)
             .await
@@ -2898,6 +3480,11 @@ impl Session {
                 format!("Must declare the scalar variable \"@{name}\"."),
             )
         })?;
+        // As its declared type holds it.
+        if let Some(held) = translate::held_as(&value, &var.declared) {
+            var.value = held?;
+            return Ok(());
+        }
         var.value = match (&value, var.numeric, var.string) {
             (Value::Str(s), true, _) => s
                 .trim()
@@ -2906,7 +3493,7 @@ impl Session {
                 .unwrap_or_else(|_| Value::Num(s.trim().to_string())),
             (Value::Int(n), _, true) => Value::Str(n.to_string()),
             (Value::Num(n), _, true) => Value::Str(n.clone()),
-            _ => held(value, var.number),
+            _ => value,
         };
         Ok(())
     }
@@ -2927,7 +3514,29 @@ impl Session {
         };
         let head = tokens.first().and_then(|t| t.upper()).unwrap_or_default();
         let next = tokens.get(1).and_then(|t| t.upper()).unwrap_or_default();
+        // The write behind a WITH.
+        let behind = translate::with_write::verb(tokens);
+        // It may make or drop what a later statement reads of the
+        // catalogue: that one reads again (`fresh_extras`).
+        if self.extras_wants.any
+            && matches!(
+                behind.unwrap_or(&head),
+                "CREATE" | "ALTER" | "DROP" | "GRANT" | "REVOKE" | "EXEC" | "EXECUTE" | "USE" | "ROLLBACK" | "INSERT" | "DELETE"
+            )
+        {
+            // Now for the statement itself, and again after it.
+            self.fresh_extras().await;
+            self.extras_stale = true;
+        }
+        let wants = self.extras_wants;
         let made_temp = temp_table_made(tokens);
+        if self.noexec {
+            if head == "SET" && next == "NOEXEC" && kw(tokens, 2, "OFF") {
+                self.noexec = false;
+                self.statement_done(0, 0, 0);
+            }
+            return Ok(Ok(Flow::Next));
+        }
         // SET FMTONLY ON: a query answers its columns; nothing else runs.
         if self.fmtonly
             && !matches!(
@@ -2935,6 +3544,10 @@ impl Session {
                 "SET" | "SELECT" | "DECLARE" | "IF" | "WHILE" | "BEGIN" | "EXEC" | "EXECUTE"
             )
         {
+            self.statement_done(0, 0, 0);
+            return Ok(Ok(Flow::Next));
+        }
+        if self.fmtonly && head == "SELECT" && find_top(tokens, 1, &["INTO"]).is_some() {
             self.statement_done(0, 0, 0);
             return Ok(Ok(Flow::Next));
         }
@@ -2951,6 +3564,11 @@ impl Session {
         let account = match head.as_str() {
             "CREATE" | "ALTER" | "DROP" | "GRANT" | "REVOKE" | "DENY" => super::accounts::translate(tokens),
             _ => None,
+        };
+        // Noted first: the connection may be cut off with the table made.
+        let noted = match (&made_temp, &self.bridge) {
+            (Some(table), Some(b)) => self.made.will_make(b, table),
+            _ => false,
         };
         let r: Result<Flow, TsqlError> = match head.as_str() {
             _ if account.is_some() => match account.expect("checked just above") {
@@ -2975,7 +3593,12 @@ impl Session {
             "OPEN" | "CLOSE" | "FETCH" | "DEALLOCATE" => {
                 self.cursor_statement(&head, tokens, params).await
             }
-            "MERGE" if !super::merge::is_insert_only(tokens) => self.merge(tokens, params).await,
+            _ if (head == "MERGE" || behind == Some("MERGE")) && self.rowcount_limit.is_some() => {
+                Err(TsqlError::unsupported("MERGE under SET ROWCOUNT"))
+            }
+            _ if behind == Some("MERGE") || (head == "MERGE" && !super::merge::is_insert_only(tokens)) => {
+                self.merge(tokens, params).await
+            }
             "SET" if matches!(tokens.get(1).map(|t| &t.tok), Some(Tok::UserVar(_))) => {
                 let Some(Tok::UserVar(name)) = tokens.get(1).map(|t| &t.tok) else {
                     unreachable!()
@@ -3007,7 +3630,7 @@ impl Session {
                     f
                 })
             }
-            "SET" => self.set_option(tokens).await.map(|f| {
+            "SET" => self.set_option(tokens, params).await.map(|f| {
                 self.statement_done(0, 0, 0);
                 f
             }),
@@ -3041,6 +3664,7 @@ impl Session {
                             class: 16,
                             state: 1,
                             message: m,
+                            line: 0,
                         }),
                         Err(e) => Err(e),
                     }
@@ -3115,27 +3739,11 @@ impl Session {
                 }
             }
             "EXEC" | "EXECUTE" => self.exec_statement(tokens, params).await,
-            "WAITFOR" => {
-                let delay = tokens.get(2).and_then(|t| match &t.tok {
-                    Tok::Str(s) => Some(String::from_utf8_lossy(s).into_owned()),
-                    _ => None,
-                });
-                match (next.as_str(), delay) {
-                    ("DELAY", Some(d)) => {
-                        let parts: Vec<f64> = d.split(':').filter_map(|p| p.parse().ok()).collect();
-                        let secs = parts.iter().fold(0.0, |acc, p| acc * 60.0 + p);
-                        if secs >= 0.0 {
-                            self.wait(std::time::Duration::from_secs_f64(secs.min(3600.0))).await.map(|_| Flow::Next)
-                        } else {
-                            Err(TsqlError::new(148, format!("Incorrect time syntax in time string '{d}' used with WAITFOR.")))
-                        }
-                    }
-                    _ => Err(TsqlError::unsupported("WAITFOR other than DELAY")),
-                }
+            "WAITFOR" => Box::pin(self.wait_for(&next, tokens, params)).await,
+            "GRANT" | "DENY" | "REVOKE" | "DBCC" | "BACKUP" | "RESTORE" | "GOTO" => {
+                Err(TsqlError::unsupported(&head))
             }
-            "GRANT" | "DENY" | "REVOKE" | "DBCC" | "BACKUP" | "RESTORE" | "GOTO" | "KILL" => {
-                Err(TsqlError::unsupported(head))
-            }
+            "KILL" => self.kill(tokens),
             "ALTER" if next == "DATABASE" => {
                 // SET SINGLE_USER, RECOVERY, COLLATE …: storage and access
                 // settings the engine does not have.
@@ -3162,6 +3770,7 @@ impl Session {
                 if self.names.dirty {
                     self.ensure_names().await;
                 }
+                self.fresh_extras().await;
                 if let Some(p) = params {
                     p.used.lock().clear();
                 }
@@ -3186,35 +3795,62 @@ impl Session {
                 }
                 let translated = match translated {
                     Ok(mut f) if self.fmtonly && f.kind == Kind::Query => {
+                        *self.recursion_levels.get_mut() = u32::MAX;
                         if let Some(last) = f.statements.last_mut() {
                             // LIMIT 0 on the query itself keeps its columns'
                             // declared types (a derived table loses their
                             // precision and length).
+                            *last = no_rows(last);
+                        }
+                        Ok(f)
+                    }
+                    Ok(mut f) if self.rowcount_limit.is_some() && f.kind == Kind::Query => {
+                        // The engine stops at the limit when the query has
+                        // none of its own; `exchange` counts in any case.
+                        if let (Some(limit), Some(last)) = (self.rowcount_limit, f.statements.last_mut()) {
                             let lower = last.to_ascii_lowercase();
-                            *last = if lower.contains(" limit ")
-                                || lower.contains(" union ")
-                                || lower.contains(" for update")
+                            if lower.starts_with("select ")
+                                && ![" limit ", " offset ", " union ", " except ", " intersect ", " for ", " fetch "]
+                                    .iter()
+                                    .any(|w| lower.contains(w))
                             {
-                                format!("SELECT * FROM ({last}) AS __fmtonly LIMIT 0")
-                            } else {
-                                format!("{last} LIMIT 0")
-                            };
+                                last.push_str(&format!(" LIMIT {limit}"));
+                            }
                         }
                         Ok(f)
                     }
                     other => other,
                 };
                 match translated {
-                    Ok(forward) => match self.forward(forward, params).await? {
-                        Ok(()) => Ok(Flow::Next),
-                        Err(e) => Err(e),
-                    },
+                    Ok(forward) => {
+                        match self.forward(forward, params).await? {
+                            Ok(()) => Ok(Flow::Next),
+                            Err(e) => Err(e),
+                        }
+                    }
                     Err(e) => Err(e),
                 }
             }
         };
-        if let (Ok(_), Some(name)) = (&r, made_temp) {
-            self.note_temp(name);
+        if let Some(name) = made_temp {
+            if r.is_ok() {
+                self.note_temp(name);
+            } else if noted && let Some(b) = &self.bridge {
+                self.made.forget(b, &name);
+            }
+        } else if r.is_ok() && head == "DROP" && next == "TABLE" && !self.made.is_empty() {
+            for t in tokens {
+                if let (Tok::Quoted(q), Some(b)) = (&t.tok, &self.bridge)
+                    && q.starts_with(crate::sqlcompat::TEMP_PREFIX)
+                {
+                    self.made.forget(b, q);
+                }
+            }
+        }
+        // What an EXEC ran asked for its own.
+        if self.extras_wants != wants {
+            self.extras_wants = wants;
+            self.extras_stale = true;
         }
         Ok(r)
     }
@@ -3281,8 +3917,8 @@ impl Session {
                     value: Value::Null,
                     string,
                     numeric,
-                    number: number_type(&part[k..]),
                     ansi: matches!(ty.as_str(), "CHAR" | "VARCHAR" | "TEXT"),
+                    declared: translate::type_tokens(part.get(k..).unwrap_or_default()),
                 },
             );
             if let Some(eq) = part.iter().position(|t| t.is_op("=")) {
@@ -3307,11 +3943,14 @@ impl Session {
         else {
             return Err(TsqlError::syntax("an assignment SELECT was expected"));
         };
-        let bound = bound_values(params);
-        let (oids, rows) = self
+        let bound = bound_values(params, &sql);
+        let (oids, mut rows) = self
             .fetch(&sql, &bound)
             .await
             .map_err(|e| self.engine_error(&e))?;
+        if let Some(limit) = self.rowcount_limit {
+            rows.truncate(limit.min(usize::MAX as u64) as usize);
+        }
         if accumulates && rows.len() > 1 {
             return Err(TsqlError::unsupported(
                 "SELECT @v = … @v … over more than one row (it folds row by row; use STRING_AGG or SUM)",
@@ -3404,6 +4043,7 @@ impl Session {
                 class: severity.min(18),
                 state,
                 message: text,
+                line: 0,
             })
         }
     }
@@ -3449,15 +4089,34 @@ impl Session {
         Ok(Flow::Next)
     }
 
-    async fn set_option(&mut self, tokens: &[Token]) -> Result<Flow, TsqlError> {
+    async fn set_option(&mut self, tokens: &[Token], params: Option<&ParamCtx>) -> Result<Flow, TsqlError> {
+        // `SET ANSI_NULLS, QUOTED_IDENTIFIER ON`: each takes the value.
+        let mut options = vec![tokens.get(1).and_then(|t| t.upper()).unwrap_or_default()];
+        while tokens.get(options.len() * 2).is_some_and(|t| t.is_op(",")) {
+            options.push(tokens.get(options.len() * 2 + 1).and_then(|t| t.upper()).unwrap_or_default());
+        }
+        for option in &options {
+            self.set_one_option(option, options.len() > 1, tokens, params).await?;
+        }
+        Ok(Flow::Next)
+    }
+
+    /// `option` (upper case) of the SET statement `tokens`; `listed` when it
+    /// names several.
+    async fn set_one_option(
+        &mut self,
+        option: &str,
+        listed: bool,
+        tokens: &[Token],
+        params: Option<&ParamCtx>,
+    ) -> Result<(), TsqlError> {
         let words: Vec<String> = tokens.iter().skip(1).filter_map(|t| t.upper()).collect();
-        let first = words.first().cloned().unwrap_or_default();
         let on = || words.last().map(|w| w == "ON").unwrap_or(false);
-        match first.as_str() {
+        match option {
             "NOCOUNT" => self.nocount = on(),
             "XACT_ABORT" => self.xact_abort = on(),
             "IMPLICIT_TRANSACTIONS" => self.implicit_transactions = on(),
-            "TRANSACTION" => {
+            "TRANSACTION" | "TRAN" => {
                 let at = words.iter().position(|w| w == "LEVEL").ok_or_else(|| {
                     TsqlError::syntax("SET TRANSACTION ISOLATION LEVEL was expected")
                 })?;
@@ -3498,25 +4157,474 @@ impl Session {
                     .map_err(|e| self.engine_error(&e))?;
             }
             "ROWCOUNT" => {
-                let n = render_value(&tokens[2..]).unwrap_or_default();
-                if n != "0" {
-                    return Err(TsqlError::unsupported("SET ROWCOUNT (use TOP)"));
-                }
+                let n = self
+                    .evaluate(&tokens[2..], params)
+                    .await?
+                    .text()
+                    .and_then(|t| t.trim().parse::<u64>().ok())
+                    .ok_or_else(|| TsqlError::syntax("SET ROWCOUNT takes a number of rows"))?;
+                self.rowcount_limit = (n > 0).then_some(n);
+            }
+            "CONTEXT_INFO" => {
+                let mut bytes = match self.evaluate_hex(&tokens[2..], params).await? {
+                    Some(b) if b.len() <= 128 => b,
+                    _ => return Err(TsqlError::syntax("SET CONTEXT_INFO takes a varbinary(128)")),
+                };
+                bytes.resize(128, 0);
+                self.context_info = Some(bytes);
             }
             "FMTONLY" => self.fmtonly = on(),
-            "NOEXEC" | "PARSEONLY" if on() => {
-                return Err(TsqlError::unsupported(format!("SET {first} ON")));
+            "NOEXEC" => self.noexec = on(),
+            // Settled before the batch ran (`held_back`), which reads it alone.
+            "PARSEONLY" if listed && on() => return Err(TsqlError::unsupported("SET PARSEONLY ON in a list of options")),
+            "PARSEONLY" => {}
+            "SHOWPLAN_ALL" | "SHOWPLAN_TEXT" | "SHOWPLAN_XML" if on() => return Err(plan::not_alone()),
+            // These would change answers the engine gives one way: taken at
+            // the value it works by, which drivers send, and refused at any
+            // other.
+            "CONCAT_NULL_YIELDS_NULL" if !on() => {
+                return Err(TsqlError::unsupported("SET CONCAT_NULL_YIELDS_NULL OFF"));
             }
-            "SHOWPLAN_ALL" | "SHOWPLAN_TEXT" | "SHOWPLAN_XML" if on() => {
-                return Err(TsqlError::unsupported(format!("SET {first} ON")));
+            "NUMERIC_ROUNDABORT" if on() => return Err(TsqlError::unsupported("SET NUMERIC_ROUNDABORT ON")),
+            "DATEFIRST" => {
+                let day = self.evaluate(&tokens[2..], params).await?.text().unwrap_or_default();
+                if day.trim() != "7" {
+                    return Err(TsqlError::unsupported(format!("SET DATEFIRST {} (the week starts on day 7, Sunday)", day.trim())));
+                }
             }
-            // Accepted, with no effect here: ANSI_NULLS, QUOTED_IDENTIFIER,
-            // ANSI_WARNINGS, ANSI_PADDING, ARITHABORT, CONCAT_NULL_YIELDS_NULL,
-            // TEXTSIZE, DATEFORMAT, DATEFIRST, LANGUAGE, DEADLOCK_PRIORITY,
-            // STATISTICS, IDENTITY_INSERT, CONTEXT_INFO, ...
-            _ => {}
+            "LANGUAGE" => {
+                let name = match tokens.get(2).and_then(|t| t.ident()) {
+                    Some(n) => n.to_string(),
+                    None => self.evaluate(&tokens[2..], params).await?.text().unwrap_or_default(),
+                };
+                if !["us_english", "English"].iter().any(|n| n.eq_ignore_ascii_case(name.trim())) {
+                    return Err(TsqlError::unsupported(format!("SET LANGUAGE {} (us_english is)", name.trim())));
+                }
+            }
+            // `SET (…)` is the tail of an ALTER refused before it.
+            "" if tokens.get(1).is_some_and(|t| t.is_op("(")) => {}
+            "" => return Err(TsqlError::syntax("Incorrect syntax near the keyword 'SET'.")),
+            o if WITHOUT_EFFECT.contains(&o) => {}
+            // `SET CONSTRAINTS ALL DEFERRED`, `SET ROLE r`: no T-SQL option.
+            // Passed over, it told a client that asked for something else
+            // that it was done.
+            _ => {
+                let written = tokens.iter().skip(1).filter_map(|t| t.ident()).find(|w| w.eq_ignore_ascii_case(option));
+                let mut e = TsqlError::new(195, format!("'{}' is not a recognized SET option.", written.unwrap_or(option)));
+                e.class = 15;
+                return Err(e);
+            }
         }
+        Ok(())
+    }
+
+    /// `0x…` or a binary variable's bytes; `None` for anything else.
+    async fn evaluate_hex(&mut self, tokens: &[Token], params: Option<&ParamCtx>) -> Result<Option<Vec<u8>>, TsqlError> {
+        if let [t] = tokens
+            && let Tok::Hex(b) = &t.tok
+        {
+            return Ok(Some(b.clone()));
+        }
+        Ok(match self.evaluate(tokens, params).await? {
+            Value::Bytes(b) => Some(b),
+            // A binary the engine answered, as its text.
+            Value::Str(s) => s.strip_prefix("\\x").and_then(|h| {
+                (0..h.len()).step_by(2).map(|k| h.get(k..k + 2).and_then(|b| u8::from_str_radix(b, 16).ok())).collect()
+            }),
+            _ => None,
+        })
+    }
+
+    /// Whether the login sees an object of this (engine) name.
+    fn object_seen(&self, name: &str) -> bool {
+        let database = &self.bridge.as_ref().expect("an open session has a bridge").database;
+        database.has_table(name)
+            || self.extras.views.iter().any(|v| v.name == name)
+            || self.routine_cache.iter().flatten().any(|(n, _)| n == name)
+    }
+
+    /// `WAITFOR DELAY 'hh:mm[:ss[.mmm]]'` and `WAITFOR TIME 'hh:mm[:ss]'`, a
+    /// string or a variable. The wait is a statement of the session: its
+    /// `statement_timeout`, a tenant's limit, a cancel and the end of the
+    /// session stop it.
+    async fn wait_for(&mut self, kind: &str, tokens: &[Token], params: Option<&ParamCtx>) -> Result<Flow, TsqlError> {
+        if !matches!(kind, "DELAY" | "TIME") {
+            return Err(TsqlError::unsupported("WAITFOR other than DELAY and TIME"));
+        }
+        let mut time = tokens.get(2..).unwrap_or_default();
+        while let Some((last, before)) = time.split_last()
+            && last.is_op(";")
+        {
+            time = before;
+        }
+        let (text, dated) = match time {
+            [t] => match &t.tok {
+                Tok::Str(s) => (String::from_utf8_lossy(s).into_owned(), false),
+                Tok::UserVar(_) => match self.evaluate(time, params).await? {
+                    Value::Int(_) => {
+                        return Err(TsqlError::new(9815, "Waitfor delay and waitfor time cannot be of type int."));
+                    }
+                    // A datetime variable holds a date too.
+                    value => (value.text().unwrap_or_default(), true),
+                },
+                _ => return Err(TsqlError::syntax("Incorrect syntax near the keyword 'WAITFOR'.")),
+            },
+            _ => return Err(TsqlError::syntax("Incorrect syntax near the keyword 'WAITFOR'.")),
+        };
+        let Some(wanted) = time_of_day(&text, dated) else {
+            let mut e =
+                TsqlError::new(148, format!("Incorrect time syntax in time string '{text}' used with WAITFOR."));
+            e.class = 15;
+            return Err(e);
+        };
+        let seconds = if kind == "DELAY" {
+            wanted
+        } else {
+            // The next time the server's clock shows it, which is the clock
+            // GETDATE() reads; in a transaction that one stands still.
+            let (_, rows) = self
+                .read_guarded("SELECT clock_timestamp()::timestamp AS t", false)
+                .await
+                .map_err(|e| self.engine_error(&e))?;
+            let now = rows
+                .into_iter()
+                .next()
+                .and_then(|r| r.into_iter().next().flatten())
+                .and_then(|t| time_of_day(&t, true))
+                .ok_or_else(|| TsqlError::new(148, "The server's time could not be read."))?;
+            (wanted - now).rem_euclid(86_400.0)
+        };
+        self.wait(std::time::Duration::from_secs_f64(seconds)).await.map(|_| Flow::Next)
+    }
+
+    /// `sp_helptext`: an object's definition, a row a line.
+    async fn help_text(&mut self, object: &str) -> Result<Flow, TsqlError> {
+        self.refresh_routines_for("sys.sql_modules").await;
+        let query = format!("SELECT OBJECT_DEFINITION(OBJECT_ID(N'{}')) AS d", object.replace('\'', "''"));
+        let tokens = self.tokens_of(&query)?;
+        let forward = self.translated(tokens, None, |t, env| translate::translate(&query, t, env))?;
+        let sql = forward.statements.last().cloned().unwrap_or_default();
+        let (_, rows) = self.read_guarded(&sql, false).await.map_err(|e| self.engine_error(&e))?;
+        let Some(text) = rows.into_iter().next().and_then(|r| r.into_iter().next().flatten()) else {
+            let name = engine_key(&lex::last_name_part(object).to_lowercase()).into_owned();
+            return Err(if self.object_seen(&name) {
+                TsqlError::new(15197, format!("There is no text for object '{object}'."))
+            } else {
+                self.no_object(object)
+            });
+        };
+        let rows = text.split_inclusive('\n').flat_map(text_rows).map(|l| vec![Some(l)]).collect();
+        self.send_rows(&[cursors::field("Text", 1043, 255 + 4)], rows);
         Ok(Flow::Next)
+    }
+
+    fn no_object(&self, object: &str) -> TsqlError {
+        let database = Scope { s: self, params: None }.database_name().to_string();
+        TsqlError::new(15009, format!("The object '{object}' does not exist in database '{database}' or is invalid for this operation."))
+    }
+
+    /// `sp_addextendedproperty`, `sp_updateextendedproperty` and
+    /// `sp_dropextendedproperty` of `MS_Description`: the comment on a
+    /// table, a view or one of their columns, the one property kept.
+    async fn extended_property(&mut self, procedure: &str, named: &[(Option<String>, Option<String>)]) -> Result<Flow, TsqlError> {
+        let dropping = procedure == "sp_dropextendedproperty";
+        // sp_dropextendedproperty takes no value.
+        let at = |k: usize| if dropping && k > 0 { k - 1 } else { k };
+        let arg = |name: &str, k: usize| catalog::argument(named, name, at(k)).map(str::to_string);
+        let property = arg("name", 0).unwrap_or_default();
+        if !property.eq_ignore_ascii_case("MS_Description") {
+            return Err(TsqlError::unsupported(format!("the extended property '{property}' (only MS_Description, a comment, is kept)")));
+        }
+        let value = if dropping { None } else { arg("value", 1) };
+        let level = |n: &str, k: usize| arg(n, k).map(|t| t.to_ascii_uppercase());
+        let (kind, object) = match (level("level1type", 4).as_deref(), arg("level1name", 5)) {
+            (Some("TABLE"), Some(o)) => ("TABLE", o),
+            (Some("VIEW"), Some(o)) => ("VIEW", o),
+            _ => return Err(TsqlError::unsupported("an extended property of anything but a table, a view or a column")),
+        };
+        let column = match (level("level2type", 6).as_deref(), arg("level2name", 7)) {
+            (None, _) => None,
+            (Some("COLUMN"), Some(c)) => Some(c),
+            _ => return Err(TsqlError::unsupported("an extended property of a constraint, an index or a parameter")),
+        };
+        self.extras_wants = Wants { any: true, views: true, columns: false, comments: true, ..self.extras_wants };
+        self.read_extras().await;
+        let relation = engine_key(&lex::encode_dots(object.to_lowercase())).into_owned();
+        let shown = match &column {
+            None => format!("dbo.{object}"),
+            Some(c) => format!("dbo.{object}.{c}"),
+        };
+        if !self.object_seen(&relation) {
+            return Err(TsqlError::new(15135, format!("Object is invalid. Extended properties are not permitted on '{shown}', or the object does not exist.")));
+        }
+        let key = column.as_deref().map(|c| engine_key(&lex::encode_dots(c.to_lowercase())).into_owned());
+        let there = self.extras.comments.iter().any(|(t, c, _)| {
+            *t == relation && c.as_ref().map(|c| c.to_lowercase()) == key
+        });
+        if procedure == "sp_addextendedproperty" && there {
+            return Err(TsqlError::new(15233, format!("Property cannot be added. Property '{property}' already exists for '{shown}'.")));
+        }
+        if procedure != "sp_addextendedproperty" && !there {
+            return Err(TsqlError::new(15217, format!("Property cannot be updated or deleted. Property '{property}' does not exist for '{shown}'.")));
+        }
+        let body = value.as_deref().map_or_else(|| "NULL".to_string(), translate::sql_str);
+        let table = ident_sql(&lex::encode_dots(object));
+        let sql = match &column {
+            None => format!("COMMENT ON {kind} {table} IS {body}"),
+            Some(c) => format!("COMMENT ON COLUMN {table}.{} IS {body}", ident_sql(&lex::encode_dots(c.clone()))),
+        };
+        self.silent_guarded(&sql).await.map_err(|e| self.engine_error(&e))?;
+        self.extras_stale = true;
+        self.statement_done(0, 0, 0);
+        Ok(Flow::Next)
+    }
+
+    /// The columns `sql` answers, none of it run; empty for one that answers
+    /// none.
+    async fn describe_sql(&mut self, sql: &str, declarations: &str) -> Result<Vec<PgField>, TsqlError> {
+        let decls = parse_declarations(declarations)?;
+        let values = vec![ParamValue::Null; decls.len()];
+        let ctx = ParamCtx { decls, values, used: parking_lot::Mutex::new(Vec::new()) };
+        let room = room_to_read(self.bridge.as_ref().map_or("", |b| b.database.name.as_str()), sql).await?;
+        let tokens = self.tokens_of(sql)?;
+        drop(room);
+        self.refresh_routines_for(sql).await;
+        let Some(tokens) = first_query(&self.statements_of(&tokens)?).map(<[Token]>::to_vec) else { return Ok(Vec::new()) };
+        let forward = self.translated(tokens, Some(&ctx), |t, env| translate::translate(sql, t, env))?;
+        if forward.kind != Kind::Query {
+            return Err(TsqlError::unsupported("describing a statement that writes"));
+        }
+        *self.recursion_levels.get_mut() = u32::MAX;
+        let query = no_rows(forward.statements.last().map(String::as_str).unwrap_or_default());
+        let bound = bound_values(Some(&ctx), &query);
+        let (fields, _) = self.fetch_guarded(&query, &bound).await.map_err(|e| self.engine_error(&e))?;
+        Ok(self.fields_shown(fields, &forward))
+    }
+
+    /// [`Self::fetch_fields`], savepoint-guarded in a transaction.
+    async fn fetch_guarded(
+        &mut self,
+        sql: &str,
+        params: &[(i16, Option<Vec<u8>>, u32)],
+    ) -> Result<(Vec<PgField>, Vec<Vec<Option<String>>>), PgNotice> {
+        let guard = self.bridge().in_block();
+        if guard {
+            self.silent(&format!("SAVEPOINT {ROUTINE_SAVEPOINT}")).await?;
+        }
+        let r = self.fetch_fields(sql, params).await;
+        if guard {
+            if r.is_err() {
+                let _ = self.silent(&format!("ROLLBACK TO SAVEPOINT {ROUTINE_SAVEPOINT}")).await;
+            }
+            let _ = self.silent(&format!("RELEASE SAVEPOINT {ROUTINE_SAVEPOINT}")).await;
+        }
+        r
+    }
+
+    /// The engine's columns as `exchange` sends `forward`'s: their declared
+    /// names, no name for an expression, a time read with its 100 ns digit as
+    /// that time type.
+    fn fields_shown(&self, fields: Vec<PgField>, forward: &Forward) -> Vec<PgField> {
+        fields
+            .into_iter()
+            .map(|mut f| {
+                let tick = forward.ticks.iter().find(|(n, t)| *n == f.name && tick_carrier(t) == f.type_oid).map(|(_, t)| *t);
+                (f.type_oid, f.type_modifier) = match tick {
+                    None => (f.type_oid, f.type_modifier),
+                    Some("int") => (23, -1),
+                    Some("tinyint") => (20, crate::core::db_type::U8_TYPMOD),
+                    Some("smallint") => (21, -1),
+                    Some("datetimeoffset") => (1184, -1),
+                    Some("time") => (1083, -1),
+                    Some(_) => (1114, -1),
+                };
+                if f.name.starts_with("?column?") {
+                    f.name = String::new();
+                } else if f.table_oid != 0 && !forward.aliases.iter().any(|a| *a == f.name) {
+                    f.name = self.names.column_shown(&f.name, f.table_oid);
+                }
+                f
+            })
+            .collect()
+    }
+
+    /// The API cursor procedures (`sp_cursoropen`, …), by their arguments in
+    /// order: ODBC, OLE DB and JDBC call them for a cursor of the server's.
+    /// The rows are read when it opens (a static, read-only cursor, which the
+    /// scroll and concurrency options answer). Returns the output
+    /// arguments' values by place.
+    async fn api_cursor(&mut self, name: &str, args: &[tds::Param]) -> Result<Vec<(usize, i64)>, TsqlError> {
+        let text = |k: usize| match args.get(k).map(|p| &p.value) {
+            Some(ParamValue::Text(t)) => t.clone(),
+            Some(ParamValue::Bytes(b)) => String::from_utf8_lossy(b).into_owned(),
+            _ => String::new(),
+        };
+        let int = |k: usize| match args.get(k).map(|p| &p.value) {
+            Some(ParamValue::Text(t)) => t.trim().parse::<i64>().ok(),
+            _ => None,
+        };
+        let rest = |k: usize| &args[k.min(args.len())..];
+        match name {
+            "sp_cursoropen" => {
+                let decls = parse_declarations(&text(5))?;
+                let values = bind_values(&decls, rest(6));
+                let (cursor, rows) = self.open_api_cursor(&text(1), decls, values).await?;
+                Ok(vec![(0, cursor), (2, cursors::scroll_answered(int(2))), (3, cursors::READ_ONLY), (4, rows)])
+            }
+            "sp_cursorprepare" => {
+                let handle = self.prepare_text(text(2), &text(1))?;
+                Ok(vec![(0, handle), (4, cursors::scroll_answered(int(4))), (5, cursors::READ_ONLY)])
+            }
+            "sp_cursorprepexec" => {
+                let handle = self.prepare_text(text(3), &text(2))?;
+                let decls = parse_declarations(&text(2))?;
+                let values = bind_values(&decls, rest(7));
+                let (cursor, rows) = self.open_api_cursor(&text(3), decls, values).await?;
+                Ok(vec![(0, handle), (1, cursor), (4, cursors::scroll_answered(int(4))), (5, cursors::READ_ONLY), (6, rows)])
+            }
+            "sp_cursorexecute" => {
+                let prepared = int(0)
+                    .and_then(|h| i32::try_from(h).ok())
+                    .and_then(|h| self.prepared.get(&h).cloned())
+                    .ok_or_else(|| TsqlError::new(8179, "Could not find prepared statement with handle."))?;
+                let values = bind_values(&prepared.decls, rest(5));
+                let (cursor, rows) = self.open_api_cursor(&prepared.sql, prepared.decls, values).await?;
+                Ok(vec![(1, cursor), (2, cursors::scroll_answered(int(2))), (3, cursors::READ_ONLY), (4, rows)])
+            }
+            "sp_cursorunprepare" => {
+                if let Some(h) = int(0).and_then(|h| i32::try_from(h).ok()) {
+                    self.prepared.remove(&h);
+                }
+                Ok(Vec::new())
+            }
+            "sp_cursorfetch" => {
+                let cursor = self.api_cursor_of(int(0))?;
+                let kind = int(1).unwrap_or(cursors::NEXT);
+                if kind & cursors::INFO != 0 {
+                    return Ok(vec![(2, cursor.position()), (3, cursor.rows.len() as i64)]);
+                }
+                let window = cursor
+                    .fetch(kind, int(2).unwrap_or(0), int(3).unwrap_or(1))
+                    .ok_or_else(|| TsqlError::new(16911, format!("The fetch type {kind} is not one sp_cursorfetch takes.")))?;
+                let (fields, rows) = (cursor.fields.clone(), cursor.rows[window].to_vec());
+                self.send_rows(&fields, rows);
+                Ok(Vec::new())
+            }
+            "sp_cursorclose" => {
+                if int(0) == Some(-1) {
+                    self.server_cursors.clear();
+                    return Ok(Vec::new());
+                }
+                self.api_cursor_of(int(0))?;
+                if let Some(h) = int(0).and_then(|h| i32::try_from(h).ok()) {
+                    self.server_cursors.remove(&h);
+                }
+                Ok(Vec::new())
+            }
+            // A cursor's name, for a positioned update, which is refused.
+            "sp_cursoroption" => Ok(Vec::new()),
+            _ => Err(TsqlError::unsupported("an update through an API cursor (its cursors are read-only)")),
+        }
+    }
+
+    fn api_cursor_of(&mut self, handle: Option<i64>) -> Result<&mut cursors::ServerCursor, TsqlError> {
+        // 0 is no cursor's handle.
+        let handle = handle.and_then(|h| i32::try_from(h).ok()).unwrap_or(0);
+        match self.server_cursors.get_mut(&handle) {
+            Some(open) => Ok(&mut open.cursor),
+            None => Err(TsqlError::new(16909, "The cursor identifier value provided is not valid.")),
+        }
+    }
+
+    fn prepare_text(&mut self, sql: String, declarations: &str) -> Result<i64, TsqlError> {
+        let decls = parse_declarations(declarations)?;
+        let (sql, kept) = self.kept_statement(&sql, declarations.len(), decls.len())?;
+        let handle = self.next_handle;
+        self.next_handle += 1;
+        self.prepared.insert(handle, Prepared { sql, decls, _kept: kept });
+        Ok(i64::from(handle))
+    }
+
+    /// A statement to prepare, as the sessions that prepared the same share
+    /// it, and its place among what the session keeps, where that is counted.
+    fn kept_statement(
+        &mut self,
+        sql: &str,
+        declarations: usize,
+        params: usize,
+    ) -> Result<(StdArc<str>, Option<StdArc<crate::core::kept::Kept>>), TsqlError> {
+        let database = self.bridge().database_name.clone();
+        let bytes = crate::core::kept::statement_bytes(sql.len() + declarations, params);
+        let sql = self.kept.text(&database, sql);
+        match self.kept.keep_statement(&database, bytes, true, Some(&sql)) {
+            Ok(kept) => Ok((sql, kept.map(StdArc::new))),
+            Err(full) => Err(TsqlError::new(701, full.message())),
+        }
+    }
+
+    /// Runs `sql` into a cursor and answers its columns; its handle and row
+    /// count. A statement that is no single SELECT runs as it is, with no
+    /// cursor (handle 0), as SQL Server does.
+    async fn open_api_cursor(&mut self, sql: &str, decls: Vec<Decl>, values: Vec<ParamValue>) -> Result<(i64, i64), TsqlError> {
+        let ctx = ParamCtx { decls, values, used: parking_lot::Mutex::new(Vec::new()) };
+        let room = room_to_read(self.bridge.as_ref().map_or("", |b| b.database.name.as_str()), sql).await?;
+        let tokens = self.tokens_of(sql)?;
+        drop(room);
+        let stmts = self.statements_of(&tokens)?;
+        let query = match &stmts[..] {
+            [Stmt::Simple(t)] if (kw(t, 0, "SELECT") || kw(t, 0, "WITH"))
+                && find_top(t, 0, &["INTO"]).is_none()
+                && translate::with_write::verb(t).is_none() =>
+            {
+                Some(t.clone())
+            }
+            _ => None,
+        };
+        let Some(query) = query else {
+            Box::pin(self.nested_batch(sql, Some(&ctx))).await?;
+            return Ok((0, -1));
+        };
+        self.refresh_routines_for(sql).await;
+        let query = self.bind_names(&query).unwrap_or(query);
+        let forward = self.translated(query, Some(&ctx), |t, env| translate::translate(sql, t, env))?;
+        if forward.kind != Kind::Query || forward.statements.len() != 1 {
+            return Err(TsqlError::unsupported("an API cursor over a statement that writes"));
+        }
+        let bound = bound_values(Some(&ctx), &forward.statements[0]);
+        let (fields, mut rows) = self.fetch_guarded(&forward.statements[0], &bound).await.map_err(|e| self.engine_error(&e))?;
+        let mut fields = self.fields_shown(fields, &forward);
+        // A numeric of no declared scale: the most any row needs, the same
+        // in every fetch.
+        for (k, f) in fields.iter_mut().enumerate().filter(|(_, f)| f.type_oid == 1700 && f.type_modifier < 4) {
+            let (mut int, mut frac) = (1usize, 0usize);
+            for v in rows.iter().filter_map(|r| r.get(k)?.as_deref()) {
+                let (i, d) = tds::decimal_shape(v);
+                (int, frac) = (int.max(i), frac.max(d));
+            }
+            let frac = frac.min(38 - int.min(38));
+            f.type_modifier = ((((int + frac).clamp(1, 38) as i32) << 16) | frac as i32) + 4;
+        }
+        // Each row's state, the last column of every fetch: 1, fetched.
+        fields.push(cursors::field("ROWSTAT", 23, -1));
+        for row in &mut rows {
+            row.push(Some("1".to_string()));
+        }
+        let bytes: usize = rows
+            .iter()
+            .map(|r| (r.len() + 1) * std::mem::size_of::<Option<String>>() + r.iter().flatten().map(String::len).sum::<usize>())
+            .sum();
+        let database = self.bridge().database_name.clone();
+        let kept = self
+            .kept
+            .keep(&database, bytes as u64, false)
+            .map_err(|_| TsqlError::new(701, "the cursors and prepared statements of this database's sessions take all the memory they may"))?;
+        let count = rows.len() as i64;
+        self.send_rows(&fields, Vec::new());
+        let handle = self.next_handle;
+        self.next_handle += 1;
+        let cursor = i64::from(handle);
+        self.server_cursors.insert(handle, ApiCursor { cursor: cursors::ServerCursor::new(fields, rows), _kept: kept });
+        Ok((cursor, count))
     }
 
     /// EXEC: a string as a batch, or one of the system procedures.
@@ -3621,7 +4729,51 @@ impl Session {
             });
             out_vars.push(out_var);
         }
+        // The arguments as text, for the help procedures.
+        let named_texts: Vec<(Option<String>, Option<String>)> = named.iter().map(|(n, v)| (n.clone(), v.text())).collect();
         match name.as_str() {
+            "sp_helptext" => {
+                let object = catalog::argument(&named_texts, "objname", 0).unwrap_or_default().to_string();
+                self.help_text(&object).await
+            }
+            "sp_addextendedproperty" | "sp_updateextendedproperty" | "sp_dropextendedproperty" => {
+                self.extended_property(&name, &named_texts).await
+            }
+            "sp_describe_first_result_set" => {
+                let sql = catalog::argument(&named_texts, "tsql", 0).unwrap_or_default().to_string();
+                let declarations = catalog::argument(&named_texts, "params", 1).unwrap_or_default().to_string();
+                let fields = self.describe_sql(&sql, &declarations).await?;
+                let (columns, rows) = cursors::described(&fields);
+                self.send_rows(&columns, rows);
+                Ok(Flow::Next)
+            }
+            // The registry of a Windows server: nothing is found in it, and
+            // an output keeps what it had.
+            "xp_regread" | "xp_instance_regread" => {
+                self.statement_done(0, 0, 0);
+                Ok(Flow::Next)
+            }
+            cursor if cursor.starts_with("sp_cursor") => {
+                let args: Vec<tds::Param> = named
+                    .iter()
+                    .map(|(_, v)| tds::Param {
+                        name: String::new(),
+                        output: false,
+                        value: match v {
+                            Value::Null => ParamValue::Null,
+                            Value::Bytes(b) => ParamValue::Bytes(b.clone()),
+                            other => ParamValue::Text(other.text().unwrap_or_default()),
+                        },
+                        oid: 0,
+                    })
+                    .collect();
+                for (k, v) in self.api_cursor(cursor, &args).await? {
+                    if let Some(Some(var)) = out_vars.get(k) {
+                        self.assign(var, Value::Int(v))?;
+                    }
+                }
+                Ok(Flow::Next)
+            }
             "sp_executesql" => {
                 let stmt = named
                     .first()
@@ -3660,18 +4812,32 @@ impl Session {
                 self.nested_batch(&stmt, Some(&ctx)).await
             }
             "sp_rename" => {
-                let old = values.first().and_then(|v| v.text()).unwrap_or_default();
-                let new = values.get(1).and_then(|v| v.text()).unwrap_or_default();
-                let kind = values
-                    .get(2)
-                    .and_then(|v| v.text())
-                    .unwrap_or_default()
-                    .to_ascii_uppercase();
+                let old = catalog::argument(&named_texts, "objname", 0).unwrap_or_default().to_string();
+                let new = catalog::argument(&named_texts, "newname", 1).unwrap_or_default().to_string();
+                let kind = catalog::argument(&named_texts, "objtype", 2).unwrap_or_default().to_ascii_uppercase();
+                if old.is_empty() || new.is_empty() {
+                    return Err(TsqlError::new(
+                        201,
+                        format!(
+                            "Procedure or function 'sp_rename' expects parameter '@{}', which was not supplied.",
+                            if old.is_empty() { "objname" } else { "newname" }
+                        ),
+                    ));
+                }
+                if !matches!(kind.as_str(), "" | "OBJECT" | "COLUMN" | "INDEX") {
+                    return Err(TsqlError::unsupported(format!("sp_rename of a {kind}")));
+                }
                 let parts: Vec<String> = lex::name_parts(&old)
                     .into_iter()
                     .map(|p| p.to_lowercase())
                     .filter(|p| p != "dbo")
                     .collect();
+                if kind == "COLUMN" && parts.len() < 2 {
+                    return Err(TsqlError::new(
+                        15248,
+                        "Either the parameter @objname is ambiguous or the claimed @objtype (COLUMN) is wrong.",
+                    ));
+                }
                 let new = lex::encode_dots(new.trim_matches(['[', ']']).to_string());
                 // The declared spellings follow the rename (`NAMES_TABLE`).
                 let record = translate::rename_records(&parts, &new, &kind);
@@ -3871,6 +5037,19 @@ impl Session {
                 Ok(Flow::Next)
             }
             "" => Err(TsqlError::syntax("EXEC needs a procedure")),
+            // The help procedures, each a query of the catalogue.
+            help if catalog::help_batch(help, &named_texts).is_some() => {
+                let batch = catalog::help_batch(help, &named_texts).unwrap_or_default();
+                if matches!(help, "sp_help" | "sp_helpindex" | "sp_spaceused")
+                    && let Some(object) = catalog::argument(&named_texts, "objname", 0)
+                {
+                    self.refresh_routines_for(&batch).await;
+                    if !self.object_seen(&engine_key(&lex::last_name_part(object).to_lowercase())) {
+                        return Err(self.no_object(object));
+                    }
+                }
+                self.nested_batch(&batch, None).await
+            }
             other => {
                 let outcome = self.call_procedure(other, proc_args).await?;
                 for (k, v) in outcome.outputs {
@@ -3896,9 +5075,12 @@ impl Session {
         sql: &str,
         params: Option<&ParamCtx>,
     ) -> Result<Flow, TsqlError> {
-        let room = room_to_read(sql).await?;
-        let tokens = self.tokens_of(sql)?;
+        let room = room_to_read(self.bridge.as_ref().map_or("", |b| b.database.name.as_str()), sql).await?;
+        let mut tokens = self.tokens_of(sql)?;
         drop(room);
+        if let Some(held) = self.held_back(sql, &mut tokens) {
+            return held;
+        }
         self.refresh_routines_for(sql).await;
         if let Some(r) = self.procedure_ddl(sql, &tokens).await {
             r?;
@@ -3911,7 +5093,10 @@ impl Session {
             owns_temps: true,
             ..Default::default()
         });
+        // Its SET ROWCOUNT and SET NOEXEC end with it.
+        let options = (self.rowcount_limit, self.noexec);
         let r = self.run_list(&owned, &stmts, params).await;
+        (self.rowcount_limit, self.noexec) = options;
         self.end_scope().await;
         match r {
             Ok(Ok(Flow::Return)) | Ok(Ok(Flow::Next)) => Ok(Flow::Next),
@@ -3927,7 +5112,6 @@ impl Session {
     // -----------------------------------------------------------------------
 
     async fn rpc(&mut self, message: &Message) -> io::Result<()> {
-        self.ensure_names().await;
         let mut r = Reader::new(&message.payload);
         if message.payload.len() >= 4 {
             let total = u32::from_le_bytes(message.payload[0..4].try_into().unwrap()) as usize;
@@ -3946,7 +5130,16 @@ impl Session {
                     13 => "sp_prepexec".to_string(),
                     14 => "sp_prepexecrpc".to_string(),
                     15 => "sp_unprepare".to_string(),
-                    other => format!("sp_cursor#{other}"),
+                    1 => "sp_cursor".to_string(),
+                    2 => "sp_cursoropen".to_string(),
+                    3 => "sp_cursorprepare".to_string(),
+                    4 => "sp_cursorexecute".to_string(),
+                    5 => "sp_cursorprepexec".to_string(),
+                    6 => "sp_cursorunprepare".to_string(),
+                    7 => "sp_cursorfetch".to_string(),
+                    8 => "sp_cursoroption".to_string(),
+                    9 => "sp_cursorclose".to_string(),
+                    other => format!("sp_{other}"),
                 }
             } else {
                 r.utf16(name_len as usize)?.to_lowercase()
@@ -3970,6 +5163,10 @@ impl Session {
             let more = r.remaining() > 0 && matches!(r.buf[r.pos], 0x80 | 0xff);
             self.rpc_outputs.clear();
             let whole = self.begin_whole();
+            if whole {
+                self.bridge().doing(format!("EXEC {proc_name}").as_bytes());
+            }
+            self.ensure_names().await;
             let called = self.call(&proc_name, params).await;
             if whole {
                 self.bridge().end_whole();
@@ -3986,6 +5183,8 @@ impl Session {
                 tds::return_value(self.wire.reply(), ordinal, &name, oid, bytes.as_deref(), &mut frame);
                 self.wire.commit(frame);
             }
+            // Cancelled: the calls after it in the message do not run.
+            let more = more && !self.wire.attention_buffered();
             let mut done = if failed { tds::DONE_ERROR } else { 0 };
             if more {
                 done |= tds::DONE_MORE;
@@ -4038,22 +5237,18 @@ impl Session {
                 if let Some(old) = int(params.first()) {
                     self.prepared.remove(&old);
                 }
-                let database = self.bridge().database_name.clone();
                 let read = parse_declarations(&decl).and_then(|decls| {
-                    let bytes = crate::core::kept::statement_bytes(sql.len() + decl.len(), decls.len());
-                    match self.kept.keep(&database, bytes, true) {
-                        Ok(kept) => Ok((decls, kept.map(StdArc::new))),
-                        Err(full) => Err(TsqlError::new(701, full.message())),
-                    }
+                    let (shared, kept) = self.kept_statement(&sql, decl.len(), decls.len())?;
+                    Ok((decls, shared, kept))
                 });
                 match read {
-                    Ok((decls, kept)) => {
+                    Ok((decls, shared, kept)) => {
                         let handle = self.next_handle;
                         self.next_handle += 1;
                         self.prepared.insert(
                             handle,
                             Prepared {
-                                sql: sql.clone(),
+                                sql: shared,
                                 decls: decls.clone(),
                                 _kept: kept,
                             },
@@ -4097,7 +5292,20 @@ impl Session {
                 self.reset(false).await;
                 Ok(())
             }
-            other if !procedure_name(other).starts_with("sp_") => {
+            // A procedure called under SHOWPLAN, NOEXEC or PARSEONLY.
+            _ if self.holds_back() => Ok(()),
+            cursor if cursor.starts_with("sp_cursor") => match self.api_cursor(cursor, &params).await {
+                Ok(outputs) => {
+                    for (k, v) in outputs {
+                        if let Some(p) = params.get(k).filter(|p| p.output) {
+                            self.rpc_outputs.push((k as u16, p.name.clone(), 23, Value::Int(v)));
+                        }
+                    }
+                    Ok(())
+                }
+                Err(e) => Err(e),
+            },
+            other if !["sp_", "xp_"].iter().any(|p| procedure_name(other).starts_with(p)) => {
                 let other = procedure_name(other);
                 let other = other.as_str();
                 let args = params
@@ -4127,7 +5335,7 @@ impl Session {
             }
             other => {
                 // A system procedure by name, run as EXEC would.
-                let mut tokens = vec![Token::word("EXEC"), Token::raw(other.to_string())];
+                let mut tokens = vec![Token::word("EXEC"), Token::word(&procedure_name(other))];
                 for (k, p) in params.iter().enumerate() {
                     if k > 0 {
                         tokens.push(Token::op(","));
@@ -4174,15 +5382,18 @@ impl Session {
             values,
             used: parking_lot::Mutex::new(Vec::new()),
         };
-        let room = match room_to_read(sql).await {
+        let room = match room_to_read(self.bridge.as_ref().map_or("", |b| b.database.name.as_str()), sql).await {
             Ok(room) => room,
             Err(e) => return Ok(Err(e)),
         };
-        let tokens = match self.tokens_of(sql) {
+        let mut tokens = match self.tokens_of(sql) {
             Ok(t) => t,
             Err(e) => return Ok(Err(e)),
         };
         drop(room);
+        if let Some(held) = self.held_back(sql, &mut tokens) {
+            return Ok(held.map(|_| ()));
+        }
         self.refresh_routines_for(sql).await;
         if let Some(r) = self.procedure_ddl(sql, &tokens).await {
             if r.is_ok() {
@@ -4198,8 +5409,10 @@ impl Session {
             owns_temps: true,
             ..Default::default()
         });
+        let options = (self.rowcount_limit, self.noexec);
         self.outermost = true;
         let r = self.run_list(sql, &stmts, Some(&ctx)).await;
+        (self.rowcount_limit, self.noexec) = options;
         self.end_scope().await;
         match r? {
             Ok(_) => Ok(Ok(())),
@@ -4302,13 +5515,11 @@ impl Session {
         // `sp_executesql` that ran `SELECT … INTO ##t`, the next statement
         // found no table (Directus's column inspection over SQL Server, 208).
         let global = name.starts_with(&format!("{}tds_global_", crate::sqlcompat::TEMP_PREFIX));
-        match self.scopes.last_mut() {
-            Some(scope) if scope.owns_temps && !global => scope.drop.push(name),
-            _ => {
-                if !self.session_temps.contains(&name) {
-                    self.session_temps.push(name);
-                }
-            }
+        if let Some(scope) = self.scopes.last_mut()
+            && scope.owns_temps
+            && !global
+        {
+            scope.drop.push(name);
         }
     }
 
@@ -4326,16 +5537,15 @@ impl Session {
             let _ = self.bridge().over();
         }
         for t in scope.drop {
-            if let Err(e) = self
-                .silent_guarded(&format!("DROP TABLE IF EXISTS {}", ident_sql(&t)))
-                .await
-            {
-                log::debug!("dropping {t} at the end of its scope: {}", e.message);
+            match self.silent_guarded(&format!("DROP TABLE IF EXISTS {}", ident_sql(&t))).await {
+                Ok(_) => {
+                    if let Some(b) = &self.bridge {
+                        self.made.forget(b, &t);
+                    }
+                }
                 // A cancel came while it was dropped: it goes with the
                 // connection.
-                if !self.session_temps.contains(&t) {
-                    self.session_temps.push(t);
-                }
+                Err(e) => log::debug!("dropping {t} at the end of its scope: {}", e.message),
             }
         }
     }
@@ -4382,25 +5592,95 @@ impl Session {
         hit.then_some(out)
     }
 
-    /// A connection's `#tables` and table variables go with it.
-    async fn drop_temps_at_close(&mut self) {
-        if self.bridge.is_none() {
+    /// `KILL n`: ends the session `sys.dm_exec_sessions` lists as `n`, of
+    /// any protocol, as `pg_terminate_backend` does.
+    fn kill(&mut self, tokens: &[Token]) -> Result<Flow, TsqlError> {
+        let id = match tokens.get(1).map(|t| &t.tok) {
+            Some(Tok::Num(n)) if tokens.len() == 2 => n.parse::<i32>().ok(),
+            _ => None,
+        };
+        let Some(id) = id else {
+            return Err(TsqlError::unsupported("KILL with anything but a session id"));
+        };
+        if self.trancount > 0 {
+            return Err(TsqlError::new(6115, "KILL command cannot be used inside user transactions."));
+        }
+        let own = self.bridge().pid;
+        let database = self.bridge().database_name.clone();
+        let me = crate::core::policy_hooks::SessionContext {
+            role: &self.login.user,
+            database: &database,
+            protocol: "tds",
+            superuser: self.login.superuser,
+        };
+        // The numbers shown are the process ids cut to a smallint: two
+        // sessions may share one, and then neither is guessed at. A session
+        // of a database this one is not told of is no session.
+        let named: Vec<(i32, bool)> = crate::core::cancel::activities()
+            .into_iter()
+            .filter(|(pid, a)| (*pid & 0x7fff == id || *pid == id) && a.state != "starting")
+            .filter_map(|(pid, a)| {
+                let may = pid == own || crate::pgwire::proxied::reaches(&me, &a.user, &a.database);
+                let told = may || crate::core::policy_hooks::tenancy().may_see_database(&me, &a.database);
+                told.then_some((pid, may))
+            })
+            .collect();
+        let unknown = || TsqlError::new(6106, format!("Process ID {id} is not an active process ID."));
+        let pid = match named.as_slice() {
+            [] => return Err(unknown()),
+            [(pid, _)] if *pid == own => {
+                return Err(TsqlError::new(6104, "Cannot use KILL to kill your own process."));
+            }
+            [(pid, true)] => *pid,
+            [_] => {
+                return Err(TsqlError {
+                    class: 14,
+                    ..TsqlError::new(6102, "User does not have permission to use the KILL statement.")
+                });
+            }
+            _ => {
+                return Err(TsqlError::new(
+                    50000,
+                    format!("Session id {id} stands for more than one session: end it with pg_terminate_backend(pid)"),
+                ));
+            }
+        };
+        let target = crate::core::cancel::session_by_pid(pid).filter(|s| !s.is_terminated()).ok_or_else(unknown)?;
+        log::info!("session {pid} ended by {}@{database}", me.role);
+        target.terminate();
+        self.statement_done(0, 0, 0);
+        Ok(Flow::Next)
+    }
+
+    /// Drops the connection's `#tables` at its reset. One that another
+    /// session holds is dropped later, one in a transaction that goes on is
+    /// dropped again after it; their names are not this connection's any
+    /// more.
+    async fn drop_temps(&mut self) {
+        if self.made.is_empty() {
             return;
         }
-        let mut tables = std::mem::take(&mut self.session_temps);
-        for scope in std::mem::take(&mut self.scopes) {
-            tables.extend(scope.drop);
-        }
-        if tables.is_empty() {
+        let mut made = std::mem::take(&mut self.made);
+        let bridge = self.bridge();
+        made.drop_on(bridge).await;
+        if made.is_empty() {
             return;
         }
-        if self.bridge().in_block() {
-            let _ = self.silent("ROLLBACK").await;
+        if bridge.in_block() {
+            self.made = made;
+        } else {
+            drop(self.later().drop_all(made));
         }
-        for t in tables {
-            let _ = self
-                .silent(&format!("DROP TABLE IF EXISTS {}", ident_sql(&t)))
-                .await;
+        self.temp_prefix = crate::sqlcompat::temp_table_prefix("tds", crate::sqlcompat::next_connection_id());
+    }
+
+    fn later(&self) -> Later {
+        Later {
+            catalog: self.shared.catalog.clone(),
+            login: self.login.clone(),
+            limits: self.shared.config.limits,
+            port: Some("tds"),
+            stopping: self.shared.stopping.subscribe(),
         }
     }
 
@@ -4517,7 +5797,13 @@ impl Session {
             Token::new(Tok::Quoted(table.clone())),
         ];
         create.extend(tokens[table_at + 1..].iter().cloned());
-        self.run_quietly(create).await?;
+        let noted = self.bridge.as_ref().is_some_and(|b| self.made.will_make(b, &table));
+        if let Err(e) = self.run_quietly(create).await {
+            if noted && let Some(b) = &self.bridge {
+                self.made.forget(b, &table);
+            }
+            return Err(e);
+        }
         let scope = self.scopes.last_mut().expect("a scope");
         scope.table_vars.insert(name, table.clone());
         scope.drop.push(table);
@@ -4617,11 +5903,14 @@ impl Session {
                     .last()
                     .cloned()
                     .ok_or_else(|| TsqlError::syntax("a cursor needs a query"))?;
-                let bound = bound_values(params);
-                let (fields, rows) = self
+                let bound = bound_values(params, &sql);
+                let (fields, mut rows) = self
                     .fetch_fields(&sql, &bound)
                     .await
                     .map_err(|e| self.engine_error(&e))?;
+                if let Some(limit) = self.rowcount_limit {
+                    rows.truncate(limit.min(usize::MAX as u64) as usize);
+                }
                 if let Some(c) = self.cursors.get_mut(&name) {
                     c.open = Some(CursorRows {
                         fields,
@@ -4764,6 +6053,8 @@ impl Session {
     /// sys.procedures, …), for the translation to see them.
     async fn refresh_routines_for(&mut self, text: &str) {
         let lower = text.to_ascii_lowercase();
+        self.extras_wants = Wants::of(&lower);
+        self.read_extras().await;
         let looks = [
             "object_id",
             "object_name",
@@ -4772,6 +6063,10 @@ impl Session {
             "objects",
             "sql_modules",
             "object_definition",
+            "parameters",
+            "syscomments",
+            "sp_help",
+            "xp_",
         ]
         .iter()
         .any(|w| lower.contains(w));
@@ -4796,6 +6091,260 @@ impl Session {
             }
         }
         self.routine_cache = Some(found);
+    }
+
+    /// Fills [`Self::extras`] with what the batch asks of the catalogue
+    /// besides the tables, as far as the login may see it: a superuser all; a
+    /// plain role the objects it holds a permission on, the definitions of
+    /// its own, itself with its roles, and its own user's sessions.
+    async fn read_extras(&mut self) {
+        let wants = self.extras_wants;
+        self.extras_stale = false;
+        if !wants.any {
+            if self.extras.visible.is_some() || !self.extras.views.is_empty() || self.extras.superuser {
+                self.extras = Extras::default();
+            }
+            return;
+        }
+        use crate::core::rql::privileges;
+        const PRIVILEGES: [&str; 5] = ["SELECT", "INSERT", "UPDATE", "DELETE", "REFERENCES"];
+        let superuser = self.login.superuser;
+        let user = self.login.user.clone();
+        let database = self.bridge().database.clone();
+        let mut x = Extras { superuser, ..Extras::default() };
+        let acl = if superuser && !wants.roles { None } else { privileges::load_settled(&database, None).await.ok() };
+        let acl: &[privileges::AclRow] = acl.as_ref().map(|a| a.as_slice()).unwrap_or(&[]);
+        let acting = privileges::roles_of(acl, &user);
+        let mine = |role: &str| acting.iter().any(|a| a == role);
+        if !superuser {
+            let owned: std::collections::HashSet<String> =
+                acl.iter().filter(|r| r.privilege == "OWNER" && mine(&r.grantee)).map(|r| r.relation.clone()).collect();
+            // As `privileges::allows`: a relation nobody owns is only a
+            // superuser's.
+            let has_owner: std::collections::HashSet<&str> =
+                acl.iter().filter(|r| r.privilege == "OWNER").map(|r| r.relation.as_str()).collect();
+            let mut visible = owned.clone();
+            visible.extend(
+                acl.iter()
+                    .filter(|r| PRIVILEGES.contains(&r.privilege.as_str()) && (r.grantee == "public" || mine(&r.grantee)))
+                    .filter(|r| has_owner.contains(r.relation.as_str()))
+                    .map(|r| r.relation.clone()),
+            );
+            x.visible = Some(visible);
+            x.defined = Some(owned);
+        }
+        if wants.views && database.has_table(crate::core::rql::views::VIEW_TABLE) {
+            self.read_views(&database, &mut x, wants.columns).await;
+        }
+        if wants.roles {
+            let known = crate::auth::all_roles(&database).await;
+            x.roles = known
+                .iter()
+                .filter(|r| superuser || mine(&r.name))
+                .map(|r| catalog::RoleInfo { name: r.name.clone(), login: r.can_login, superuser: r.is_superuser })
+                .collect();
+            if !x.roles.iter().any(|r| r.name == user) {
+                x.roles.push(catalog::RoleInfo { name: user.clone(), login: true, superuser });
+            }
+            x.members = acl
+                .iter()
+                .filter(|r| r.privilege == "MEMBER" && (superuser || mine(&r.grantee)))
+                .filter_map(|r| Some((r.relation.strip_prefix("@role:")?.to_string(), r.grantee.clone())))
+                .collect();
+            x.permissions = acl
+                .iter()
+                .filter(|r| database.has_table(&r.relation) || database.views.contains(&r.relation))
+                .filter(|r| r.privilege != "OWNER" && privileges::gives_up(r).is_none())
+                .filter(|r| superuser || r.grantee == "public" || mine(&r.grantee) || x.defines(&r.relation))
+                .map(|r| catalog::Permission {
+                    relation: r.relation.clone(),
+                    grantee: r.grantee.clone(),
+                    grantor: r.grantor.clone(),
+                    privilege: r.privilege.clone(),
+                    grantable: r.grantable,
+                })
+                .collect();
+        }
+        if wants.sessions {
+            let own = self.bridge().pid;
+            // Beside a superuser's view of all: its own user's, which `KILL`
+            // takes from it.
+            let here = self.bridge().database_name.clone();
+            let reaches = |a: &crate::core::cancel::Activity| {
+                let me = crate::core::policy_hooks::SessionContext {
+                    role: &self.login.user,
+                    database: &here,
+                    protocol: "tds",
+                    superuser: self.login.superuser,
+                };
+                crate::pgwire::proxied::reaches(&me, &a.user, &a.database)
+            };
+            let (host, app, peer) = (self.host.clone(), self.app.clone(), self.peer.parse::<std::net::SocketAddr>().ok());
+            // It is `active` all through its batch, which says nothing of a
+            // transaction.
+            let open = self.trancount > 0 || self.in_user_block();
+            x.sessions = crate::core::cancel::activities()
+                .into_iter()
+                .filter(|(pid, a)| *pid == own || a.state != "starting" && (superuser || reaches(a)))
+                .map(|(pid, a)| {
+                    let me = pid == own;
+                    let running = me || a.state == "active";
+                    catalog::SessionInfo {
+                        id: i64::from(pid) & 0x7fff,
+                        login: a.user,
+                        database: a.database,
+                        program: if me { app.clone() } else { a.application_name },
+                        host: me.then(|| host.clone()),
+                        address: if me { peer.map(|p| p.ip().to_string()) } else { a.client_addr.map(|i| i.to_string()) },
+                        port: if me { peer.map(|p| p.port()) } else { a.client_port },
+                        running,
+                        in_transaction: me && open || a.xact_start.is_some() && a.state != "active" || a.state.starts_with("idle in"),
+                        command: if me {
+                            "SELECT".to_string()
+                        } else {
+                            a.query.split_whitespace().next().unwrap_or_default().to_ascii_uppercase()
+                        },
+                        started: utc_text(a.backend_start),
+                        request_started: a.query_start.map(utc_text),
+                    }
+                })
+                .collect();
+        }
+        if wants.comments && database.has_table(crate::core::rql::comments::COMMENT_TABLE) {
+            let read = format!("SELECT tbl, col, body FROM {}", crate::core::rql::comments::COMMENT_TABLE);
+            if let Ok((_, rows)) = self.read_guarded(&read, true).await {
+                x.comments = rows
+                    .into_iter()
+                    .filter_map(|r| {
+                        let mut r = r.into_iter();
+                        Some((r.next()??, r.next()?, r.next()??))
+                    })
+                    .filter(|(t, ..)| x.sees(t) && (database.has_table(t) || database.views.contains(t)))
+                    .collect();
+            }
+        }
+        if wants.rows
+            && let Ok((_, rows)) = self.read_guarded("SELECT relname, reltuples FROM pg_catalog.pg_class WHERE relkind IN ('r', 'p')", false).await
+        {
+            x.rows = rows
+                .into_iter()
+                .filter_map(|r| {
+                    let mut r = r.into_iter();
+                    let name = r.next()??;
+                    let count: f64 = r.next()??.parse().ok()?;
+                    (count >= 0.0).then(|| (engine_key(&name).into_owned(), count as i64))
+                })
+                .collect();
+        }
+        if wants.sequences
+            && let Ok((_, rows)) = self.read_guarded("SELECT sequencename, start_value, increment_by FROM pg_catalog.pg_sequences", false).await
+        {
+            x.sequences = rows
+                .into_iter()
+                .filter_map(|r| {
+                    let mut r = r.into_iter();
+                    Some((r.next()??.to_lowercase(), r.next()??.parse().ok()?, r.next()??.parse().ok()?))
+                })
+                .collect();
+        }
+        self.extras = x;
+    }
+
+    /// The views `x`'s login may see, with their columns (and, for `types`,
+    /// what the engine describes them as) and T-SQL definitions.
+    async fn read_views(&mut self, database: &Arc<Database>, x: &mut Extras, types: bool) {
+        let read = format!("SELECT name, definition, columns FROM {} ORDER BY name", crate::core::rql::views::VIEW_TABLE);
+        let Ok((_, rows)) = self.read_guarded(&read, true).await else { return };
+        // Each as CREATE VIEW gave it, while the view is still that one.
+        let mut written: HashMap<String, (Option<String>, Option<String>)> = HashMap::new();
+        if database.has_table(translate::NAMES_TABLE) {
+            let marks = format!(
+                "SELECT rel, col, shown FROM {} WHERE col IN ('{}', '{}')",
+                translate::NAMES_TABLE,
+                translate::DEFINITION_MARK,
+                translate::STORED_MARK
+            );
+            for row in self.read_names(&marks).await.unwrap_or_default() {
+                let mut row = row.into_iter().map(Option::unwrap_or_default);
+                let (Some(rel), Some(col), Some(text)) = (row.next(), row.next(), row.next()) else { continue };
+                let entry = written.entry(engine_key(&rel).into_owned()).or_default();
+                if col == translate::DEFINITION_MARK {
+                    entry.0 = Some(text);
+                } else {
+                    entry.1 = Some(text);
+                }
+            }
+        }
+        // Stopped by the last statement's limit, a view kept text for the type
+        // of each column. Put back after: that statement may be still to run.
+        let levels = std::mem::replace(self.recursion_levels.get_mut(), u32::MAX);
+        for row in rows {
+            let mut row = row.into_iter().map(Option::unwrap_or_default);
+            let (Some(name), Some(stored), Some(columns)) = (row.next(), row.next(), row.next()) else { continue };
+            // A materialized view is kept, and listed, as a table.
+            if database.has_table(&name) || !x.sees(&name) {
+                continue;
+            }
+            let mut columns: Vec<(String, u32, i32)> =
+                columns.lines().filter(|c| !c.is_empty()).map(|c| (c.to_string(), 25, -1)).collect();
+            if types {
+                let quoted = format!("\"{}\"", name.replace('"', "\"\""));
+                if let Ok((fields, _)) = self.read_guarded(&format!("SELECT * FROM {quoted} LIMIT 0"), false).await
+                    && !fields.is_empty()
+                {
+                    columns = fields.into_iter().map(|f| (f.name, f.type_oid, f.type_modifier)).collect();
+                }
+            }
+            let definition = x.defines(&name).then(|| match written.remove(&name) {
+                Some((Some(text), Some(engine))) if engine == stored => text,
+                _ => format!("CREATE VIEW [dbo].[{}] AS {stored}", self.names.table_shown(&name).replace(']', "]]")),
+            });
+            x.views.push(catalog::ViewInfo { name, columns, definition });
+        }
+        *self.recursion_levels.get_mut() = levels;
+    }
+
+    /// One read, savepoint-guarded in a transaction: with `system` of the
+    /// front end's own catalogue ([`Self::silent_as`]), else as the login.
+    async fn read_guarded(&mut self, sql: &str, system: bool) -> Result<(Vec<PgField>, Vec<Vec<Option<String>>>), PgNotice> {
+        let guard = self.bridge().in_block();
+        if guard {
+            self.silent(&format!("SAVEPOINT {ROUTINE_SAVEPOINT}")).await?;
+        }
+        let r = self.query_bound_as(sql, &[], system).await.map(|(fields, rows, _)| (fields, rows));
+        if guard {
+            if r.is_err() {
+                let _ = self.silent(&format!("ROLLBACK TO SAVEPOINT {ROUTINE_SAVEPOINT}")).await;
+            }
+            let _ = self.silent(&format!("RELEASE SAVEPOINT {ROUTINE_SAVEPOINT}")).await;
+        }
+        r
+    }
+
+    /// A read of the recorded names, which waits at most [`NAMES_WAIT`] for
+    /// another session's lock on their table. By the session's
+    /// `lock_timeout`, and not by a cancel: that would stop the batch the
+    /// read is for.
+    async fn read_names(&mut self, sql: &str) -> Result<Vec<Vec<Option<String>>>, PgNotice> {
+        let (_, shown, _) = self.query_bound_as("SHOW lock_timeout", &[], false).await?;
+        let before = shown.into_iter().next().and_then(|r| r.into_iter().next().flatten()).unwrap_or_else(|| "0".to_string());
+        self.silent(&format!("SET lock_timeout = {}", NAMES_WAIT.as_millis())).await?;
+        let read = self.read_guarded(sql, true).await.map(|(_, rows)| rows);
+        let back = format!("SET lock_timeout = '{}'", before.replace('\'', "''"));
+        // Stopped by the batch's end, it is no part of the batch any more.
+        if self.silent(&back).await.is_err() {
+            let _ = self.bridge().over();
+            let _ = self.silent(&back).await;
+        }
+        read
+    }
+
+    /// [`Self::extras`] again, when a statement of this batch may have
+    /// changed them.
+    async fn fresh_extras(&mut self) {
+        if self.extras_stale && self.extras_wants.any {
+            self.read_extras().await;
+        }
     }
 
     async fn load_procedure(&mut self, name: &str) -> Result<Option<String>, TsqlError> {
@@ -5064,12 +6613,8 @@ impl Session {
                     value: Value::Null,
                     string,
                     numeric,
-                    // Its name alone is kept: a decimal's places are not.
-                    number: number_type(&[Token::word(&p.ty)]).map(|n| match n {
-                        NumberType::Decimal(_) if !p.ty.contains("MONEY") => NumberType::Decimal(None),
-                        n => n,
-                    }),
                     ansi,
+                    declared: p.declared.clone(),
                 },
             );
             if let Err(e) = self.assign(&p.name, values[k].take().unwrap_or(Value::Null)) {
@@ -5079,13 +6624,21 @@ impl Session {
         }
         let run = match bound {
             Ok(()) => {
+                // What its body reads of the catalogue, which the EXEC's own
+                // text does not say.
+                self.refresh_routines_for(&definition).await;
                 self.nest_level += 1;
                 self.scopes.push(LocalScope {
                     owns_temps: true,
                     ..Default::default()
                 });
                 let r = match self.statements_of(&tokens[def.body_start..]) {
-                    Ok(stmts) => self.run_list(&definition, &stmts, None).await,
+                    Ok(stmts) => {
+                        let options = (self.rowcount_limit, self.noexec);
+                        let r = self.run_list(&definition, &stmts, None).await;
+                        (self.rowcount_limit, self.noexec) = options;
+                        r
+                    }
                     Err(e) => Ok(Err(e)),
                 };
                 self.end_scope().await;
@@ -5139,9 +6692,9 @@ impl Session {
             p.used.lock().clear();
         }
         let forward = self.translated(tokens, params, |t, env| translate::translate("", t, env))?;
-        let bound = bound_values(params);
         let mut last = (Vec::new(), Vec::new(), 0);
         for sql in forward.statements {
+            let bound = bound_values(params, &sql);
             log::debug!("MERGE step: {sql}");
             let (f, r, tag) = self
                 .query_bound(&sql, &bound)
@@ -5157,7 +6710,23 @@ impl Session {
         tokens: &[Token],
         params: Option<&ParamCtx>,
     ) -> Result<Flow, TsqlError> {
-        let m = super::merge::parse(tokens)?;
+        let levels = translate::recursion_levels(tokens)?;
+        self.translated(tokens.to_vec(), params, |t, env| translate::refuse_other_database(&t, env))?;
+        // The CTEs in front of it that it reads, each a table filled first.
+        let (copies, tokens) = if kw(tokens, 0, "WITH") {
+            let mut seq = self.temp_seq;
+            let read = self.translated(tokens.to_vec(), params, |t, env| {
+                translate::with_write::merge_copies(t, env, || {
+                    seq += 1;
+                    format!("#rdb_merge{seq}")
+                })
+            });
+            self.temp_seq = seq;
+            read?
+        } else {
+            (Vec::new(), tokens.to_vec())
+        };
+        let m = super::merge::parse(&tokens)?;
         let database = self.bridge().database.clone();
         if !database.has_table(&m.target_name) {
             return Err(TsqlError::new(
@@ -5176,7 +6745,18 @@ impl Session {
         })
         .await
         .map_err(|e| self.engine_error(&e))?;
-        let r = self.merge_steps(&m, pk.as_deref(), params).await;
+        self.merge_levels = levels;
+        let r = match self.copy_ctes(&copies, params).await {
+            Ok(()) => self.merge_steps(&m, pk.as_deref(), params).await,
+            Err(e) => Err(e),
+        };
+        self.merge_levels = None;
+        if r.is_ok() {
+            for (table, _) in &copies {
+                let table = ident_sql(&self.temp_name(table));
+                let _ = self.silent(&format!("DROP TABLE IF EXISTS {table}")).await;
+            }
+        }
         let end = match (&r, outer) {
             (Ok(_), true) => "RELEASE SAVEPOINT rdb_tds_merge",
             (Ok(_), false) => "COMMIT",
@@ -5192,6 +6772,27 @@ impl Session {
         self.rowcount = n as i64;
         self.statement_done(if self.nocount { 0 } else { tds::DONE_COUNT }, 0xc1, n);
         Ok(Flow::Next)
+    }
+
+    /// Fills the tables a MERGE reads its CTEs from
+    /// ([`translate::with_write::merge_copies`]).
+    async fn copy_ctes(&mut self, copies: &[(String, Vec<Token>)], params: Option<&ParamCtx>) -> Result<(), TsqlError> {
+        for (table, query) in copies {
+            let query = self.bind_names(query).unwrap_or_else(|| query.clone());
+            if let Some(p) = params {
+                p.used.lock().clear();
+            }
+            let forward =
+                self.translated(query, params, |t, env| translate::translate("", translate::typed_parameters(t, env, true)?, env))?;
+            let table = ident_sql(&self.temp_name(table));
+            for sql in forward.statements {
+                let bound = bound_values(params, &sql);
+                self.query_bound(&format!("CREATE TABLE {table} AS {sql}"), &bound)
+                    .await
+                    .map_err(|e| self.engine_error(&e))?;
+            }
+        }
+        Ok(())
     }
 
     async fn merge_steps(
@@ -5219,6 +6820,7 @@ impl Session {
                 copy.extend(cols.iter().cloned());
                 copy.push(Token::op(")"));
             }
+            let copy = self.translated(copy, params, |t, env| translate::typed_parameters(t, env, true))?;
             self.exec_tsql(copy, params).await?;
             copied = Some(self.temp_name(&tmp));
             source.push(Token::new(Tok::Quoted(tmp)));
@@ -5317,9 +6919,15 @@ impl Session {
                 "There are fewer columns in the INSERT statement than values specified in the VALUES clause.",
             ));
         }
+        // The columns that keep a seventh digit, which is written beside them:
+        // the engine rounds the value to the microsecond.
+        let ticks = translate::tick_columns(&Scope { s: self, params }, &m.target_name);
+        let ticks: Vec<usize> =
+            (0..columns.len()).filter(|&k| ticks.iter().any(|(c, _)| c.eq_ignore_ascii_case(&columns[k]))).collect();
         let cols = columns
             .iter()
             .map(|c| ident_sql(c))
+            .chain(ticks.iter().map(|&k| ident_sql(&translate::tick_column(&columns[k]))))
             .collect::<Vec<_>>()
             .join(", ");
         let per = (30_000 / columns.len().max(1)).max(1);
@@ -5335,6 +6943,9 @@ impl Session {
                         fields[k].type_oid,
                     ));
                     slots.push(format!("${}", bound.len()));
+                }
+                for &k in &ticks {
+                    slots.push(format!("CAST(__rdb_t7_digit({}) AS smallint)", slots[k]));
                 }
                 values.push(format!("({})", slots.join(", ")));
             }
@@ -5353,7 +6964,7 @@ impl Session {
 /// load message carries the rows.
 impl Session {
     fn insert_bulk(&mut self, tokens: &[Token]) -> Result<Flow, TsqlError> {
-        self.translated(tokens.to_vec(), None, |t, env| translate::refuse_other_database("", &t, env))?;
+        self.translated(tokens.to_vec(), None, |t, env| translate::refuse_other_database(&t, env))?;
         let (name, _) = routines::object_name_at(tokens, 2)
             .ok_or_else(|| TsqlError::syntax("INSERT BULK needs a table"))?;
         let name = if name.starts_with('#') {
@@ -5372,7 +6983,21 @@ impl Session {
         Ok(Flow::Next)
     }
 
+    /// A bulk load is one statement: its time, an attention and the client
+    /// leaving end it.
     async fn bulk_load(&mut self, message: &Message) -> Result<u64, TsqlError> {
+        let whole = self.begin_whole();
+        if whole {
+            self.bridge().doing(b"INSERT BULK");
+        }
+        let loaded = self.bulk_rows(message).await;
+        if whole {
+            self.bridge().end_whole();
+        }
+        loaded
+    }
+
+    async fn bulk_rows(&mut self, message: &Message) -> Result<u64, TsqlError> {
         self.verb = "INSERT";
         let table = self.bulk_target.take().ok_or_else(|| {
             TsqlError::new(
@@ -5380,16 +7005,21 @@ impl Session {
                 "Bulk load data was expected but not sent. The batch will be terminated.",
             )
         })?;
-        let (columns, rows) = tds::read_bulk(&message.payload).map_err(|e| {
+        let invalid = |e: io::Error| {
             TsqlError::new(
                 4815,
                 format!("Received an invalid column length from the bcp client: {e}"),
             )
-        })?;
+        };
+        // The message stays until its last row is written.
+        let mut held = crate::core::large_memory::Growth::default();
+        held.reach(message.payload.len() as u64).map_err(|why| TsqlError::new(701, why))?;
+        let (columns, mut left) = tds::read_bulk(&message.payload).map_err(invalid)?;
+        let per = (30_000 / columns.len().max(1)).max(1);
+        let mut rows = left.next(&columns, per).map_err(invalid)?;
         if rows.is_empty() {
             return Ok(0);
         }
-        let per = (30_000 / columns.len().max(1)).max(1);
         // One transaction, as SQL Server's batch is (BatchSize 0).
         let outer = self.bridge().in_block();
         self.silent(if outer {
@@ -5401,7 +7031,12 @@ impl Session {
         .map_err(|e| self.engine_error(&e))?;
         let mut total = 0u64;
         let mut failed = None;
-        for chunk in rows.chunks(per) {
+        while !rows.is_empty() {
+            if let Err(e) = self.step().await {
+                failed = Some(e);
+                break;
+            }
+            let chunk = &rows[..];
             let mut values = Vec::with_capacity(chunk.len());
             let mut bound = Vec::with_capacity(chunk.len() * columns.len());
             for row in chunk {
@@ -5442,11 +7077,20 @@ impl Session {
             match self.query_bound(&sql, &bound).await {
                 Ok((_, _, tag)) => total += tag_count(&tag).unwrap_or(0),
                 Err(e) => {
-                    failed = Some(e);
+                    failed = Some(self.engine_error(&e));
                     break;
                 }
             }
+            rows = match left.next(&columns, per) {
+                Ok(next) => next,
+                Err(e) => {
+                    failed = Some(invalid(e));
+                    break;
+                }
+            };
         }
+        // Kept or undone whole, also when the load was stopped.
+        let _ = self.bridge().over();
         let end = match (&failed, outer) {
             (None, true) => "RELEASE SAVEPOINT rdb_tds_bulk",
             (None, false) => "COMMIT",
@@ -5458,7 +7102,7 @@ impl Session {
             let _ = self.silent("RELEASE SAVEPOINT rdb_tds_bulk").await;
         }
         if let Some(e) = failed {
-            return Err(self.engine_error(&e));
+            return Err(e);
         }
         ended.map_err(|e| self.engine_error(&e))?;
         // SqlBulkCopy with KeepIdentity (and bcp -E) write the identity
@@ -5525,7 +7169,7 @@ impl Session {
                     column.map(|c| format!(", column '{c}'")).unwrap_or_default()
                 ))
             }
-            "23503" if n.message.starts_with("update or delete on table") && quoted.len() >= 3 => {
+            "23503" | "23001" if n.message.starts_with("update or delete on table") && quoted.len() >= 3 => {
                 let (fk, child) = (quoted[1], quoted[2]);
                 let column = foreign_key(child, fk)
                     .and_then(|f| f.columns.first().cloned())
@@ -5551,7 +7195,7 @@ impl Session {
                     Some((t, if k.from_index { None } else { Some(false) }))
                 });
                 owner.map(|(table, kind)| {
-                    let values = duplicate_values(&n.message)
+                    let values = n.detail.as_deref().and_then(duplicate_values)
                         .map(|v| format!(" The duplicate key value is ({v})."))
                         .unwrap_or_default();
                     match kind {
@@ -5592,7 +7236,7 @@ impl Session {
                     let schema = v.schema();
                     let c = schema.checks.iter().find(|c| !c.is_deleted && c.name == check)?;
                     let mut used: Vec<&str> = Vec::new();
-                    for word in c.expression.split(|ch: char| !(ch.is_alphanumeric() || ch == '_')) {
+                    for word in c.shown().split(|ch: char| !(ch.is_alphanumeric() || ch == '_')) {
                         let column = schema.fields.iter().find(|f| !f.name.starts_with("__") && f.name.eq_ignore_ascii_case(word));
                         if let Some(f) = column
                             && !used.contains(&f.name.as_str())
@@ -5609,9 +7253,12 @@ impl Session {
                     column.map(|c| format!(", column '{c}'")).unwrap_or_default()
                 ))
             }
-            "42P07" if !n.message.contains('"') => self
+            // (Of another name it is a constraint's or a sequence's, which the
+            // engine's message tells.)
+            "42P07" => self
                 .creating
                 .as_deref()
+                .filter(|t| quoted.first().is_none_or(|q| q.eq_ignore_ascii_case(t)))
                 .map(|t| format!("There is already an object named '{}' in the database.", names.table_shown(t))),
             "23502" if e.number == 515 && n.message.starts_with("null value in column") && quoted.len() >= 2 => {
                 let (column, table) = (quoted[0], quoted[1]);
@@ -5630,6 +7277,91 @@ impl Session {
         e
     }
 
+    /// Whether `sql` is the statement making the recorded names' table and
+    /// the table is there: made once, never under a client's transaction
+    /// again.
+    fn names_table_is_made(&self, sql: &str) -> bool {
+        sql.starts_with(translate::CREATE_NAMES_TABLE)
+            && self.bridge.as_ref().is_some_and(|b| b.database.has_table(translate::NAMES_TABLE))
+    }
+
+    /// Makes the recorded names' table before a DDL in the client's
+    /// transaction records names, over a session of its own: made inside
+    /// the transaction, it was locked until that ended, and every new
+    /// connection to the database waited for it (`ensure_names`).
+    async fn make_names_table(&mut self) {
+        let Some(bridge) = self.bridge.as_ref() else { return };
+        if bridge.database.has_table(translate::NAMES_TABLE) {
+            return;
+        }
+        let database = bridge.database_name.clone();
+        let Ok(side) = PgBridge::open(self.shared.catalog.clone(), &database, self.bridge_options(&database)).await else {
+            return;
+        };
+        let main = self.bridge.replace(side);
+        // Another session may be making it.
+        let _ = self.silent("SET statement_timeout = 2000").await;
+        if let Err(e) = self.query_bound_as(translate::CREATE_NAMES_TABLE_IN_FULL, &[], true).await {
+            log::warn!("SQL Server session: making the recorded names' table failed: {}", e.message);
+        }
+        if let Some(side) = std::mem::replace(&mut self.bridge, main) {
+            side.terminate().await;
+        }
+        // A client that asked to stop meanwhile stopped the side session.
+        if self.wire.stop_asked() {
+            let bridge = self.bridge();
+            crate::pgwire::proxied::cancel(bridge.pid, bridge.key);
+        }
+    }
+
+    /// What a batch answers when SET PARSEONLY or SET SHOWPLAN_* keeps it
+    /// from running, or when it sets one of them; `None` to run `tokens`
+    /// (what follows a SET PARSEONLY OFF, when the batch has one).
+    ///
+    /// The error matters as much as the plan: a tool sends `SET SHOWPLAN_XML
+    /// ON`, then the user's statement, and goes on after an error. Refused,
+    /// "Estimated plan" ran the statement it was to explain.
+    fn held_back(&mut self, text: &str, tokens: &mut Vec<Token>) -> Option<Result<Flow, TsqlError>> {
+        match plan::parse_only(tokens, self.parseonly) {
+            Some(plan::ParseOnly { on, run_from }) => {
+                self.parseonly = on;
+                match run_from {
+                    Some(k) => {
+                        tokens.drain(..k);
+                    }
+                    // Its syntax alone. An ON makes the whole batch wait.
+                    None => return Some(self.statements_of(tokens).map(|_| Flow::Next)),
+                }
+            }
+            None if self.parseonly => return Some(self.statements_of(tokens).map(|_| Flow::Next)),
+            None => {}
+        }
+        match plan::showplan(tokens) {
+            Some(Ok(mode)) => {
+                self.plan = mode;
+                self.statement_done(0, 0, 0);
+                return Some(Ok(Flow::Next));
+            }
+            Some(Err(e)) => return Some(Err(e)),
+            None => {}
+        }
+        if self.plan != plan::PlanMode::Off {
+            let stmts = match self.statements_of(tokens) {
+                Ok(s) => s,
+                Err(e) => return Some(Err(e)),
+            };
+            let (fields, rows) = plan::answer(self.plan, text, &stmts);
+            self.send_rows(&fields, rows);
+            return Some(Ok(Flow::Next));
+        }
+        // CREATE PROCEDURE is its batch: read here, as its parts are not
+        // statements to skip one by one.
+        if self.noexec && let Some(def) = routines::parse_create(tokens) {
+            return Some(def.map(|_| Flow::Next));
+        }
+        None
+    }
+
     async fn ensure_names(&mut self) {
         let Some(bridge) = self.bridge.as_ref() else { return };
         let database = Arc::as_ptr(&bridge.database) as usize;
@@ -5642,17 +7374,35 @@ impl Session {
         }
         let mut cache = NameCache { database, read: Some(std::time::Instant::now()), ..Default::default() };
         if has {
-            // Not inside the client's transaction: a read of committed names.
-            if let Ok((_, rows, _)) = self.query_bound_as(&format!("SELECT rel, col, shown FROM {}", translate::NAMES_TABLE), &[], true).await {
+            // Another session's open transaction may hold the table: the
+            // connection opens all the same (`NAMES_WAIT`), with the names
+            // read before, or none, and reads again soon.
+            // (Not the views' texts, which `read_views` reads.)
+            let read = format!(
+                "SELECT rel, col, shown FROM {} WHERE col NOT IN ('{}', '{}')",
+                translate::NAMES_TABLE,
+                translate::DEFINITION_MARK,
+                translate::STORED_MARK
+            );
+            let rows = self.read_names(&read).await;
+            if rows.is_err() {
+                if self.names.database == database {
+                    cache = std::mem::take(&mut self.names);
+                    cache.dirty = false;
+                }
+                cache.read = std::time::Instant::now().checked_sub(NAMES_TTL - std::time::Duration::from_secs(1));
+            }
+            if let Ok(rows) = rows {
                 for row in rows {
                     let [Some(rel), Some(col), Some(shown)] = [row.first().cloned().flatten(), row.get(1).cloned().flatten(), row.get(2).cloned().flatten()]
                     else {
                         continue;
                     };
                     if let Some(object) = col.strip_prefix(translate::OBJECT_MARK) {
-                        cache.objects.insert(object.to_string(), shown);
+                        cache.objects.insert(engine_key(object).into_owned(), shown);
                         continue;
                     }
+                    let (rel, col) = (engine_key(&rel).into_owned(), engine_key(&col).into_owned());
                     if !col.is_empty() {
                         cache
                             .columns
@@ -5666,6 +7416,11 @@ impl Session {
                     }
                     cache.relations.entry(rel).or_default().insert(col, shown);
                 }
+                cache.tables = cache
+                    .relations
+                    .keys()
+                    .map(|r| (crate::core::rql::catalog_model::oid_of(r) as u32, r.clone()))
+                    .collect();
             }
         }
         self.names = cache;
@@ -5854,6 +7609,34 @@ impl Session {
     }
 }
 
+/// `sql`, a query, answering its columns and no row.
+fn no_rows(sql: &str) -> String {
+    let lower = sql.to_ascii_lowercase();
+    if lower.contains(" limit ") || lower.contains(" union ") || lower.contains(" for update") {
+        format!("SELECT * FROM ({sql}) AS __fmtonly LIMIT 0")
+    } else {
+        format!("{sql} LIMIT 0")
+    }
+}
+
+/// The first statement of a batch that answers rows, in what runs in any
+/// case or either way (SQL Server takes the first it meets).
+fn first_query(stmts: &[Stmt]) -> Option<&[Token]> {
+    stmts.iter().find_map(|s| match s {
+        Stmt::Simple(t) => {
+            let assigns = matches!(t.get(1).map(|t| &t.tok), Some(Tok::UserVar(_))) && t.get(2).is_some_and(|t| t.is_op("="));
+            let query = (kw(t, 0, "SELECT") && !assigns && find_top(t, 0, &["INTO"]).is_none())
+                || (kw(t, 0, "WITH") && translate::with_write::verb(t).is_none());
+            query.then_some(&t[..])
+        }
+        Stmt::Block(b) => first_query(b),
+        Stmt::If { then, otherwise, .. } => first_query(std::slice::from_ref(then.as_ref()))
+            .or_else(|| otherwise.as_ref().and_then(|o| first_query(std::slice::from_ref(o.as_ref())))),
+        Stmt::While { body, .. } => first_query(std::slice::from_ref(body.as_ref())),
+        Stmt::Try { body, catch } => first_query(body).or_else(|| first_query(catch)),
+    })
+}
+
 /// The values of a call's parameters, in the order of the declarations
 /// (by name, or by position when unnamed).
 fn bind_values(decls: &[Decl], params: &[tds::Param]) -> Vec<ParamValue> {
@@ -5876,19 +7659,32 @@ fn bind_values(decls: &[Decl], params: &[tds::Param]) -> Vec<ParamValue> {
     out
 }
 
-/// The bind list for a statement translated with `params`.
-fn bound_values(params: Option<&ParamCtx>) -> Vec<(i16, Option<Vec<u8>>, u32)> {
+/// The bind list for `sql`, a statement translated with `params`: a number
+/// with its declared type ([`number_oid`]). Untyped, `@P2 < @P3` bound to -7
+/// and -9 compared the two as text and answered true.
+///
+/// A NULL has its type but in an `INSERT … SELECT` or the like: what a column
+/// of another type stores takes a NULL of any type, and one of a type could be
+/// refused there.
+fn bound_values(params: Option<&ParamCtx>, sql: &str) -> Vec<(i16, Option<Vec<u8>>, u32)> {
     let Some(p) = params else { return Vec::new() };
-    p.used
-        .lock()
-        .iter()
-        .map(
-            |&k| match p.values.get(k).cloned().unwrap_or(ParamValue::Null) {
-                ParamValue::Null => (0, None, 0),
-                ParamValue::Text(t) => (0, Some(t.into_bytes()), 0),
+    let used = p.used.lock();
+    let null = |k: usize| matches!(p.values.get(k), None | Some(ParamValue::Null));
+    let nulls = used.iter().any(|&k| null(k))
+        && (is_plain_select(sql) || !crate::core::sql_scan::contains_ignore_ascii_case(sql, b"select"));
+    used.iter()
+        .map(|&k| {
+            let (declared, oid) = (&p.decls[k].4, p.decls[k].2);
+            match p.values.get(k).cloned().unwrap_or(ParamValue::Null) {
+                ParamValue::Null if oid != 0 => (0, None, oid),
+                ParamValue::Null => (0, None, number_oid(declared, None, nulls)),
+                ParamValue::Text(t) => {
+                    let oid = number_oid(declared, Some(&t), nulls);
+                    (0, Some(t.into_bytes()), oid)
+                }
                 ParamValue::Bytes(b) => (1, Some(b), 17),
-            },
-        )
+            }
+        })
         .collect()
 }
 
@@ -5946,10 +7742,9 @@ fn is_plain_select(sql: &str) -> bool {
 
 /// `sql` with each `$n` (outside quotes) replaced by its bound value as a
 /// typed literal; `None` when a value cannot be written so.
-fn inline_params(sql: &str, params: &[(i16, Option<Vec<u8>>, u32)], numbers: &[bool]) -> Option<String> {
+fn inline_params(sql: &str, params: &[(i16, Option<Vec<u8>>, u32)]) -> Option<String> {
     let literal = |n: usize| -> Option<String> {
         let (format, value, oid) = params.get(n)?;
-        let declared_number = numbers.get(n).copied().unwrap_or(false);
         let Some(v) = value else { return Some("NULL".into()) };
         if *format == 1 {
             let hex: String = v.iter().map(|b| format!("{b:02x}")).collect();
@@ -5960,12 +7755,9 @@ fn inline_params(sql: &str, params: &[(i16, Option<Vec<u8>>, u32)], numbers: &[b
         if raw.contains('\0') {
             return None;
         }
-        // Numbers bare, as LIMIT and OFFSET take only a number.
         let oid = *oid;
-        // A parameter declared a number (no engine type is sent for one,
-        // which infers it): bare.
-        let number = matches!(oid, 20 | 21 | 23 | 700 | 701 | 1700) || (oid == 0 && declared_number);
-        if number && is_plain_number(raw) {
+        // Whole numbers bare, as LIMIT and OFFSET take only a number.
+        if matches!(oid, 20 | 21 | 23) && is_plain_number(raw) {
             return Some(raw.to_string());
         }
         if oid == 16 && matches!(raw, "t" | "f" | "true" | "false") {
@@ -6042,7 +7834,7 @@ fn is_plain_number(text: &str) -> bool {
 /// Whether `sql` calls a function whose answer differs between runs.
 fn calls_volatile(sql: &str) -> bool {
     let lower = sql.to_ascii_lowercase();
-    ["nextval", "setval", "random", "gen_random_uuid", "uuidv4", "uuidv7", "uuid_generate", "clock_timestamp", "txid_current"]
+    ["nextval", "setval", "random", "gen_random_uuid", "uuidv4", "uuidv7", "uuid_generate", "clock_timestamp", "txid_current", "pg_logical_slot_get"]
         .iter()
         .any(|f| lower.contains(f))
 }
@@ -6053,6 +7845,25 @@ mod inline_tests {
 
     fn text(v: &str) -> (i16, Option<Vec<u8>>, u32) {
         (0, Some(v.as_bytes().to_vec()), 0)
+    }
+
+    #[test]
+    fn a_duplicates_values_are_read_from_its_detail() {
+        assert_eq!(duplicate_values("Key (id)=(1) already exists.").as_deref(), Some("1"));
+        assert_eq!(duplicate_values("Key (a, f)=(it's, 1) already exists.").as_deref(), Some("it's, 1"));
+        assert_eq!(duplicate_values("Key (a)=(x, y) already exists.").as_deref(), Some("x, y"));
+        assert_eq!(duplicate_values("Key (a)=(1) is not present in table \"p\"."), None);
+    }
+
+    /// SQL Server's 530 names its MAXRECURSION, the engine the levels.
+    #[test]
+    fn a_recursion_past_its_limit_is_530() {
+        let of = |message: &str| error_from_engine(&PgNotice { code: "54000".into(), message: message.into(), ..Default::default() });
+        let e = of("the WITH clause 'a' failed: recursion stopped by rdb.recursion_levels after 101 levels: the WITH clause 'c' has rows past them");
+        assert_eq!((e.number, e.class), (530, 16));
+        assert!(e.message.starts_with("The statement terminated. The maximum recursion 100 has been exhausted before statement completion."), "{}", e.message);
+        assert_eq!(of("another limit").number, 50000);
+        assert_eq!(crate::pgwire::proxied::recursion_default(Some("tds")), Some(DEFAULT_LEVELS));
     }
 
     /// A value is written as a quoted literal whose text is exactly the
@@ -6066,25 +7877,72 @@ mod inline_tests {
             text("Е'\\"),
             (0, None, 0),
             (1, Some(vec![0x00, 0xff, b'\'']), 17),
-            text("10"),
+            (0, Some(b"10".to_vec()), 23),
         ];
-        let got = inline_params(sql, &params, &[false, false, false, false, true]).unwrap();
+        let got = inline_params(sql, &params).unwrap();
         assert_eq!(
             got,
             "SELECT a FROM t WHERE b = 'x''); DROP TABLE t; --' AND c = 'Е''\\' AND d = NULL AND e = '\\x00ff27'::bytea LIMIT 10"
         );
-        // A number is bare only when it is one and declared one.
-        assert_eq!(inline_params("SELECT $1", &[text("10")], &[false]).unwrap(), "SELECT '10'");
-        assert_eq!(inline_params("SELECT $1", &[text("1; DROP TABLE t")], &[true]).unwrap(), "SELECT '1; DROP TABLE t'");
-        assert_eq!(inline_params("SELECT $1", &[text("-1.5e3")], &[true]).unwrap(), "SELECT -1.5e3");
+        // A whole number is bare only when it is one and sent as one.
+        let typed = |v: &str, oid: u32| (0i16, Some(v.as_bytes().to_vec()), oid);
+        assert_eq!(inline_params("SELECT $1", &[text("10")]).unwrap(), "SELECT '10'");
+        assert_eq!(inline_params("SELECT $1", &[typed("10", 20)]).unwrap(), "SELECT 10");
+        assert_eq!(inline_params("SELECT $1", &[typed("1; DROP TABLE t", 20)]).unwrap(), "SELECT CAST('1; DROP TABLE t' AS bigint)");
+        assert_eq!(inline_params("SELECT $1 / 2", &[typed("5", 701)]).unwrap(), "SELECT CAST('5' AS double precision) / 2");
+        assert_eq!(inline_params("SELECT $1 / 2", &[typed("5", 1700)]).unwrap(), "SELECT CAST('5' AS numeric) / 2");
         // A `$1` inside a string or a quoted name is text, not a parameter.
         assert_eq!(
-            inline_params("SELECT '$1', \"$1\", $1", &[text("v")], &[false]).unwrap(),
+            inline_params("SELECT '$1', \"$1\", $1", &[text("v")]).unwrap(),
             "SELECT '$1', \"$1\", 'v'"
         );
         // A NUL is not written in; a missing parameter is no statement.
-        assert!(inline_params("SELECT $1", &[text("a\0b")], &[false]).is_none());
-        assert!(inline_params("SELECT $2", &[text("a")], &[false]).is_none());
+        assert!(inline_params("SELECT $1", &[text("a\0b")]).is_none());
+        assert!(inline_params("SELECT $2", &[text("a")]).is_none());
+    }
+
+    /// A number is sent as the type its parameter is declared, and one a whole
+    /// type does not hold as a bigint, never cut.
+    #[test]
+    fn a_number_has_its_declared_type() {
+        let decls = parse_declarations(
+            "@t tinyint, @s smallint, @i int, @g INTEGER = 1, @b bigint, @d decimal(9, 2), @m money, @f float, @f24 float(24), @r real, @n nvarchar(9)",
+        )
+        .unwrap();
+        let oid = |name: &str, value: Option<&str>, nulls: bool| {
+            let d = decls.iter().find(|d| d.0 == name).unwrap();
+            number_oid(&d.4, value, nulls)
+        };
+        let long = format!("1{}", "0".repeat(300));
+        for (name, value, want) in [
+            ("t", "255", 21),
+            ("t", "256", 20),
+            ("t", "-1", 20),
+            ("s", "-32768", 21),
+            ("s", "32768", 20),
+            ("i", "2147483647", 23),
+            ("i", "2147483648", 20),
+            ("i", "1.5", 1700),
+            ("i", "x", 0),
+            ("g", "7", 23),
+            ("b", "7", 20),
+            ("b", "9223372036854775808", 1700),
+            ("d", "7", 1700),
+            ("d", "-7.00", 1700),
+            ("m", "7.0000", 1700),
+            ("f", "5", 701),
+            ("f", "-2.5", 701),
+            ("f", long.as_str(), 701),
+            ("f", "", 0),
+            ("f24", "5", 700),
+            ("r", "5", 700),
+            ("n", "7", 0),
+        ] {
+            assert_eq!(oid(name, Some(value), false), want, "{name} {value}");
+        }
+        for (name, want) in [("i", 23), ("b", 20), ("d", 1700), ("f", 701), ("r", 700), ("n", 0)] {
+            assert_eq!((oid(name, None, true), oid(name, None, false)), (want, 0), "{name}");
+        }
     }
 
     #[test]
@@ -6102,5 +7960,108 @@ mod inline_tests {
         for n in ["", "-", "1e", "0x10", "1 OR 1=1", "NaN", "1.2.3"] {
             assert!(!is_plain_number(n), "{n}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tool_tests {
+    use super::*;
+
+    /// Mutation: a word dropped from the first test leaves a tool's read
+    /// without the views; one too many makes every statement pay for them.
+    #[test]
+    fn only_the_catalogues_readers_read_the_catalogue() {
+        assert_eq!(Wants::of("select id, name from orders where id = 1"), Wants::default());
+        assert_eq!(Wants::of("insert into orders values (1, 'x')"), Wants::default());
+        assert!(Wants::of("select * from information_schema.views").views);
+        assert!(!Wants::of("select * from sys.views").columns);
+        assert!(Wants::of("select * from sys.columns").columns);
+        assert!(Wants::of("exec sp_who2").sessions);
+        assert!(Wants::of("select * from sys.database_principals").roles);
+        // Mutation: any text with `sys` or `sp_` in it a reader, which made
+        // an ordinary INSERT read the views and the permissions first.
+        for sql in [
+            "insert into t values (sysdatetime(), sysutcdatetime(), sysdatetimeoffset(), system_user)",
+            "select system_id, msys from t where wasp_1 = 2",
+            "exec sp_executesql n'select 1'",
+            "exec sp_getapplock @resource = 'r'",
+        ] {
+            assert_eq!(Wants::of(sql), Wants::default(), "{sql}");
+        }
+        // Mutation: `sys.` alone looked for, which leaves these without the
+        // views and the permissions.
+        for sql in ["select * from [sys].[views]", "select * from sys . views", "select * from sys/**/.views", "select * from sysobjects", "select * from master..sysobjects"] {
+            assert!(Wants::of(sql).views, "{sql}");
+        }
+    }
+
+    /// Mutation: a line sent whole, longer than its column says.
+    #[test]
+    fn a_definition_is_sent_in_rows_of_255() {
+        assert_eq!(text_rows("ab\n"), ["ab\n"]);
+        let line = "x".repeat(254) + "\u{1F600}" + &"y".repeat(300);
+        let rows = text_rows(&line);
+        assert!(rows.iter().all(|r| r.encode_utf16().count() <= 255), "{rows:?}");
+        assert_eq!(rows.concat(), line);
+        assert_eq!(rows.len(), 3);
+    }
+
+    /// Mutation: a leap day off by one.
+    #[test]
+    fn a_time_is_written_in_utc() {
+        let at = |ms: u64| utc_text(std::time::UNIX_EPOCH + std::time::Duration::from_millis(ms));
+        assert_eq!(at(0), "1970-01-01 00:00:00.000");
+        assert_eq!(at(951_782_400_005), "2000-02-29 00:00:00.005");
+        assert_eq!(at(1_735_689_599_999), "2024-12-31 23:59:59.999");
+        assert_eq!(at(1_709_251_200_000), "2024-03-01 00:00:00.000");
+    }
+
+    /// The statement `sp_describe_first_result_set` describes. Mutation:
+    /// taking the first statement describes a DECLARE.
+    #[test]
+    fn the_first_query_of_a_batch_is_found() {
+        let first = |sql: &str| {
+            let tokens = lex::lex(sql).unwrap_or_else(|e| panic!("{}", e.0));
+            let stmts = translate::parse_batch(&tokens).unwrap_or_else(|e| panic!("{}", e.message));
+            first_query(&stmts).map(crate::sqlcompat::render_text)
+        };
+        assert_eq!(first("DECLARE @a int; SET @a = 1; SELECT 1 AS a").as_deref(), Some("SELECT 1 AS a"));
+        assert_eq!(first("IF 1 = 1 SELECT 2 AS b ELSE SELECT 3 AS c").as_deref(), Some("SELECT 2 AS b"));
+        assert_eq!(first("DECLARE @a int; SELECT @a = 1"), None);
+        assert_eq!(first("DELETE FROM t WHERE a = 1"), None);
+    }
+
+    /// Mutation: a part out of its range carried into the next one.
+    #[test]
+    fn a_wait_reads_a_time_of_day() {
+        for (text, dated, want) in [
+            ("00:00:05", false, Some(5.0)),
+            ("0:1", false, Some(60.0)),
+            (" 13:30 ", false, Some(48_600.0)),
+            ("00:00:00.250", false, Some(0.25)),
+            ("00:00:01:500", false, Some(1.5)),
+            ("12:00 AM", false, Some(0.0)),
+            ("1:05pm", false, Some(47_100.0)),
+            ("1900-01-01 00:00:02.000", true, Some(2.0)),
+            ("1900-01-01 00:00:02", false, None),
+            ("24:00", false, None),
+            ("00:60", false, None),
+            ("13:00 PM", false, None),
+            ("5", false, None),
+            ("-1", false, None),
+            ("00:+1", false, None),
+            ("", true, None),
+        ] {
+            assert_eq!(time_of_day(text, dated), want, "{text}");
+        }
+    }
+
+    /// Mutation: counting from 0, or to the end of the text.
+    #[test]
+    fn a_statements_line_counts_from_one() {
+        let text = "SELECT 1\nSELECT 1/0\n";
+        assert_eq!(line_at(text, 0), 1);
+        assert_eq!(line_at(text, 9), 2);
+        assert_eq!(line_at(text, 999), 3);
     }
 }

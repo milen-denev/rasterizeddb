@@ -244,7 +244,6 @@ fn lex(sql: &str) -> Result<Vec<Tok>, String> {
     let mut out = Vec::new();
     let mut depth = 0i32;
     let mut i = 0usize;
-    let mut comments = rasterizeddb_core::core::sql_scan::CommentEnds::default();
     while i < b.len() {
         let c = b[i].1;
         if c.is_whitespace() {
@@ -252,16 +251,22 @@ fn lex(sql: &str) -> Result<Vec<Tok>, String> {
             continue;
         }
         if c == '-' && at(i + 1) == Some('-') {
-            while i < b.len() && b[i].1 != '\n' {
+            while i < b.len() && !matches!(b[i].1, '\n' | '\r') {
                 i += 1;
             }
             continue;
         }
         if c == '/' && at(i + 1) == Some('*') {
-            // To where the engine ends it.
-            let end = comments.end(sql.as_bytes(), pos(i));
-            while i < b.len() && b[i].0 < end {
-                i += 1;
+            // To where the engine ends it, which refuses one left open.
+            let mut open = 1;
+            i += 2;
+            while open > 0 {
+                match (at(i), at(i + 1)) {
+                    (None, _) => return Err("42601: a comment is not closed".into()),
+                    (Some('/'), Some('*')) => (open, i) = (open + 1, i + 2),
+                    (Some('*'), Some('/')) => (open, i) = (open - 1, i + 2),
+                    _ => i += 1,
+                }
             }
             continue;
         }
@@ -970,7 +975,10 @@ fn dek(db: &Database, c: &Col) -> Result<crypto::Dek, String> {
 fn open_dek(db: &Database, c: &Col, cache: &Mutex<HashMap<u128, crypto::Dek>>) -> Result<crypto::Dek, String> {
     let g = crate::ledger::guard().ok_or("XX000: the ledger guard is not installed")?;
     let plain = crate::vault::key_open(g, &db.ledger_store(), &vault_schema(db, &c.vault)?, &c.key, &c.wrapped, &dek_aad(c.id))
-        .map_err(|e| format!("could not unwrap the key of encrypted column {}.{}: {e}", c.table, c.column))?;
+        .map_err(|e| {
+            // Under its own code: 42501 for a vault the operator has not approved.
+            rasterizeddb_core::core::notice::within(&format!("could not unwrap the key of encrypted column {}.{}", c.table, c.column), &e)
+        })?;
     if plain.len() != 32 {
         return Err("XX001: an encrypted column's key is not 32 bytes".into());
     }
@@ -1224,7 +1232,7 @@ mod tests {
         for ok in [
             "/* a /* b */ don't */ SELECT id FROM patients",
             "SELECT id /* a /* b */ , upper(ssn) */ FROM patients",
-            "/* it's */ SELECT ssn FROM patients /* open",
+            "/* it's */ SELECT ssn FROM patients /* closed /**/ */",
         ] {
             check(ok).unwrap_or_else(|e| panic!("{ok}: {e}"));
         }
@@ -1232,6 +1240,7 @@ mod tests {
             "/* /* */ ' */ COPY patients FROM STDIN --'",
             "/* /* */ ' */ SELECT upper(ssn) FROM patients --'",
             "/* /* */ SELECT upper(ssn) FROM patients",
+            "SELECT ssn FROM patients /* open",
             "/* \u{e9} /* */ \u{e9} */ SELECT upper(ssn) FROM patients",
         ] {
             assert!(check(bad).is_err(), "{bad}");

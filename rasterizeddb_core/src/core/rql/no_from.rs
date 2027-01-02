@@ -31,6 +31,9 @@ struct Item {
     label: String,
     expr: Expr,
     db_type: DbType,
+    /// The element type of an array that has one (`expr::typed_array_element`):
+    /// `ARRAY[1,2]` is described as `integer[]`, its cell the stored array.
+    element: Option<u8>,
     scale: Option<u32>,
 }
 
@@ -201,6 +204,7 @@ fn build(list: &str, condition: Option<&str>, limit: Option<&str>, offset: Optio
             } else {
                 expr::static_type(&parsed)
             },
+            element: expr::typed_array_element(&parsed),
             scale: expr::display_scale(&parsed),
             expr: parsed,
         });
@@ -332,7 +336,27 @@ fn typed_literals(text: &str) -> String {
 impl NoFrom {
     /// The columns, as `Describe` and the row description name and type them.
     pub(crate) fn columns(&self) -> Vec<(String, DbType)> {
-        self.items.iter().map(|i| (i.label.clone(), i.db_type.clone())).collect()
+        self.items
+            .iter()
+            .map(|i| (i.label.clone(), i.element.map_or_else(|| i.db_type.clone(), DbType::ARRAYOF)))
+            .collect()
+    }
+
+    /// [`Self::columns`] as they are sent: a `character(n)` value is held
+    /// without its blanks, and its column's length fills it.
+    pub(crate) fn sent_columns(&self) -> Vec<(String, DbType)> {
+        let mut columns = self.columns();
+        for ((_, db_type), width) in columns.iter_mut().zip(self.bpchar_widths()) {
+            if let Some(n @ 1..) = width {
+                *db_type = DbType::bpchar(n);
+            }
+        }
+        columns
+    }
+
+    /// Each column's `character(n)` length, where it has one.
+    pub(crate) fn bpchar_widths(&self) -> Vec<Option<u32>> {
+        self.items.iter().map(|i| expr::bpchar_width(&i.expr)).collect()
     }
 
     /// Each column's NUMERIC scale: an expression's display scale, as a row
@@ -401,6 +425,30 @@ impl NoFrom {
     }
 }
 
+/// Whether the select list of `sql`, a query that reads something, calls one
+/// of the `pg_sleep` family, and nothing after it does: a `WHERE` may be
+/// tested more than once for a row, and a sorted join makes rows its `LIMIT`
+/// leaves out, so their waits would be too long. Nor one that groups its rows,
+/// folds them or drops equal ones: its list is one value for the statement, or
+/// one for each row read, where PostgreSQL waits for each group.
+pub(crate) fn sleeps_per_row(sql: &str) -> bool {
+    use crate::core::sql_scan::contains_ignore_ascii_case;
+    if !contains_ignore_ascii_case(sql, b"pg_sleep") {
+        return false;
+    }
+    let Some(from) = find_keyword(sql, "FROM", 0) else { return false };
+    let Some(list) = find_keyword(sql, "SELECT", 0).and_then(|at| sql.get(at + "SELECT".len()..from)) else { return false };
+    if super::lexer_query::leading_word(list.trim(), "DISTINCT").is_some()
+        || super::distinct_on::may_call_an_aggregate(list)
+        || ["GROUP", "HAVING"].iter().any(|word| find_keyword(sql, word, from).is_some())
+    {
+        return false;
+    }
+    !contains_ignore_ascii_case(&sql[from..], b"pg_sleep")
+        && !(crate::core::rql::join::statement_has_join(sql)
+            && ["LIMIT", "OFFSET", "FETCH"].iter().any(|word| find_keyword(sql, word, from).is_some()))
+}
+
 /// An item that is a call of the `pg_sleep` family: the function and its
 /// argument.
 fn sleep_call(e: &Expr) -> Option<(crate::core::rql::pg_functions::PgFunc, &Expr)> {
@@ -427,6 +475,50 @@ mod tests {
         // Parentheses in a string are text.
         assert!(parse("SELECT '(' AS a").unwrap().is_ok());
         assert!(parentheses_close("SELECT f('))', \"a(\")"));
+    }
+
+    /// PostgreSQL's `\gdesc`. Mutation caught: an array constructor described
+    /// as `text[]` whatever its elements are, or a mix given one's type.
+    #[test]
+    fn an_array_constructor_is_described_by_its_elements() {
+        for (sql, element) in [
+            ("SELECT ARRAY[1,2]", Some(DbType::I32)),
+            ("SELECT ARRAY[1,NULL,3000000000]", Some(DbType::I64)),
+            ("SELECT ARRAY[1,2.5]", Some(DbType::DECIMAL)),
+            ("SELECT ARRAY[1,2.5,3::float8]", Some(DbType::F64)),
+            ("SELECT ARRAY[ARRAY[true],ARRAY[false]]", Some(DbType::BOOL)),
+            ("SELECT ARRAY['a','b']", None),
+            ("SELECT ARRAY[NULL]", None),
+        ] {
+            let columns = parse(sql).unwrap().unwrap().columns();
+            let right = element.map_or(DbType::ARRAY, |e| DbType::ARRAYOF(e.to_byte()));
+            assert_eq!(columns, vec![("array".to_string(), right)], "{sql}");
+        }
+    }
+
+    /// Breaks when a grouped query is said to sleep for each row.
+    #[test]
+    fn a_sleep_is_waited_for_only_where_each_row_has_its_own() {
+        for sql in [
+            "SELECT pg_sleep(0.1) FROM t",
+            "SELECT id IS DISTINCT FROM 1, PG_SLEEP(id) FROM t WHERE id > 1 ORDER BY id LIMIT 1",
+            "SELECT a.id, pg_sleep(0.1) FROM a JOIN b ON a.id = b.id",
+        ] {
+            assert!(sleeps_per_row(sql), "{sql}");
+        }
+        for sql in [
+            "SELECT id FROM t",
+            "SELECT id FROM t WHERE pg_sleep(0.1) IS NULL",
+            "SELECT a.id, pg_sleep(0.1) FROM a JOIN b ON a.id = b.id LIMIT 1",
+            "SELECT id, pg_sleep(0.1) FROM t GROUP BY id",
+            "SELECT a.id, pg_sleep(0.1) FROM a JOIN b ON a.id = b.id GROUP BY a.id",
+            "SELECT pg_sleep(0.1) FROM t HAVING true",
+            "SELECT count(*), pg_sleep(0.1) FROM t",
+            "SELECT pg_sleep(sum(id)) FROM t",
+            "SELECT DISTINCT id, pg_sleep(0.1) IS NULL FROM t",
+        ] {
+            assert!(!sleeps_per_row(sql), "{sql}");
+        }
     }
 
     #[test]

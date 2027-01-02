@@ -358,7 +358,7 @@ pub fn dbsize<A: Access, O: Reply>(a: &mut A, out: &mut O) {
 pub fn flushdb<A: Access, O: Reply>(a: &mut A, args: &[&[u8]], out: &mut O) {
     match args.get(1) {
         None => {}
-        Some(m) if eq(m, b"ASYNC") || eq(m, b"SYNC") => {}
+        Some(m) if args.len() == 2 && (eq(m, b"ASYNC") || eq(m, b"SYNC")) => {}
         Some(_) => return out.error(SYNTAX),
     }
     a.each_shard_mut(|_, s| {

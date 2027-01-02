@@ -489,3 +489,54 @@ fn an_assembly_checks_what_pushing_in_order_checks() {
         assert!(panicked.is_err());
     }
 }
+
+/// A section spilled in pieces is the section `finish` gives, wherever the
+/// pieces fall, and the writer never holds much more than a piece: what lets
+/// a snapshot be written without being in memory.
+///
+/// Mutations: a chunk's or the tail's offset counted from the bytes still
+/// held; the head given out with the first piece.
+#[test]
+fn a_section_spilled_in_pieces_is_the_section_whole() {
+    const PIECE: usize = 1 << 12;
+    let mut whole = SectionWriter::new();
+    let mut spilled = SectionWriter::new();
+    let mut bytes = vec![0u8; HEAD_LEN];
+    let mut most = 0;
+    // Past two chunks, and one key that repeats across restarts.
+    for i in 0..150_000u64 {
+        let key = (i * 3).to_be_bytes();
+        let slots = if i == 70_000 { vec![1, 5, 9, 1_000_000] } else { vec![i] };
+        whole.push(Sorted::Entry(&key, &slots)).unwrap();
+        spilled.push(Sorted::Entry(&key, &slots)).unwrap();
+        if spilled.held() >= PIECE {
+            most = most.max(spilled.held());
+            spilled
+                .spill(&mut |b: &[u8]| {
+                    bytes.extend_from_slice(b);
+                    Ok(())
+                })
+                .unwrap();
+        }
+    }
+    let present = vec![u64::MAX; 40];
+    for w in [&mut whole, &mut spilled] {
+        w.push(Sorted::Unkeyed(&[7, 8, 4_000])).unwrap();
+        w.push(Sorted::Present(&present)).unwrap();
+    }
+    let head = spilled
+        .finish_spilled(&mut |b: &[u8]| {
+            bytes.extend_from_slice(b);
+            Ok(())
+        })
+        .unwrap()
+        .unwrap();
+    bytes[..HEAD_LEN].copy_from_slice(&head);
+    let whole = whole.finish().unwrap();
+    assert!(whole == bytes, "{} bytes in pieces, {} whole", bytes.len(), whole.len());
+    assert!(whole.len() > 100 * PIECE && most < PIECE + 64, "{most} bytes held");
+    // A stream that ended early is refused as before.
+    let mut short = SectionWriter::new();
+    short.push(Sorted::Entry(b"k", &[1])).unwrap();
+    assert_eq!(short.finish_spilled(&mut |_: &[u8]| Ok(())).unwrap(), Err(SortedReject::Truncated));
+}

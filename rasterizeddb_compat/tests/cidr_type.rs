@@ -141,3 +141,33 @@ async fn a_cidr_column_stays_one_after_a_restart() {
     assert_eq!(rows(&c, "SELECT n, pg_typeof(n), abbrev(n) FROM nets").await, ["10.1.2.3/32|cidr|10.1.2.3/32"]);
     assert_eq!(code(&c, "INSERT INTO nets VALUES (2, '10.1.2.3/8')").await, "22P02");
 }
+
+/// An address cast to text carries its netmask, a single host's too, though
+/// it prints without it. PostgreSQL 18's answers.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_address_cast_to_text_has_its_netmask() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    assert_eq!(
+        rows(&c, "SELECT '10.1.2.3'::inet::text, '10.1.2.3/24'::inet::text, '10.1.2.3'::cidr::text, 'fe80::1'::inet::text, '10.1.2.3'::inet").await,
+        ["10.1.2.3/32|10.1.2.3/24|10.1.2.3/32|fe80::1/128|10.1.2.3"]
+    );
+    run(&c, "CREATE TABLE ips (id INT PRIMARY KEY, ip INET, t TEXT)").await;
+    run(&c, "INSERT INTO ips VALUES (1, '10.1.2.3', '10.1.2.3'::inet), (2, '10.0.0.0/8', NULL)").await;
+    assert_eq!(rows(&c, "SELECT ip::text, ip::varchar, length(ip::text), ip, host(ip) FROM ips WHERE id = 1").await, [
+        "10.1.2.3/32|10.1.2.3/32|11|10.1.2.3|10.1.2.3"
+    ]);
+    assert_eq!(rows(&c, "SELECT id FROM ips WHERE ip::text = '10.1.2.3/32'").await, ["1"]);
+    assert!(rows(&c, "SELECT id FROM ips WHERE ip::text = '10.1.2.3'").await.is_empty());
+    assert_eq!(rows(&c, "SELECT id FROM ips WHERE ip::text LIKE '%/8'").await, ["2"]);
+    // Stored in a text column, it is that text.
+    assert_eq!(rows(&c, "SELECT t FROM ips WHERE id = 1").await, ["10.1.2.3/32"]);
+    run(&c, "UPDATE ips SET t = ip").await;
+    assert_eq!(rows(&c, "SELECT t FROM ips ORDER BY id").await, ["10.1.2.3/32", "10.0.0.0/8"]);
+    run(&c, "UPDATE ips SET t = '10.9.9.9'::inet WHERE id = 2").await;
+    run(&c, "INSERT INTO ips SELECT id + 10, ip, ip FROM ips WHERE id = 1").await;
+    assert_eq!(rows(&c, "SELECT id, ip, t FROM ips WHERE id > 1 ORDER BY id").await, [
+        "2|10.0.0.0/8|10.9.9.9/32",
+        "11|10.1.2.3|10.1.2.3/32"
+    ]);
+}

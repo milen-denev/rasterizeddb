@@ -102,23 +102,19 @@ fn sidecar_name<S: crate::core::storage_providers::traits::StorageIO>(
 /// Reads a table's declared path indexes.
 pub async fn load<S: crate::core::storage_providers::traits::StorageIO>(
     schema_io: rclite::Arc<S>,
-) -> Vec<PathIndex> {
-    let io = schema_io.create_new(sidecar_name(&schema_io)).await;
+) -> std::io::Result<Vec<PathIndex>> {
+    let io = crate::core::torn_tail::open_sidecar(&*schema_io, sidecar_name(&schema_io)).await?;
     let len = io.get_len().await;
 
     let mut out: Vec<PathIndex> = Vec::new();
     if len < PATH_INDEX_SIZE {
-        return out;
+        return Ok(out);
     }
 
     let mut buffer = vec![0u8; PATH_INDEX_SIZE as usize];
     for i in 0..(len / PATH_INDEX_SIZE) {
         let mut position = i * PATH_INDEX_SIZE;
-        if io
-            .read_data_into_buffer(&mut position, &mut buffer)
-            .await
-            .is_err()
-        {
+        if !crate::core::torn_tail::read_record(&io, &mut position, &mut buffer).await? {
             break;
         }
         // A record of zeros is an append a power cut kept the length of and
@@ -139,7 +135,7 @@ pub async fn load<S: crate::core::storage_providers::traits::StorageIO>(
         }
     }
 
-    out
+    Ok(out)
 }
 
 /// Records a declaration, or a tombstone for one.

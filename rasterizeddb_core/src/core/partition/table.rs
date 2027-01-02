@@ -1114,6 +1114,47 @@ fn fan_out_part() -> bool {
     }
 }
 
+tokio::task_local! {
+    /// The tables whose rows on this shard the running DDL reads or empties
+    /// ([`on_rows_held_here`]).
+    static HELD_HERE: Vec<String>;
+}
+
+/// Runs `work`, a schema change's or a `TRUNCATE`'s own statement over
+/// `tables` (their catalogue names), on the partitions of them this shard
+/// holds: DDL runs on every shard, each on its own rows. Only those tables,
+/// and never around a client's read or write: that one is refused, since an
+/// answer without the other shards' rows would read as the whole. So is the
+/// DDL itself where a gateway chose the shard ([`on_this_shard_alone`]).
+pub(crate) fn on_rows_held_here<F: std::future::Future>(
+    tables: Vec<String>,
+    work: F,
+) -> impl std::future::Future<Output = F::Output> + use<F> {
+    HELD_HERE.scope(tables, work)
+}
+
+fn held_here_only(table: &str) -> bool {
+    HELD_HERE.try_with(|tables| tables.iter().any(|t| t == table)).unwrap_or(false) && on_this_shard_alone()
+}
+
+/// Whether DDL running now may go by the rows of this shard alone: whoever
+/// sent it knows that it runs on one shard. That is a connection to the shard
+/// itself (`rdb-shard ddl`), a client of a gateway that named the shard by a
+/// route key, and the shard's own work. A gateway sends a `DO` block, a
+/// function call or several statements in one Query to a shard of its own
+/// choice: the `TRUNCATE` in one would leave the other shards' rows, and say
+/// that it was done.
+fn on_this_shard_alone() -> bool {
+    #[cfg(feature = "sharding")]
+    {
+        !crate::pgwire::current_session_cancel().is_some_and(|s| s.sent_by_the_gateways_choice())
+    }
+    #[cfg(not(feature = "sharding"))]
+    {
+        true
+    }
+}
+
 /// For a fan-out's part (`part`) on a shard: whether a partition over
 /// `range` holds none of the blocks the map gives this shard
 /// (`Ownership::owns_none_of`). Always false elsewhere.
@@ -1175,7 +1216,7 @@ impl PartitionedTable {
         header.validate().map_err(invalid)?;
 
         files::require_existing(&root, &[files::map_file(uid, 0), files::ids_file(uid)])?;
-        let log = MapLogFile::create(StdArc::new(seed.create_new(files::map_file(uid, 0)).await)).await?;
+        let log = MapLogFile::create(StdArc::new(seed.try_create_new(files::map_file(uid, 0)).await?)).await?;
         let mut records = vec![
             Record::Header(header),
             Record::Locations(vec![root_str]),
@@ -1194,7 +1235,7 @@ impl PartitionedTable {
         }
         // One transaction, one sync, for all of them.
         log.append_all_durable(&records).await?;
-        IdSource::create(Arc::new(seed.create_new(files::ids_file(uid)).await)).await?;
+        IdSource::create(Arc::new(seed.try_create_new(files::ids_file(uid)).await?)).await?;
         Ok(())
     }
 
@@ -1289,7 +1330,7 @@ impl PartitionedTable {
         // The live generation (§3.2): the highest a compaction sealed.
         let generation = files::live_generation(root, uid)?;
         files::require_existing(root, &[files::map_file(uid, generation)]).map_err(e)?;
-        let map_io = StdArc::new(ctx.seed.create_new(files::map_file(uid, generation)).await);
+        let map_io = StdArc::new(ctx.seed.try_create_new(files::map_file(uid, generation)).await.map_err(e)?);
         let (log, replay) = MapLogFile::open(map_io).await.map_err(e)?;
         *torn = replay.torn.as_ref().map(|t| t.reason.clone());
         let state = replay.state;
@@ -1312,12 +1353,12 @@ impl PartitionedTable {
         let spec = spec_from_header(state.header(), &shell.schema)?;
 
         files::require_existing(root, &[files::ids_file(uid)]).map_err(e)?;
-        let ids_io = Arc::new(ctx.seed.create_new(files::ids_file(uid)).await);
+        let ids_io = Arc::new(ctx.seed.try_create_new(files::ids_file(uid)).await.map_err(e)?);
         let ids = StdArc::new(IdSource::open_strict(ids_io).await.map_err(e)?);
         // The `SERIAL` reservations (§10), created here for a table that
         // has none yet: one made before phase 3 P5a, or a new one.
         files::ensure_seq_file(root, uid).map_err(e)?;
-        let seq_io = StdArc::new(ctx.seed.create_new(files::seq_file(uid)).await);
+        let seq_io = StdArc::new(ctx.seed.try_create_new(files::seq_file(uid)).await.map_err(e)?);
         let serials = SerialSource::open(ctx.db_id, seq_io).await.map_err(e)?;
         // No entry the defaults stopped reading survives an open: a crash
         // after a RENAME's commit and before its reopen pruned it.
@@ -1476,7 +1517,7 @@ impl PartitionedTable {
                     // retired its partitions first: nothing opens a second
                     // instance of a file set through it beside the new one.
                     old.retired.store(true, Ordering::SeqCst);
-                    let ids_io = Arc::new(old.seed.create_new(files::ids_file(self.uid)).await);
+                    let ids_io = Arc::new(old.seed.try_create_new(files::ids_file(self.uid)).await.map_err(|e| e.to_string())?);
                     let ids = StdArc::new(IdSource::open_strict(ids_io).await.map_err(|e| e.to_string())?);
                     // The slots from the map as the log has it now: the old
                     // instance's after a schema change, a new layout after a
@@ -1624,11 +1665,23 @@ impl PartitionedTable {
 
     /// Every materialized partition, by pid, under the current map epoch,
     /// each opened if it was closed: what a schema change validates existing
-    /// rows in. Never only the open ones: a closed partition's rows would
-    /// escape the check (phase 3 P5b).
+    /// rows in, and what it rewrites. Never only the open ones: a closed
+    /// partition's rows would escape the check (phase 3 P5b). On a shard,
+    /// those it holds: another shard's range has no rows here, and that shard
+    /// runs the statement on its own. Refused for a statement that a gateway
+    /// sent to one shard unasked ([`on_this_shard_alone`]).
     pub(crate) async fn all_partitions(&self) -> io::Result<Vec<(u32, Arc<Table<DbStorageProvider>>)>> {
         let epoch = self.epoch()?;
-        self.materialized(&epoch, &Route::All).await
+        let planned = self.planned_from(&epoch, &Route::All, on_this_shard_alone())?;
+        self.opened(planned).await
+    }
+
+    /// [`Self::all_partitions`] for the shard's own work, whatever statement
+    /// it is done in: what a sequence goes on from is this shard's to know.
+    pub(crate) async fn partitions_held_here(&self) -> io::Result<Vec<(u32, Arc<Table<DbStorageProvider>>)>> {
+        let epoch = self.epoch()?;
+        let planned = self.planned_from(&epoch, &Route::All, true)?;
+        self.opened(planned).await
     }
 
     /// The partitions open now, by pid, opening none: what holds in-memory
@@ -1785,13 +1838,23 @@ impl PartitionedTable {
     /// The visibility rule for a statement under `tx`, from the database's
     /// one manager: step 1 of §4.4, taken before [`Self::epoch`].
     pub fn visibility_for(&self, tx: TxId) -> Visibility {
+        self.renewed(self.kept_visibility_for(tx))
+    }
+
+    fn kept_visibility_for(&self, tx: TxId) -> Visibility {
         Visibility::for_snapshot(self.transactions.snapshot(tx), self.transactions.clone())
+    }
+
+    /// `Table::renewed` for a partitioned table.
+    pub(crate) fn renewed(&self, seen: Visibility) -> Visibility {
+        self.shell.renewed(seen)
     }
 
     /// `Table::statement_visibility` for a partitioned table: the snapshot
     /// its write's statement already read under, if it read first.
     pub fn statement_visibility(&self, tx: TxId) -> Option<Visibility> {
-        crate::core::rql::statement_snapshot::target_visibility(&self.transactions, tx, || self.visibility_for(tx))
+        crate::core::rql::statement_snapshot::target_visibility(&self.transactions, tx, || self.kept_visibility_for(tx))
+            .map(|seen| self.renewed(seen))
     }
 
     /// The rule for `tx` as of now, ignoring a snapshot it has pinned, as
@@ -1807,7 +1870,12 @@ impl PartitionedTable {
     /// read of that statement shares (`statement_snapshot`), else a new one.
     /// A partitioned table is always versioned, so this is never `All`.
     pub fn read_visibility_for(&self, tx: TxId) -> Visibility {
-        crate::core::rql::statement_snapshot::get_or_take(&self.transactions, || self.visibility_for(tx))
+        self.renewed(self.shared_visibility_for(tx))
+    }
+
+    /// `Table::shared_visibility_for` for a partitioned table.
+    pub(crate) fn shared_visibility_for(&self, tx: TxId) -> Visibility {
+        crate::core::rql::statement_snapshot::get_or_take(&self.transactions, || self.kept_visibility_for(tx))
     }
 
     /// The current map epoch, counted (`load_full`, never `load`): step 2 of
@@ -1894,6 +1962,12 @@ impl PartitionedTable {
         route: &Route,
     ) -> io::Result<Vec<(u32, Arc<Table<DbStorageProvider>>)>> {
         let planned = self.planned(epoch, route)?;
+        self.opened(planned).await
+    }
+
+    /// The partitions of `planned`, the closed ones opened, for
+    /// [`Self::materialized`] and [`Self::all_partitions`].
+    async fn opened(&self, planned: Planned) -> io::Result<Vec<(u32, Arc<Table<DbStorageProvider>>)>> {
         let routed = planned.len() == 1;
         let mut out = Vec::with_capacity(planned.len());
         let mut opened: SmallVec<[u32; 4]> = SmallVec::new();
@@ -1942,9 +2016,15 @@ impl PartitionedTable {
     /// are read here, so a caller that took its snapshot first skips only
     /// partitions holding nothing it may see (§4.3, §4.4).
     pub fn planned(&self, epoch: &MapEpoch, route: &Route) -> io::Result<Planned> {
+        self.planned_from(epoch, route, false)
+    }
+
+    /// [`Self::planned`]; with `held`, of the partitions this shard holds
+    /// alone, whatever the statement: for [`Self::all_partitions`].
+    fn planned_from(&self, epoch: &MapEpoch, route: &Route, held: bool) -> io::Result<Planned> {
         let live = self.live()?;
         let mut out = Planned::new();
-        let part = fan_out_part();
+        let part = !held && fan_out_part();
         let unowned = unowned_by_the_map(part);
         for pid in route.pids(&epoch.map) {
             let slot = Self::slot(live, pid)?;
@@ -1958,6 +2038,11 @@ impl PartitionedTable {
             // failed) is another shard's to answer too: read here, its rows
             // would be counted twice.
             if part && (slot.foreign || unowned(slot.range)) {
+                continue;
+            }
+            // A schema change's own reads go by what the shard holds, a
+            // move's copy coming in included: that is to fit the schema too.
+            if slot.foreign && (held || held_here_only(&self.name)) {
                 continue;
             }
             slot.refuse_foreign(&self.name)?;
@@ -2182,6 +2267,15 @@ impl PartitionedTable {
         self.declared
     }
 
+    /// The partitions to lay this table out in again with: those declared,
+    /// without a shard's stand-ins for the ranges between its own, which the
+    /// new layout adds itself (`RangeMap::within`). Counted in, every rewrite
+    /// on a shard would leave one more partition.
+    pub(crate) fn declared_for_rewrite(&self) -> Option<u32> {
+        let foreign = self.live().ok()?.parts.slots.iter().filter(|s| s.foreign).count() as u32;
+        self.declared.map(|n| n.saturating_sub(foreign))
+    }
+
     /// A partition's (rows, pointers, filters) file lengths.
     async fn file_lens(table: &Table<DbStorageProvider>) -> io::Result<(u64, u64, u64)> {
         Ok((
@@ -2309,7 +2403,28 @@ impl PartitionedTable {
     /// `false` when the table has none for it, and the caller seeds it from
     /// the partitions' maximum and then calls [`Self::track_serial`].
     pub(crate) fn resume_serial(&self, name: &str) -> io::Result<bool> {
-        Ok(self.live()?.parts.board.serials.resume(name))
+        let committed = |tx| self.transactions.recorded_outcome(tx).is_ok_and(|o| o == crate::core::mvcc::TxOutcome::Committed);
+        Ok(self.live()?.parts.board.serials.resume(name, committed))
+    }
+
+    /// Before a row that another leader wrote is written here: its ids are
+    /// recorded, though no value of the counters was taken here yet
+    /// (`serial::SerialSource::see`).
+    #[cfg(feature = "sharding_raft")]
+    pub(crate) fn see_serials(&self) -> io::Result<()> {
+        let schema = &self.shell().schema;
+        if schema.defaults.is_empty() || crate::core::shard::certified::enabled() {
+            return Ok(());
+        }
+        self.live()?.parts.board.serials.see(|| super::serial::sequences_read(schema));
+        Ok(())
+    }
+
+    /// Notes that `tx`'s `TRUNCATE … RESTART IDENTITY` or `RESTART WITH`
+    /// begins `SERIAL` sequence `name` again: its reservation is no floor once
+    /// that commits.
+    pub(crate) async fn restart_serial(&self, name: &str, tx: TxId) -> io::Result<()> {
+        self.live()?.parts.board.serials.restart(name, tx).await
     }
 
     /// Reserves `SERIAL` sequence `name` from here on, seeded at `last`.
@@ -2317,6 +2432,12 @@ impl PartitionedTable {
     pub(crate) fn track_serial(&self, name: &str, last: i64, seeded: bool) -> io::Result<()> {
         self.live()?.parts.board.serials.track(name, last, seeded);
         Ok(())
+    }
+
+    /// Reserves each sequence of `highs` at its value: for a table made from
+    /// a plain one, whose counters got that far.
+    pub(crate) async fn carry_serials(&self, highs: Vec<(String, i64)>) -> io::Result<()> {
+        self.live()?.parts.board.serials.carry(highs).await
     }
 
     /// Sequences this instance's table has seeded from the partitions'

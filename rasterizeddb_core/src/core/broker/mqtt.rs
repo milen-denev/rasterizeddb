@@ -169,9 +169,9 @@ pub async fn serve(listeners: Listeners, served: impl Into<listen::Served>, conf
                 return;
             };
             let mut conn = Conn::new(shared);
-            let r = conn.run(socket).await;
-            conn.cleanup(r.is_ok() && conn.clean_disconnect);
-            if let Err(e) = r {
+            let r = listen::until_ended(conn.run(socket)).await;
+            conn.cleanup(matches!(r, Some(Ok(()))) && conn.clean_disconnect);
+            if let Some(Err(e)) = r {
                 if !matches!(e.kind(), io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe | io::ErrorKind::UnexpectedEof) {
                     log::debug!("mqtt: connection from {peer} ended: {e}");
                 }

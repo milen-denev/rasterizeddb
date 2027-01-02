@@ -91,7 +91,6 @@ fn len(p: &Path) -> u64 {
 /// The strides the module documentation lists, so a record-size change shows
 /// up here and there together.
 #[test]
-#[cfg(not(feature = "enable_long_row"))]
 fn the_strides_are_the_documented_ones() {
     let got: Vec<(&str, u64)> = FIXED_RECORD_SUFFIXES.to_vec();
     assert_eq!(
@@ -315,6 +314,7 @@ impl Kind {
                 &crate::core::rql::generated::GeneratedColumn {
                     column: "b".into(),
                     expression: "a * 2".into(),
+                    written: None,
                     is_deleted: false,
                 },
             )
@@ -325,6 +325,8 @@ impl Kind {
                 &crate::core::rql::check::CheckConstraint {
                     name: "ck2".into(),
                     expression: "b > 0".into(),
+                    written: None,
+                    not_valid: false,
                     is_deleted: false,
                 },
             )
@@ -1021,6 +1023,7 @@ impl Sidecar {
                     parent_columns: vec!["id".into()],
                     match_full: false,
                     deferral: Default::default(),
+                    not_valid: false,
                     on_delete_columns: Vec::new(),
                     on_delete: foreign_key::ReferentialAction::Cascade,
                     on_update: foreign_key::ReferentialAction::SetNull,
@@ -1029,7 +1032,7 @@ impl Sidecar {
                 foreign_key::append(io, &fk).await
             }
             Sidecar::Chk => {
-                check::append(io, &check::CheckConstraint { name, expression: format!("v > {i}"), is_deleted: false }).await
+                check::append(io, &check::CheckConstraint { name, expression: format!("v > {i}"), written: None, not_valid: false, is_deleted: false }).await
             }
             Sidecar::Uk => {
                 let key = unique_key::UniqueKey {
@@ -1040,11 +1043,14 @@ impl Sidecar {
                     compiled: Default::default(),
                     from_index: false,
                     primary: false,
+                    nulls_equal: false,
+                    exclusion: None,
+                    deferral: Default::default(),
                 };
                 unique_key::append(io, &key).await
             }
             Sidecar::Def => {
-                column_default::append(io, &column_default::ColumnDefault { column: name, expression: format!("{i}"), is_deleted: false, identity: None })
+                column_default::append(io, &column_default::ColumnDefault { column: name, expression: format!("{i}"), written: None, is_deleted: false, identity: None })
                     .await
             }
             Sidecar::Idx => {
@@ -1062,7 +1068,7 @@ impl Sidecar {
                     .await
             }
             Sidecar::Gen => {
-                generated::append(io, &generated::GeneratedColumn { column: name, expression: format!("v + {i}"), is_deleted: false })
+                generated::append(io, &generated::GeneratedColumn { column: name, expression: format!("v + {i}"), written: None, is_deleted: false })
                     .await
             }
             Sidecar::Json => {
@@ -1095,6 +1101,7 @@ impl Sidecar {
                     parent_columns: vec!["id".into()],
                     match_full: false,
                     deferral: Default::default(),
+                    not_valid: false,
                     on_delete_columns: Vec::new(),
                     on_delete: foreign_key::ReferentialAction::Cascade,
                     on_update: foreign_key::ReferentialAction::SetNull,
@@ -1102,7 +1109,7 @@ impl Sidecar {
                 },
             ),
             Sidecar::Chk => {
-                check::stage(io, writes, &check::CheckConstraint { name, expression: format!("v > {i}"), is_deleted: false })
+                check::stage(io, writes, &check::CheckConstraint { name, expression: format!("v > {i}"), written: None, not_valid: false, is_deleted: false })
             }
             Sidecar::Uk => unique_key::stage(
                 io,
@@ -1115,12 +1122,15 @@ impl Sidecar {
                     compiled: Default::default(),
                     from_index: false,
                     primary: false,
+                    nulls_equal: false,
+                    exclusion: None,
+                    deferral: Default::default(),
                 },
             ),
             Sidecar::Def => column_default::stage(
                 io,
                 writes,
-                &column_default::ColumnDefault { column: name, expression: format!("{i}"), is_deleted: false, identity: None },
+                &column_default::ColumnDefault { column: name, expression: format!("{i}"), written: None, is_deleted: false, identity: None },
             ),
             Sidecar::Idx => crate::core::index::decl::stage(
                 io,
@@ -1141,7 +1151,7 @@ impl Sidecar {
             Sidecar::Gen => generated::stage(
                 io,
                 writes,
-                &generated::GeneratedColumn { column: name, expression: format!("v + {i}"), is_deleted: false },
+                &generated::GeneratedColumn { column: name, expression: format!("v + {i}"), written: None, is_deleted: false },
             ),
             Sidecar::Json => json_map::stage(
                 io,
@@ -1163,23 +1173,25 @@ impl Sidecar {
         match self {
             Sidecar::Fk => foreign_key::load(io)
                 .await
+                .unwrap()
                 .into_iter()
                 .map(|f| (f.name.clone(), format!("{} {} {} {:?} {:?}", f.column_list(), f.parent_table, f.parent_column_list(), f.on_delete, f.on_update)))
                 .collect(),
-            Sidecar::Chk => check::load(io).await.into_iter().map(|c| (c.name, c.expression)).collect(),
-            Sidecar::Uk => unique_key::load(io).await.into_iter().map(|k| (k.name, k.columns.join(","))).collect(),
-            Sidecar::Def => column_default::load(io).await.into_iter().map(|d| (d.column, d.expression)).collect(),
+            Sidecar::Chk => check::load(io).await.unwrap().into_iter().map(|c| (c.name, c.expression)).collect(),
+            Sidecar::Uk => unique_key::load(io).await.unwrap().into_iter().map(|k| (k.name, k.columns.join(","))).collect(),
+            Sidecar::Def => column_default::load(io).await.unwrap().into_iter().map(|d| (d.column, d.expression)).collect(),
             Sidecar::Idx => crate::core::index::decl::load(io)
                 .await
+                .unwrap()
                 .into_iter()
                 .map(|d| (d.name, format!("{:?} {:?}", d.method, d.columns)))
                 .collect(),
             Sidecar::Typ => {
-                type_modifier::load(io).await.into_iter().map(|t| (t.column, format!("{} {}", t.precision, t.scale))).collect()
+                type_modifier::load(io).await.unwrap().into_iter().map(|t| (t.column, format!("{} {}", t.precision, t.scale))).collect()
             }
-            Sidecar::Gen => generated::load(io).await.into_iter().map(|g| (g.column, g.expression)).collect(),
-            Sidecar::Json => json_map::load(io).await.into_iter().map(|j| (j.column, j.shadow_table)).collect(),
-            Sidecar::Pix => path_index::load(io).await.into_iter().map(|p| (p.name, p.path)).collect(),
+            Sidecar::Gen => generated::load(io).await.unwrap().into_iter().map(|g| (g.column, g.expression)).collect(),
+            Sidecar::Json => json_map::load(io).await.unwrap().into_iter().map(|j| (j.column, j.shadow_table)).collect(),
+            Sidecar::Pix => path_index::load(io).await.unwrap().into_iter().map(|p| (p.name, p.path)).collect(),
         }
     }
 
@@ -1463,6 +1475,33 @@ async fn a_field_record_of_zeros_reads_as_no_column() {
     assert_eq!(names, ["a", "b"], "a record of zeros read as a column");
 }
 
+/// Whichever of a table's side files there is no file handle left for, its
+/// schema does not load, and the error says so: without the file, the table
+/// would have no key, no check or a column less.
+///
+/// Mutation: `open_sidecar` replaced by `create_new`, which panics.
+#[tokio::test]
+async fn a_schema_whose_side_file_cannot_be_opened_is_an_error() {
+    use crate::core::row::schema::TableSchema;
+    use crate::core::storage_providers::file_sync::{LocalStorageProvider, open_test_hooks};
+    let dir = tempfile::tempdir().unwrap();
+    let at = path_str(dir.path());
+    let io = Arc::new(LocalStorageProvider::new(at.as_str(), Some("h_schema.db")).await);
+    let mut schema = TableSchema::new("h".into(), false);
+    schema.save(io.clone()).await.unwrap();
+    schema.add_field(io.clone(), "a".into(), crate::core::db_type::DbType::I64, false).await;
+    // FIELDS, FK, DEF, JSON, PIX, IDX, UK, TYP, GEN and CHK.
+    for opened in 0..10 {
+        open_test_hooks::fail_after(&at, opened);
+        let loaded = TableSchema::load(io.clone()).await;
+        open_test_hooks::clear(&at);
+        let e = loaded.err().unwrap_or_else(|| panic!("the schema loaded after {opened} files"));
+        assert!(crate::core::storage_providers::handles::says_none_left(&e.to_string()), "{e}");
+        assert!(!super::says_no_schema(&e), "{e} reads as a table that has no schema, to be written over");
+    }
+    assert_eq!(TableSchema::load(io.clone()).await.unwrap().fields.len(), 1);
+}
+
 /// A batch one of whose writes failed is refused at its commit, and the
 /// transaction is released with it: the other files' held writes no longer
 /// count as an open transaction, so the next checkpoint is not declined for
@@ -1500,4 +1539,141 @@ async fn a_refused_batch_releases_its_transaction() {
     assert_eq!(Sidecar::Fk.load(&io).await, Sidecar::Fk.expected(2).await[1..].to_vec());
     drop(io);
     close(&dir, db);
+}
+
+// ---------------------------------------------------------------------------
+// Cuts a checkpoint or a replay races
+// ---------------------------------------------------------------------------
+
+/// A directory holding `t`'s schema and `records` pointer records, and its log.
+fn pointers_and_log(records: u64) -> (tempfile::TempDir, PathBuf, std::sync::Arc<crate::core::wal::Wal>) {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("t_schema.db"), b"x").unwrap();
+    let file = dir.path().join("t_pointers.db");
+    let (wal, _) = crate::core::wal::open_and_recover(&path_str(dir.path())).unwrap();
+    std::fs::write(&file, b"").unwrap();
+    append_logged(&wal, &file, records);
+    (dir, file, wal)
+}
+
+/// Appends `records` records to `file` as the provider does: written, then
+/// logged.
+fn append_logged(wal: &crate::core::wal::Wal, file: &Path, records: u64) {
+    let stride = ROW_POINTER_RECORD_LEN as u64;
+    let id = crate::core::wal::file_id_for_name("t_pointers.db");
+    wal.register_file(id, file).unwrap();
+    for _ in 0..records {
+        let at = len(file);
+        File::options().append(true).open(file).unwrap().write_all(&vec![7; stride as usize]).unwrap();
+        wal.log_and_commit(id, at, &vec![7; stride as usize]).unwrap();
+    }
+}
+
+fn stored_floor(file: &Path) -> u64 {
+    let at = Floors::path_for(&file.with_file_name(crate::core::wal::DEFAULT_WAL_NAME));
+    Floors::load(&at).floor_of(file, &std::fs::metadata(file).unwrap())
+}
+
+fn tear(file: &Path) {
+    File::options().append(true).open(file).unwrap().write_all(&[0x5A; 9]).unwrap();
+}
+
+/// A cut between a checkpoint's sample of a file and its record of it. The
+/// records appended since are longer than the cut and not synced, so the
+/// floor is the cut, not the length the file has by then.
+#[test]
+fn a_cut_after_a_checkpoint_sampled_bounds_the_floor() {
+    use crate::core::wal::{open_and_recover, test_hooks};
+    let stride = ROW_POINTER_RECORD_LEN as u64;
+    let (dir, file, wal) = pointers_and_log(100);
+    let (w, f) = (wal.clone(), file.clone());
+    test_hooks::BEFORE_FLOORS_RECORDED.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move || {
+            w.log_truncate(crate::core::wal::file_id_for_name("t_pointers.db"), 10 * stride).unwrap();
+            w.lower_floor(&f, 10 * stride).unwrap();
+            File::options().write(true).open(&f).unwrap().set_len(10 * stride).unwrap();
+            w.lower_floor(&f, 10 * stride).unwrap();
+            append_logged(&w, &f, 5);
+        }));
+    });
+    let done = wal.checkpoint();
+    test_hooks::BEFORE_FLOORS_RECORDED.with(|hook| *hook.borrow_mut() = None);
+    assert!(done.unwrap());
+    assert_eq!(stored_floor(&file), 10 * stride, "the floor is above what is known to be synced");
+    drop(wal);
+    tear(&file);
+    open_and_recover(&path_str(dir.path())).unwrap();
+    assert_eq!(len(&file), 15 * stride);
+    // The next checkpoint's sample is its own.
+    let (wal, _) = open_and_recover(&path_str(dir.path())).unwrap();
+    append_logged(&wal, &file, 1);
+    assert!(wal.checkpoint().unwrap());
+    assert_eq!(stored_floor(&file), 16 * stride);
+}
+
+/// A crash after the cut was logged and before the file was shortened: the
+/// replay makes the cut, and the floor follows before the log is emptied.
+#[test]
+fn a_replays_cut_lowers_the_floor_before_the_log_goes() {
+    use crate::core::wal::{open_and_recover, test_hooks};
+    let stride = ROW_POINTER_RECORD_LEN as u64;
+    let (dir, file, wal) = pointers_and_log(100);
+    assert!(wal.checkpoint().unwrap());
+    wal.log_truncate(crate::core::wal::file_id_for_name("t_pointers.db"), 10 * stride).unwrap();
+    drop(wal);
+    assert_eq!(stored_floor(&file), 100 * stride);
+    let seen = std::rc::Rc::new(std::cell::Cell::new(None));
+    let (at, f) = (seen.clone(), file.clone());
+    test_hooks::BEFORE_REPLAYED_LOG_DROPPED.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move || at.set(Some(stored_floor(&f)))));
+    });
+    let opened = open_and_recover(&path_str(dir.path()));
+    test_hooks::BEFORE_REPLAYED_LOG_DROPPED.with(|hook| *hook.borrow_mut() = None);
+    drop(opened.unwrap());
+    assert_eq!(len(&file), 10 * stride);
+    assert_eq!(seen.get(), Some(10 * stride), "the log went before the floor came down");
+    tear(&file);
+    open_and_recover(&path_str(dir.path())).unwrap();
+    assert_eq!(len(&file), 10 * stride);
+}
+
+/// A replay cut short after it cut the file, part-way through what follows:
+/// the log still holds the cut and the rest, so the file is no loss. Below the
+/// cut it is one, and refused.
+#[test]
+fn a_crash_inside_a_replay_that_cut_a_file_opens() {
+    use crate::core::wal::open_and_recover;
+    let stride = ROW_POINTER_RECORD_LEN as u64;
+    let (dir, file, wal) = pointers_and_log(100);
+    assert!(wal.checkpoint().unwrap());
+    let id = crate::core::wal::file_id_for_name("t_pointers.db");
+    let wal_file = dir.path().join(crate::core::wal::DEFAULT_WAL_NAME);
+    wal.log_truncate(id, 10 * stride).unwrap();
+    for at in 10..15 {
+        wal.log_and_commit(id, at * stride, &vec![8; stride as usize]).unwrap();
+    }
+    drop(wal);
+    let (whole, log) = (std::fs::read(&file).unwrap(), std::fs::read(&wal_file).unwrap());
+    // In place, so it is the file its floor names.
+    let crashed_at = |to: u64| {
+        std::fs::write(&file, &whole).unwrap();
+        File::options().write(true).open(&file).unwrap().set_len(to).unwrap();
+    };
+
+    crashed_at(9 * stride + 5);
+    let refused = open_and_recover(&path_str(dir.path())).map(|_| ()).expect_err("a synced record is gone");
+    assert!(refused.to_string().contains("durable floor"), "{refused}");
+    assert_eq!(std::fs::read(&wal_file).unwrap(), log, "a refused open changed the log");
+
+    crashed_at(12 * stride + 5);
+    open_and_recover(&path_str(dir.path())).unwrap();
+    let mut want = whole[..(10 * stride) as usize].to_vec();
+    want.extend_from_slice(&vec![8; 5 * stride as usize]);
+    assert!(std::fs::read(&file).unwrap() == want, "the replay did not finish the cut and what follows it");
+    assert_eq!(stored_floor(&file), 15 * stride, "the floor of what the replay synced");
+
+    // With the log empty, a loss of any of it is one, not a torn append.
+    File::options().write(true).open(&file).unwrap().set_len(12 * stride + 5).unwrap();
+    let refused = open_and_recover(&path_str(dir.path())).map(|_| ()).expect_err("replayed records are gone");
+    assert!(refused.to_string().contains("durable floor"), "{refused}");
 }

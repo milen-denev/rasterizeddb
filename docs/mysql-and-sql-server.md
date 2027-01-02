@@ -81,21 +81,96 @@ switched to this one.
 | `REPLACE` naming every column | `ON CONFLICT DO UPDATE` |
 | `UPDATE/DELETE … ORDER BY … LIMIT n` | by primary key in a subquery |
 | `UPDATE t SET a = a + 1, b = a` | `b` is given the new `a`, as MySQL assigns one table's columns from left to right; `ON DUPLICATE KEY UPDATE` too. Refused where `a` was given a `DEFAULT` or a random value, or is read in a subquery |
+| `SET sql_safe_updates = 1` | an `UPDATE` or `DELETE` with no `LIMIT` whose `WHERE` and `ON` name no column a key starts with is error 1175 |
 | `/*!80036 … */` | its text; a comment when its version is above the server's |
-| multi-table `UPDATE a JOIN b`, `DELETE a FROM a JOIN b` | `UPDATE … FROM`, `DELETE … USING` |
-| `other.t` in a write, where `other` is another database of the server | refused (1235): `USE` that database first |
+| multi-table `UPDATE a JOIN b`, `DELETE a FROM a JOIN b` | `UPDATE … FROM`, `DELETE … USING`; a `DELETE` over an outer, `NATURAL` or `USING` join, or from a table after the first, by the table's key; also behind a `WITH`, unless it needs several statements (a `LEFT JOIN` update of the left table, a `DELETE` from several tables), which is refused. A CTE as the table written is error 1288 |
 | `CREATE TABLE` with MySQL types, `KEY`, `UNIQUE KEY`, `ENUM`, table options | engine types, indexes, a `CHECK` for the `ENUM` |
+| `CREATE TABLE t [AS] SELECT …` | `CREATE TABLE … AS`; a `?` that is a column has the type it was bound with |
 | `ALTER TABLE … ADD/MODIFY/CHANGE/DROP …, FIRST/AFTER` | one engine `ALTER` per change |
 | `IFNULL`, `IF`, `GROUP_CONCAT`, `DATE_FORMAT`, `DATE_ADD`, `JSON_EXTRACT`, `->>`, … | engine functions |
 | `SQL_CALC_FOUND_ROWS` + `FOUND_ROWS()` | a count of the query without its `LIMIT` |
 | `SHOW DATABASES/TABLES/COLUMNS/INDEX/CREATE TABLE/VARIABLES/…`, `DESCRIBE` | answered from the catalogue |
 | `information_schema … TABLE_SCHEMA = 'db'` | the database name, as MySQL tools expect |
+| `db.t` of another database | the statement runs in that database |
+| NULL or 0 for an `AUTO_INCREMENT` column | the next id, as without `NO_AUTO_VALUE_ON_ZERO` |
+| `EXPLAIN`, `FORMAT=JSON`, `FORMAT=TREE`, `ANALYZE` | the engine's plan in MySQL's form |
+| `ANALYZE/CHECK/OPTIMIZE/REPAIR TABLE` | rows; `ANALYZE` and `OPTIMIZE` read the statistics again, the engine has no `CHECK` or `REPAIR` and says so |
+| `ALTER DATABASE … CHARACTER SET/COLLATE` | checked, and changes nothing: a collation is a column's here |
 
 `SET autocommit = 0` holds work in a transaction until `COMMIT`; DDL commits
 what is open first, as in MySQL. `SET FOREIGN_KEY_CHECKS = 0` holds back
 foreign keys a `CREATE TABLE` declares and adds them when it is switched back
 on, which is how a `mysqldump` loads; `LOCK TABLES` is accepted and does
 nothing. Comment-only queries answer OK.
+
+**Databases.** A session belongs to one database. A statement that names
+another one (`other.t`, `SHOW TABLES FROM other`, `information_schema` with
+`TABLE_SCHEMA = 'other'`) runs there, as a transaction of its own:
+
+- tables of two databases in one statement are refused (1235);
+- inside a transaction, or with `autocommit = 0`, a write to another database
+  is refused; a plain `SELECT` at `READ COMMITTED` is not. DDL commits first,
+  as in MySQL;
+- `USE` of another database inside a transaction is refused, `USE` of the open
+  one is not; `USE information_schema` is 1049 (its views are read by their
+  full name);
+- a `TEMPORARY` table can only be in the open database;
+- a cursor, `SELECT … INTO` and a value in a procedure read the open database
+  only (1235);
+- `information_schema`, `mysql`, `performance_schema` and `sys` hold views
+  only: a write to a name in one is 1044, a read of a view that is not there
+  1146 (1109 for `information_schema`);
+- `CREATE DATABASE` and `DROP DATABASE` are run from `postgres` only;
+- a read of `information_schema` with no database in its `WHERE` shows the
+  open database. `SCHEMATA` and `SHOW DATABASES` show all of them.
+
+**Definitions.** What a column is declared as (`INT UNSIGNED`, `ENUM`, `SET`,
+`BIT(n)`, `TINYINT(1)`, a time's precision), its comment, its `ON UPDATE` and
+its `CHECK`s are kept and shown by `SHOW COLUMNS`, `SHOW CREATE TABLE` and
+`information_schema`, so a `mysqldump` loads again. A value outside an
+`UNSIGNED` range or a `SET` is refused. A column made over PostgreSQL is shown
+as the nearest MySQL type, and a time without a declared precision as
+`(6)`, which it holds. What MySQL has no words for is named in a comment at
+the end of `SHOW CREATE TABLE`; a view whose query it cannot say is shown in
+the engine's SQL after a comment. `MODIFY` and `CHANGE` replace the whole
+definition: a default, a comment or an `ON UPDATE` that is not said again
+goes, and `AUTO_INCREMENT` numbers from past the largest id there is.
+
+**System views.** `information_schema` has `TABLES`, `COLUMNS`, `VIEWS`,
+`SCHEMATA`, `STATISTICS`, `KEY_COLUMN_USAGE`, `TABLE_CONSTRAINTS`,
+`REFERENTIAL_CONSTRAINTS`, `CHECK_CONSTRAINTS`, `ROUTINES`, `TRIGGERS`,
+`EVENTS`, `PARTITIONS`, `ENGINES`, `PLUGINS`, `CHARACTER_SETS`, `COLLATIONS`,
+`PROCESSLIST`, the four `…_PRIVILEGES`, `FILES` and `COLUMN_STATISTICS`; `mysql`
+has `user` and `db`. One about something this server has not (events, files,
+histograms) is empty. A plain account sees its own connections and grants, the
+definition of a view it may read, the tables it holds a privilege on (`SHOW
+TABLES` lists every name), and not `mysql.user` (1142). `VIEWS` says which
+views can be written and their check option. A trigger made
+over PostgreSQL is not in `TRIGGERS`. The row counts of `TABLES` and
+`SHOW TABLE STATUS` are the last `ANALYZE`'s; the next `AUTO_INCREMENT` of a
+large table is NULL after a restart until a row is inserted.
+
+**Sessions.** `SHOW PROCESSLIST` lists the connections of every protocol: a
+MySQL client under its `CONNECTION_ID()`, any other session under its process
+id, with its protocol as the `State`. `KILL` and `KILL QUERY` take either
+number. The server's administrator reaches every session; a superuser those
+in its own database, and a plain account its own user's in the database it is
+in. A MySQL client can be ended from PostgreSQL
+with `pg_terminate_backend` too. An ended connection stops what it runs, the
+handlers and loops of a procedure included (1317), and is closed. So is one
+that reads nothing of its answer for `net_write_timeout` seconds (60, and
+settable), as in MySQL.
+
+The temporary tables of a connection go with it, however it ends, in every
+database it made them in. One that another session holds at that moment is
+dropped once it can be. What a killed server leaves is dropped at its next
+start; on a front-end node (`--frontend-upstream`), when that user next logs
+in. On a server with replication or shards, a `##table` left this way stays.
+
+A result's columns name the table and column they are of, with the key flags,
+which a grid that edits rows needs. `EXPLAIN` leaves the key columns NULL: the
+engine chooses an index as the scan runs. `SLEEP` is an item of a `SELECT`
+without `FROM`, or `DO SLEEP(n)`; elsewhere it is refused.
 
 **Kept by the front end** (the engine has none of these):
 
@@ -105,7 +180,8 @@ nothing. Comment-only queries answer OK.
   `DECLARE`, `SET`, `IF`, `CASE`, `WHILE`, `REPEAT`, `LOOP` with labels,
   `LEAVE`, `ITERATE`, `SELECT … INTO`, cursors, `CONTINUE`/`EXIT` handlers
   (`NOT FOUND`, `SQLEXCEPTION`, `SQLWARNING`, `SQLSTATE`, codes), `SIGNAL`,
-  `RESIGNAL`, nested `CALL`. A `CALL` answers with its queries' result sets
+  `RESIGNAL`, nested `CALL`. `SELECT … INTO @v` works outside a procedure
+  too; `INTO OUTFILE` is refused. A `CALL` answers with its queries' result sets
   and one OK, as MySQL does. Definitions are kept in the database's
   `__rdb_routines` table.
 - **`CREATE TEMPORARY TABLE`**: a table for the connection, which hides a
@@ -120,7 +196,8 @@ nothing. Comment-only queries answer OK.
   options, a column list and `IGNORE n LINES`; one transaction. A server-side
   file (`LOAD DATA INFILE`) is refused as under `secure_file_priv`.
 - **Server-side cursors**: `COM_STMT_EXECUTE` with a cursor type and
-  `COM_STMT_FETCH` (Connector/J's `useCursorFetch`).
+  `COM_STMT_FETCH` (Connector/J's `useCursorFetch`). The rows are read when it
+  opens and wait in a temporary file for the client to fetch them.
 
 **Full-text search** is the engine's (`to_tsvector`, `@@`, and a GIN index
 over `to_tsvector(…)`). A `FULLTEXT` key (in `CREATE TABLE`, `ALTER TABLE …
@@ -146,15 +223,38 @@ same document, so the index answers it:
 Tables whose names start with `__` are not listed by `SHOW TABLES`; a
 PostgreSQL client sees them.
 
+`INSERT … SELECT` reads any query: a table, a `VALUES ROW(…), ROW(…)` list, a
+recursive CTE, and the engine's own `generate_series(1, 3) g` and `unnest(…)`.
+`'x' || g` is `OR` unless `sql_mode` has `PIPES_AS_CONCAT`; a string there is
+error 1064, which names `CONCAT`.
+
+**Recursion.** A recursive CTE that goes past `cte_max_recursion_depth`
+iterations (1000 until it is set, the non-recursive part being the first) is
+error 3636 and its statement writes nothing. `SET [SESSION]
+cte_max_recursion_depth = n` changes that for the session, in the views it reads
+too. The engine's own end of 10,000 iterations stays above it. A recursive CTE
+is made whole before the query reads it, so an outer `LIMIT` does not stop one
+early. The hint `/*+ SET_VAR(cte_max_recursion_depth = n) */` is not read.
+
+**Deferred constraints.** MySQL checks every key in its own statement and has
+no `DEFERRABLE` or `INITIALLY DEFERRED`: on a `PRIMARY KEY`, `UNIQUE` or index
+of `CREATE TABLE`, `ALTER TABLE` or `CREATE INDEX` they are error 1064, and so
+is `SET CONSTRAINTS`. After a foreign key's `REFERENCES …` the clause reaches
+the engine and is honoured. Declare a deferrable key over the PostgreSQL
+protocol.
+
 **Refused** (an error, never a different answer): stored functions, triggers
-and events (they would run inside the engine's queries), `SPATIAL` indexes,
-full-text `WITH QUERY EXPANSION` and `WITH PARSER`, `PARTITION BY`, `CREATE TABLE … LIKE/SELECT`,
+and events (they would run inside the engine's queries), generated columns,
+`UPDATE`/`DELETE … LIMIT` on a table without a primary key, `SPATIAL` indexes,
+full-text `WITH QUERY EXPANSION` and `WITH PARSER`, `PARTITION BY`, `CREATE TABLE … LIKE`, a
+column list in front of `CREATE TABLE … SELECT`,
 `XOR`, `LOAD DATA … SET`, a `REPLACE` that leaves columns out (MySQL resets
 them to their defaults), `SELECT @v = @v + …` over more than one row (MySQL
-folds it row by row; use `GROUP_CONCAT` or `SUM`), `sql_select_limit`, and
+folds it row by row; use `GROUP_CONCAT` or `SUM`), and
 character sets other than `utf8mb4`/`utf8`/`ascii`/`binary`.
 
-`BIGINT UNSIGNED` is a `bigint` (values past 2^63 are refused).
+`BIGINT UNSIGNED` is a `bigint` (values past 2^63 are refused). A `BIT(n)` is
+read as a number. A `SET`'s members are kept in the order they were written.
 
 ## SQL Server
 
@@ -170,8 +270,16 @@ The unix socket has no TLS. SQL Server authentication only.
 **Requests.** SQL batches; RPC calls `sp_executesql`, `sp_prepare`,
 `sp_prepexec`, `sp_execute`, `sp_unprepare`, `sp_reset_connection` (typed
 parameters are bound through the engine, never written into the SQL);
-transaction-manager requests (`SqlConnection.BeginTransaction`); the
-reset-connection flag of pooled connections; attention.
+API cursors (`sp_cursoropen`, `sp_cursorfetch`, …, which ODBC, OLE DB and
+JDBC page by); transaction-manager requests
+(`SqlConnection.BeginTransaction`); the reset-connection flag of pooled
+connections; attention: a cancel, or a client's command timeout, stops a
+running query, `WAITFOR` and a `WHILE` loop, and the connection goes on.
+
+**`WAITFOR DELAY`** and **`WAITFOR TIME`** take `'hh:mm'`, `'hh:mm:ss'` or
+`'hh:mm:ss.mmm'`, or a variable, up to 24 hours. A `statement_timeout` (the
+server's, a role's or a tenant's) ends the wait as it ends any statement. A
+time that is none is error 148.
 
 **Batches** run as SQL Server runs them: statements need no `;`, and an
 error ends as much of the batch as SQL Server 2022's does (checked error by
@@ -201,17 +309,19 @@ transaction with ENVCHANGE; `SET IMPLICIT_TRANSACTIONS ON` and
 
 | T-SQL | Sent as |
 |---|---|
-| `[name]`, `"name"`, `N'…'`, `dbo.`/`db.dbo.` | names (the engine's one schema), strings; a dot inside a bracketed name (`[DenevCloud.ERP.Colors]`) is the name's own, stored as `․` (U+2024) and shown as `.`. A write that names a table of another database of the server (`other.dbo.t`, `other..t`), to write or to read it, is refused: `USE` that database first |
+| `[name]`, `"name"`, `N'…'`, `dbo.`/`db.dbo.` | names (the engine's one schema), strings; a dot inside a bracketed name (`[DenevCloud.ERP.Colors]`) is the name's own, stored as `․` (U+2024) and shown as `.`. A write that names a table of another database or server (`other.dbo.t`, `other..t`), to write or to read it, is refused: `USE` that database first |
 | `CROSS APPLY (…) t`, `OUTER APPLY (…) t` | `CROSS JOIN LATERAL`, `LEFT JOIN LATERAL … ON true` |
 | `TOP (n)`, `OFFSET … FETCH` | `LIMIT … OFFSET …`; `UPDATE/DELETE TOP` by primary key |
 | `a + b` with a string side | `\|\|` |
 | `IDENTITY(1,1)`, `SCOPE_IDENTITY()`, `@@IDENTITY` | `serial`, the captured value |
 | `OUTPUT INSERTED.x` / `DELETED.x` | `RETURNING x` |
 | EF Core's `MERGE … ON 1=0 WHEN NOT MATCHED THEN INSERT … OUTPUT` | a multi-row `INSERT … RETURNING` |
-| `UPDATE a SET … FROM t a JOIN …`, `DELETE p FROM t AS p` | `UPDATE t AS a … FROM … WHERE`, `DELETE FROM t AS p` |
+| `UPDATE a SET … FROM t a JOIN …`, `DELETE p FROM t AS p` | `UPDATE t AS a … FROM … WHERE`, `DELETE FROM t AS p`; a `DELETE` over an outer join or `APPLY` by the table's key |
+| `WITH c AS (…) INSERT/UPDATE/DELETE …` | the statement as it is sent alone, the CTEs in front |
+| `WITH c AS (…) DELETE FROM c`, `UPDATE c SET …` | the rows of the CTE's table, by its key |
 | `ISNULL`, `LEN`, `GETDATE`, `DATEADD`, `DATEDIFF` (boundaries), `CONVERT(…, style)`, `IIF`, `CHARINDEX`, `COUNT` (an `int`), … | engine functions |
 | `WITH (UPDLOCK)`, `WITH (XLOCK)` on a `SELECT` | `FOR UPDATE` (since 1.2.3; it was dropped before): the rows read stay locked until the transaction ends, so a read-then-write cannot lose another transaction's write. Not applied with aggregates, `GROUP BY`, `DISTINCT` or set operations |
-| `WITH (HOLDLOCK)`, `WITH (REPEATABLEREAD)`, `WITH (SERIALIZABLE)` on a `SELECT` | `FOR SHARE` (since 1.2.3) |
+| `WITH (HOLDLOCK)`, `WITH (REPEATABLEREAD)`, `WITH (SERIALIZABLE)` on a `SELECT` | `FOR SHARE` (since 1.2.3). The login needs the `UPDATE` right on at least one column of the table, besides `SELECT` |
 | `WITH (NOLOCK)` and other hints, `OPTION (…)`, `ON [PRIMARY]`, `CLUSTERED` | dropped |
 | `sys.tables/columns/objects/indexes/types/schemas/databases`, `INFORMATION_SCHEMA.TABLES/COLUMNS`, `OBJECT_ID`, `SERVERPROPERTY`, `@@VERSION` | built from the catalogue |
 
@@ -220,6 +330,120 @@ client can create and drop its own (`EnsureCreated`, `EnsureDeleted`).
 Database names are found without case (`CREATE DATABASE [DenevColors]`
 makes `denevcolors`, which a login naming `DenevColors` opens), and a
 pooled connection's reset returns to the login's database after a `USE`.
+
+**SET options.** `NOCOUNT`, `XACT_ABORT`, `IMPLICIT_TRANSACTIONS`,
+`LOCK_TIMEOUT`, `ROWCOUNT`, `CONTEXT_INFO`, `FMTONLY`, `NOEXEC`, `PARSEONLY`,
+`SHOWPLAN_*` and `TRANSACTION ISOLATION LEVEL` do what they do there. The
+others that drivers and scripts send are accepted and change nothing, whatever
+their value: `ANSI_NULLS` (`= NULL` is never true), `QUOTED_IDENTIFIER`
+(`"x"` is always a name), the other `ANSI_*`, `ARITHABORT`, `ARITHIGNORE`,
+`TEXTSIZE`, `DATEFORMAT`, `DEADLOCK_PRIORITY`, `STATISTICS`,
+`IDENTITY_INSERT`, … Four are accepted at the value the engine works by and
+refused at another (error 40000): `CONCAT_NULL_YIELDS_NULL ON`,
+`NUMERIC_ROUNDABORT OFF`, `DATEFIRST 7`, `LANGUAGE us_english`. A name that is
+no option, `SET CONSTRAINTS` and `SET ROLE` among them, is error 195.
+
+**Deferred constraints.** T-SQL has none: `DEFERRABLE` or `INITIALLY DEFERRED`
+on a `PRIMARY KEY`, `UNIQUE` or index is error 102. After a foreign key's
+`REFERENCES …` the clause reaches the engine and is honoured.
+
+**A CTE as the target of a write.** `WITH c AS (SELECT *, ROW_NUMBER() OVER
+(PARTITION BY email ORDER BY id) AS rn FROM t) DELETE FROM c WHERE rn > 1`
+and `UPDATE c SET …` write the one table the CTE reads, directly or through
+another CTE, with `TOP`, `WHERE`, `ORDER BY`, renamed columns, joins behind it
+and `OUTPUT`. The table needs a primary key or a unique key of `NOT NULL`
+columns: without one two equal rows cannot be told apart, and the write is
+refused. `DISTINCT`, `GROUP BY` or an aggregate in the CTE is error 4403, a
+set operation 4426, several tables 4405 (also where SQL Server would write
+one of them), a computed column assigned 4406. An `INSERT` or a `MERGE` into
+a CTE is refused. A `datetime2(7)` column the statement reads through a CTE
+is refused, as in a `SELECT`.
+
+A row another session changes between the CTE's reading and the write is
+waited for and never written over: the statement then runs again, so two
+workers that take the next row of a queue this way get two rows. After a few
+times, and inside a transaction under `SET XACT_ABORT ON` at once, it ends in
+error 1205, where SQL Server's update locks would have made it wait before it
+read. The hints `UPDLOCK` and `READPAST` in such a CTE change nothing: a row
+another session holds is waited for, not passed over.
+
+**Computed rows.** `GENERATE_SERIES(1, 3)` gives a column `value`, also inside
+`INSERT … SELECT`; `SELECT g FROM GENERATE_SERIES(1, 3) g`, PostgreSQL's
+spelling, works where it is the query's only relation; `ORDER BY g` reads
+an output column named `g` before the relation's. A CTE that reads itself is recursive
+without a word for it.
+
+**Recursion.** As in SQL Server, a recursive CTE that goes past 100 levels,
+its anchor being level 0, is error 530 and its statement writes nothing.
+`OPTION (MAXRECURSION n)` sets another number for its statement alone, from 1
+to 32767, and 0 for none; above that is error 310. The number is the
+statement's: it holds for the views it reads, and in the view itself `OPTION`
+is error 156. What only asks for a query's columns (`SET FMTONLY ON`,
+`sp_describe_first_result_set`, a view's in `sys.columns` and
+`INFORMATION_SCHEMA.COLUMNS`) is not held to it. Four things differ:
+
+- the engine ends every recursion past 10,000 levels with an error, also under
+  `MAXRECURSION 0` or a number above it;
+- a recursive CTE is made whole before the query reads it, so a `TOP` does not
+  stop one that goes on past the limit;
+- it is made whole to tell a query's columns too, where SQL Server runs
+  nothing: that takes its time, and one past the engine's 10,000 levels has no
+  description, and its view's columns are listed as `nvarchar`;
+- a front-end node in front of a cluster of 1.2.9 or older has no such limit
+  there, only the engine's: upgrade the shards first.
+
+The limit reaches the engine as the session parameter `rdb.recursion_levels`
+(levels with the anchor's, so 101 for `MAXRECURSION 100`). A PostgreSQL or
+native client has none unless it sets that.
+
+**Limits and plans.** `SET ROWCOUNT n` (JDBC's `setMaxRows`) ends every
+result set after `n` rows until `SET ROWCOUNT 0` or the pooled connection's
+reset. A write of at most `n` rows runs; one of more is undone and refused,
+where SQL Server writes `n` rows and leaves the rest (use `TOP`), and `MERGE`
+is refused while the limit is set. Under `SET SHOWPLAN_XML`, `SHOWPLAN_ALL`
+or `SHOWPLAN_TEXT ON`, `SET NOEXEC ON` and `SET PARSEONLY ON` nothing runs. A
+SHOWPLAN answers each statement's text and kind in the shape tools read, with
+no operators and no costs; `EXPLAIN` over the PostgreSQL protocol gives the
+engine's plan.
+
+**The catalogue** is built when it is read. Beside the views in the table
+above there are the ones management tools read: `sys.views`,
+`sql_modules`, `check_constraints`, `default_constraints`,
+`identity_columns`, `partitions`, `parameters`, `extended_properties`,
+`filegroups`, `database_files`, `master_files`, `database_principals`,
+`server_principals`, `database_permissions`, `database_role_members`,
+`configurations`, `dm_exec_sessions`, `dm_exec_requests`,
+`dm_exec_connections`, `dm_os_host_info` and others. A view about something
+the engine lacks (assemblies, table types, partition functions, keys and
+certificates, audits, …) is there and has no rows. `partitions.rows` is the
+engine's estimate. A login that is not a superuser sees the views and checks
+of tables it has a privilege on, definitions it may read, and its own
+user's sessions in the database; `dm_exec_connections` is error 300 to it. A transport the engine
+does not know is NULL there.
+
+`KILL n` ends the session that `sys.dm_exec_sessions` lists as `n`, of any
+protocol, as `pg_terminate_backend` does, and by the same rights. The ended
+client's batch stops, past any `CATCH`, with error 596, and its connection is
+closed. A session number is the engine's process id cut to a `smallint`: when
+two sessions share one, `KILL` refuses it and `pg_terminate_backend(pid)`
+takes the whole id.
+
+A client may read an answer as slowly as it likes, as with SQL Server, where
+its statements have no time limit. Where they have one (`statement_timeout`,
+the database's own), a client that reads nothing until ten seconds past it is
+disconnected.
+
+The help procedures `sp_help`, `sp_helptext`, `sp_helpindex`, `sp_columns`,
+`sp_tables`, `sp_pkeys`, `sp_databases`, `sp_who`, `sp_who2`, `sp_spaceused`
+(the rows; no sizes) and `sp_describe_first_result_set` answer from it.
+`sp_addextendedproperty`, `sp_updateextendedproperty` and
+`sp_dropextendedproperty` keep `MS_Description` alone, as the engine's
+`COMMENT ON`; `fn_listextendedproperty` and `sys.extended_properties` read it.
+
+**Views.** `CREATE VIEW`, `CREATE OR ALTER VIEW` and `ALTER VIEW` keep the
+text they were written with. `INFORMATION_SCHEMA.VIEWS` says `NO` under `IS_UPDATABLE` of
+every view, as SQL Server does, also of one that can be written. As in the engine, altering a view may add
+columns at its end, not drop or rename those it has.
 
 **Names show as declared.** The engine folds identifiers to lower case;
 the front end records each table's, column's, constraint's, index's and
@@ -274,6 +498,8 @@ Server's answer or is refused (0A000), never one to the microsecond:
   …)`, EF Core's form, is exact), `ISNULL`/`COALESCE` and other expressions
   over the column, the column in an `IN (SELECT …)`, INSERT … SELECT into
   one, nanosecond date parts.
+A parameter or variable with a seventh digit that `SELECT … INTO` would make
+a column of is refused as well: the new column would not keep it.
 PostgreSQL clients read the microsecond. Every time column is sent at
 scale 7. Tables made before this build keep microseconds until made again.
 
@@ -283,17 +509,7 @@ cannot be NULL is sent as written, and keeps the scan's own sort.
 
 **TRY_CAST / TRY_CONVERT** are NULL where the value's text does not read as
 the type (`pg_input_is_valid`). A value of another type is judged by its
-text, a number seen to have a fraction after it is cut.
-
-**Numbers with a fraction.** A `decimal`, `money`, `float` or `real` parameter
-or variable that holds a whole value divides as its type (`@d / 2` over 5 is
-2.5). Where a whole number is made of a value the statement shows to have a
-fraction (a literal, such a parameter or variable, a table's column, and
-arithmetic of them), it is cut toward zero as in SQL Server: in `CAST`,
-`CONVERT` and `TRY_CAST`, in a value stored in a whole-number column, and in a
-variable (`DECLARE @i int = 2.7` is 2; a `decimal` variable is rounded to its
-places). Of anything else (a derived table's column, a function's result) the
-fraction is rounded, as PostgreSQL rounds it.
+text, a number after it is cut: `TRY_CAST(1.5 AS int)` is 1.
 
 **Text is case-insensitive by default**, as under SQL Server's default
 collation: a text column a `CREATE TABLE` or `ADD COLUMN` makes without a
@@ -332,11 +548,45 @@ a filtered index that is not unique is built over every row.
 - **Cursors**: `DECLARE … CURSOR [LOCAL] [SCROLL|STATIC|FAST_FORWARD] FOR
   SELECT`, `OPEN` (which reads the rows), `FETCH NEXT/PRIOR/FIRST/LAST/
   ABSOLUTE/RELATIVE [INTO]`, `@@FETCH_STATUS`, `CLOSE`, `DEALLOCATE`.
-  Updatable cursors (`FOR UPDATE`, `WHERE CURRENT OF`) are refused.
+  Updatable cursors (`FOR UPDATE`, `WHERE CURRENT OF`) are refused. An API
+  cursor too reads its rows when it opens and is read-only, whatever kind the
+  client asks for; the client is told so.
 - **`MERGE`** with `WHEN MATCHED [AND …] THEN UPDATE/DELETE`, `WHEN NOT
   MATCHED [BY TARGET] THEN INSERT`, `WHEN NOT MATCHED BY SOURCE [AND …]`,
-  from a table, a subquery or `VALUES`: run atomically as statements the
+  from a table, a subquery, `VALUES` or the CTEs of a `WITH` in front, which
+  its conditions may read too: run atomically as statements the
   engine has; a target row matched twice is error 8672.
+- **A parameter or variable that is a column** of `SELECT … INTO`, or of a
+  `MERGE`'s source or CTE, has its declared type there (`decimal(9, 2)`,
+  `nvarchar(20)`), a NULL too; one without a length (`varchar`) is not cut.
+- **A number's parameter or variable** has its declared type wherever a
+  statement reads it, whatever its value: `@f / 2` over a `float` 5 is 2.5 in
+  a select list, a `WHERE`, a `SET` or a procedure, and `@p + 1` over an
+  `int` is an `int`, and past it error 8115 as in SQL Server (`@p * 100000`;
+  declare it `bigint`, or cast it). A value sent for a parameter that its
+  whole-number type does not hold is a `bigint`; one assigned to a variable is
+  held as the variable is declared (`DECLARE @i int = 2.7` is 2, a `decimal`
+  is rounded to its places) or is an error. A blank string that stands for
+  one in a select list (`ISNULL(@p, '')`, a `CASE` branch) is 0, but for a
+  `decimal`, which SQL Server refuses too. Arithmetic of a `real` and a whole
+  number is a `float`, where SQL Server's is a `real`; a quotient's scale is
+  the engine's.
+- **A number with a fraction becomes a whole one** by being cut toward zero,
+  as in SQL Server: in `CAST`, `CONVERT` and `TRY_CAST` to a whole-number
+  type, in a value an `INSERT`, `UPDATE` or `MERGE` stores in such a column
+  (`SET n = @d / 2` over 5 stores 2), and where a function takes an `int`
+  (`LEFT(s, @d / 2)`). It is rounded, as PostgreSQL rounds it, in an
+  `INSERT … SELECT *`, and in one that has both a subquery and a `DISTINCT`,
+  `GROUP BY` or `UNION`. The cut is written with `trunc`, so a view, a
+  default or a `CHECK` made this way is read by earlier releases and by
+  PostgreSQL. A value of a type not known when the statement is translated
+  (a view's column, an unknown function's result) is cut where `pg_typeof`
+  says it is a number; a text that holds a fraction, `'2.7'`, is refused, and
+  NULL to `TRY_CAST`, as in SQL Server.
+- **`ROUND` in a view, a default or a `CHECK`** is kept as an internal
+  function that keeps the argument's type and scale, as SQL Server does.
+  Every release of the engine reads it; a `pg_dump` of such a definition is
+  not one PostgreSQL loads.
 - **`FOR JSON PATH/AUTO`** (`ROOT`, `INCLUDE_NULL_VALUES`,
   `WITHOUT_ARRAY_WRAPPER`, nested `FOR JSON`) and **`FOR XML PATH`** (with
   `TYPE` and `.value('.', …)`, which `STUFF((… FOR XML PATH('')), 1, n, '')`
@@ -398,10 +648,11 @@ application lock) reports the break instead.
 
 **Refused**: `MERGE … OUTPUT` (other than EF Core's insert form) and a `MERGE`
 that updates a column its `ON` reads, `FOR XML RAW/AUTO/EXPLICIT`, stored
-functions and triggers, `rowversion`, computed columns, unique indexes
+functions and triggers, `rowversion`, computed columns, sequences, synonyms, unique indexes
 with any other filter, `APPLY` of a table-valued function other than `OPENJSON`, `OPENJSON` over a
 row's JSON in a plain join,
-`SET ROWCOUNT`, `TOP … PERCENT/WITH TIES`, `OUTPUT … INTO`, `SELECT @v = @v
+`TOP … PERCENT/WITH TIES`, `INSERT TOP`, `UPDATE`/`DELETE TOP` over a join, an
+outer join in `UPDATE … FROM`, `OUTPUT … INTO`, `SELECT @v = @v
 + … FROM` over more than one row, and Windows authentication.
 `TRY_CAST`/`TRY_CONVERT` raise the conversion error where SQL Server would
 return NULL.
@@ -416,12 +667,16 @@ return NULL.
   `varbinary(max)`.
 - `10e0 % 3` returns a value here, where SQL Server fails with error 402
   (no modulo of a `float`).
+- Arithmetic between two `tinyint` values is a `smallint`: `200 + 100` is
+  300, where SQL Server fails with 8115. `ISNULL(@smallint, 0)` is an `int`.
 - A float-to-integer overflow fails with 8115 here, SQL Server's 232.
 - `1.0/3` comes back at a different scale (the engine's NUMERIC rules, not
   SQL Server's precision-and-scale arithmetic).
 - The "String or binary data would be truncated" error (2628) does not name
   the table, column and value: the engine does not pass them to the front
   end.
+- A `datetimeoffset` keeps its moment, not the offset it was written with: it
+  is read back at offset `+00:00`.
 
 ## Verified with
 

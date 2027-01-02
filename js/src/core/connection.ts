@@ -21,6 +21,7 @@ export interface ConnectionSettings {
   password?: string;
   database?: string;
   role?: string;
+  applicationName?: string;
   login: 'password' | 'peer' | 'trust';
   tls: TlsOptions;
   /** Milliseconds a connection may take to open and log in. */
@@ -34,6 +35,8 @@ export interface ConnectionSettings {
 interface Pending {
   resolve(answer: Uint8Array): void;
   reject(e: Error): void;
+  /** Its request was given to the socket: from then on it may run. */
+  sent: boolean;
 }
 
 const MAX_AUTH_MESSAGE = 64 * 1024;
@@ -42,6 +45,10 @@ const SERVER_OK = 0x00, SERVER_SASL = 0x01, SERVER_CONTINUE = 0x02, SERVER_ERROR
 
 const authFailed = (m: string) => new RasterizedDbError('auth', m);
 const closedError = () => new RasterizedDbError('transport', 'the connection is closed; whether an unanswered statement ran is unknown');
+
+/** For a request that never left: the connection was gone first. */
+export const unsentError = (cause: Error) =>
+  new RasterizedDbError('transport', `the connection closed before the request was sent, so nothing of it ran: ${cause.message}`, undefined, { cause, safeToRetry: true });
 
 export class Connection {
   readonly tagged: boolean;
@@ -65,6 +72,7 @@ export class Connection {
 
   // Writes made in one turn of the event loop leave in one write.
   private outbox: Uint8Array[] = [];
+  private outboxOf: Pending[] = [];
   private outboxBytes = 0;
   private flushScheduled = false;
 
@@ -72,6 +80,10 @@ export class Connection {
   lastUsed = Date.now();
   /** On rastcp/1: whether a transaction block is open, as far as answers have said. */
   inBlock = false;
+  /** On rastcp/1: whether a statement left something in its session that the next user must not find. */
+  touched = false;
+  /** The gateway at the other end said that its `57P03` means nothing ran (`rdb.refusals`). */
+  refusalsExact = false;
   onBroken: ((c: Connection) => void) | undefined;
 
   private constructor(
@@ -188,7 +200,7 @@ export class Connection {
     return [answer[0]!, utf8(answer, 1, answer.length)];
   }
 
-  /** The requests before any statement: the database or role of a trust login, then notices. */
+  /** The requests before any statement: the database or role of a trust login, the application's name, then notices. */
   private async setUp(): Promise<void> {
     this.header = this.tagged ? 9 : 4;
     const s = this.settings;
@@ -212,14 +224,20 @@ export class Connection {
         const detail = answer[0] === Answer.Error ? utf8(answer, 1, answer.length) : 'an answer of another kind';
         throw authFailed(`this server cannot ${what} (it predates the request): ${detail}`);
       }
-      const scan = readSimple(answer, 1, DEFAULT_DECODE, undefined);
+      const scan = readSimple(answer, 1, DEFAULT_DECODE, undefined, true, this);
       if (scan.error) {
         throw scan.error.sqlState === '0A000' ? authFailed(`this server cannot ${what}: ${scan.error.message}`) : new RasterizedDbError('auth', scan.error.message, scan.error.sqlState);
       }
     }
+    if (s.applicationName !== undefined) {
+      const name = s.applicationName;
+      // A server that does not know the request runs nothing of it, and lists the connection as before.
+      await this.request((w) => w.utf8(`\x01APPLICATION;${name}`), { id: 0 });
+    }
     if (s.onNotice) {
       // A server that predates notices refuses the request without running anything, and sends none.
-      await this.request((w) => w.ascii('\x01NOTICES;'), { id: 0 });
+      const answer = await this.request((w) => w.ascii('\x01NOTICES;'), { id: 0 });
+      if (answer[0] === Answer.Simple) readSimple(answer, 1, DEFAULT_DECODE, undefined, true, this);
     }
   }
 
@@ -227,10 +245,11 @@ export class Connection {
 
   /**
    * Sends one request and resolves with its answer. A request is never sent
-   * twice: if the connection fails, whether it ran is unknown.
+   * twice: if the connection fails, whether it ran is unknown, unless it
+   * failed before the request left (`safeToRetry` on the error).
    */
   request(build: (w: Writer) => void, options?: { timeout?: number; signal?: AbortSignal; id?: number }): Promise<Uint8Array> {
-    if (this.broken) return Promise.reject(this.broken);
+    if (this.broken) return Promise.reject(unsentError(this.broken));
     const w = this.writer;
     const header = this.header;
     w.reset();
@@ -276,6 +295,7 @@ export class Connection {
           cleanup();
           reject(e);
         },
+        sent: false,
       };
       // Giving up on an answer: a multiplexed connection drops it when it
       // comes; an in-order one cannot be followed past it, so it is closed.
@@ -291,7 +311,7 @@ export class Connection {
       };
       const onAbort = () => giveUp(new RasterizedDbError('aborted', 'the statement was aborted; whether it ran is unknown', undefined, { cause: signal?.reason }));
       if (signal) {
-        if (signal.aborted) return reject(new RasterizedDbError('aborted', 'the statement was aborted before it was sent'));
+        if (signal.aborted) return reject(new RasterizedDbError('aborted', 'the statement was aborted before it was sent', undefined, { safeToRetry: true }));
         signal.addEventListener('abort', onAbort, { once: true });
       }
       if (options?.timeout) {
@@ -300,12 +320,13 @@ export class Connection {
       if (tagged) this.byId.set(id, pending);
       else this.fifo.push(pending);
       this.lastUsed = Date.now();
-      this.send(frame);
+      this.send(frame, pending);
     });
   }
 
-  private send(frame: Uint8Array): void {
+  private send(frame: Uint8Array, pending: Pending): void {
     this.outbox.push(frame);
+    this.outboxOf.push(pending);
     this.outboxBytes += frame.length;
     if (!this.flushScheduled) {
       this.flushScheduled = true;
@@ -327,7 +348,10 @@ export class Connection {
         at += f.length;
       }
     }
+    // Before the write: what a failing write got out is unknown.
+    for (const p of this.outboxOf) p.sent = true;
     this.outbox = [];
+    this.outboxOf = [];
     this.outboxBytes = 0;
     try {
       this.channel.write(frame);
@@ -421,9 +445,13 @@ export class Connection {
     const waiters = this.fifo.slice(this.fifoHead);
     this.fifo.length = 0;
     this.fifoHead = 0;
-    for (const w of waiters) w.reject(e);
-    for (const w of this.byId.values()) w.reject(e);
+    const unsent = unsentError(e);
+    for (const w of waiters) w.reject(w.sent ? e : unsent);
+    for (const w of this.byId.values()) w.reject(w.sent ? e : unsent);
     this.byId.clear();
+    this.outbox = [];
+    this.outboxOf = [];
+    this.outboxBytes = 0;
     this.onBroken?.(this);
   }
 

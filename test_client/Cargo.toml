@@ -19,5 +19,4 @@ rclite = "0.4.2"
 
 [features]
 default = []
-enable_long_row = ["rasterizeddb_core/enable_long_row"]
 enable_data_verification = ["rasterizeddb_core/enable_data_verification"]

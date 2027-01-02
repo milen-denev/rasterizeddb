@@ -8,7 +8,7 @@ inputs:
     description: Set apart from the other jobs' build caches for the target; empty for the usual one
     default: ""
   swap-gb:
-    description: Swap space to add on Linux ARM64, in GB; empty for none
+    description: Swap space to add on Linux, in GB; empty for none
     default: ""
 runs:
   using: composite
@@ -16,9 +16,10 @@ runs:
     # The ARM64 runner has 16 GB and no swap. Two compilers on the engine's
     # test executables at once pass that, and the runner is ended with "The
     # runner has received a shutdown signal" and no error from the compiler
-    # (run 51975905785, twice at the same place).
-    - name: Swap space (Linux ARM64)
-      if: runner.os == 'Linux' && runner.arch == 'ARM64' && inputs.swap-gb != ''
+    # (run 51975905785, twice at the same place). The x86_64 one has 4 GB of
+    # swap and was ended the same way on the library's tests (53107033180).
+    - name: Swap space (Linux)
+      if: runner.os == 'Linux' && inputs.swap-gb != ''
       shell: bash
       run: |
         free_gb=$(df --output=avail -BG / | tail -1 | tr -dc 0-9)

@@ -6,8 +6,9 @@
 //! an in-process server never runs.
 
 use std::io::{Read, Write};
-use std::net::TcpStream;
+use std::net::{TcpListener, TcpStream};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 /// A minimal simple-query client: trust login, `Q`, rows until `Z`.
@@ -109,8 +110,23 @@ impl Drop for Server {
     }
 }
 
+/// A port for a server this test starts, given once. Not one the system picks
+/// (`bind` to port 0): between that and the server's own bind the system may
+/// give the number again, to a test beside this one or to an outgoing
+/// connection. So below the numbers it gives, from a place of this process's
+/// own.
 fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+    static GIVEN: AtomicUsize = AtomicUsize::new(0);
+    const FIRST: usize = 10_000;
+    let range = std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range").unwrap_or_default();
+    let end = range.split_whitespace().next().and_then(|n| n.parse().ok()).unwrap_or(32_768).max(FIRST + 5_000);
+    loop {
+        let n = std::process::id() as usize * 97 + GIVEN.fetch_add(1, Ordering::Relaxed);
+        let port = (FIRST + n % (end - FIRST)) as u16;
+        if TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
 }
 
 fn start(dir: &str, extra: &[&str]) -> (Server, u16) {
@@ -132,11 +148,18 @@ fn start_with_env(dir: &str, extra: &[&str], env: &[(&str, &str)]) -> (Server, u
         .stderr(Stdio::null())
         .spawn()
         .expect("spawn the server");
-    let server = Server(child);
+    let mut server = Server(child);
     let deadline = Instant::now() + Duration::from_secs(60);
+    // Its only listener; one that has ended is not waited for.
     while TcpStream::connect(("127.0.0.1", port)).is_err() {
+        if let Some(status) = server.0.try_wait().unwrap() {
+            panic!("the server ended as it started: {status}");
+        }
         assert!(Instant::now() < deadline, "the server did not start");
         std::thread::sleep(Duration::from_millis(50));
+    }
+    if let Some(status) = server.0.try_wait().unwrap() {
+        panic!("the server ended as it started: {status}");
     }
     (server, port)
 }
@@ -456,9 +479,11 @@ fn the_memory_guard_ends_a_statement_and_the_server_stays_up() {
     let (mut server, port) = start(&dir, &["--memory-limit", "1"]);
     let mut pg = Pg::connect(port);
     let began = Instant::now();
-    let e = pg.query("SELECT pg_sleep(5)").expect_err("ended by the guard");
+    // The guard looks again ten seconds after it found nothing to end, which
+    // it may have before this connection was there.
+    let e = pg.query("SELECT pg_sleep(30)").expect_err("ended by the guard");
     assert!(e.starts_with("53200: out of memory: the server passed its memory limit"), "{e}");
-    assert!(began.elapsed() < Duration::from_secs(4), "ended early, not at the end: {:?}", began.elapsed());
+    assert!(began.elapsed() < Duration::from_secs(20), "ended early, not at the end: {:?}", began.elapsed());
     assert!(server.0.try_wait().unwrap().is_none(), "the server is still running");
     // A fresh connection is served.
     let _ = Pg::connect(port);

@@ -931,9 +931,12 @@ async fn the_prepared_hot_path_takes_one_id_and_registers_nothing() {
 
 /// A description its session's time runs out for is an error, each time it is
 /// asked for, however the long text is reached: never NoData, which rows
-/// would follow, and never "the columns changed".
+/// would follow, and never "the columns changed". `SHOW QUERIES` lists it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_description_that_is_stopped_is_an_error() {
+    // The statement log is the process's: no test that empties it runs now.
+    #[cfg(feature = "query_stats")]
+    let _log = crate::core::query_stats::TEST_SERIAL.lock();
     let dir = tempfile::tempdir().unwrap();
     let db = open(dir.path(), "desc_stop").await;
     let mut b = Client::connect(&db);
@@ -965,6 +968,14 @@ async fn a_description_that_is_stopped_is_an_error() {
             assert_eq!(error(&described).map(|(code, _)| code).as_deref(), Some("57014"), "{}: {described:?}", &text[..9]);
             assert!(!described.iter().any(|m| matches!(m, Msg::N | Msg::T(_))), "{}: {described:?}", &text[..9]);
         }
+        #[cfg(feature = "query_stats")]
+        {
+            let head = &text[..text.len().min(28)];
+            let listed = crate::core::query_stats::recent(usize::MAX).into_iter().any(|r| {
+                r.sql.starts_with(head) && r.error.as_deref() == Some("canceling statement due to statement timeout")
+            });
+            assert!(listed, "not in the statement log: {head}");
+        }
     }
     // Bind describes afresh once the columns may have changed.
     b.ok("ALTER TABLE ds ADD COLUMN c INT").await;
@@ -974,6 +985,41 @@ async fn a_description_that_is_stopped_is_an_error() {
     a.close().await;
     b.close().await;
     close(db, dir.path());
+}
+
+/// The statements that lift a limit or end a block have none of their own;
+/// one that may wait, compute or run beside another has.
+#[test]
+fn what_lifts_a_limit_is_not_under_it() {
+    for sql in [
+        "RESET statement_timeout",
+        "reset all;",
+        "/* pool */ SET statement_timeout = 0",
+        "SET statement_timeout=0",
+        "SET LOCAL statement_timeout TO DEFAULT",
+        "set session lock_timeout to '1s' ; ",
+        "ROLLBACK",
+        "ROLLBACK TO SAVEPOINT a",
+        "ABORT",
+    ] {
+        assert!(outside_limits(sql), "{sql}");
+    }
+    for sql in [
+        "",
+        "SET",
+        "SET CONSTRAINTS ALL IMMEDIATE",
+        "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE",
+        "SET CONFIG a = 1",
+        "SET a = (SELECT count(*) FROM t)",
+        "RESET statement_timeout; SELECT 1",
+        "SETTLE TABLE t",
+        "RESET BRANCH b",
+        "COMMIT",
+        "SELECT 1",
+        "UPDATE t SET a = 1",
+    ] {
+        assert!(!outside_limits(sql), "{sql}");
+    }
 }
 
 /// The signal a description runs under has the session's own memory budget,

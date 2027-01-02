@@ -10,7 +10,7 @@
 //! parts are not where its grammar puts them is left as written, for the
 //! parser to refuse.
 
-use crate::core::sql_scan::{matching_close, skip_comment, skip_quoted, split_top_level};
+use crate::core::sql_scan::{matching_close, skip_comment, skip_quoted, split_top_level, starts_with_keyword};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
@@ -342,11 +342,18 @@ const COLUMNAR: &[&str] = &[
     "regr_intercept", "regr_r2", "regr_count", "regr_avgx", "regr_avgy", "regr_sxx", "regr_syy", "regr_sxy",
 ];
 
+/// Whether one of the calls [`rewrite_in`] leaves to the columnar engine may
+/// be in `sql`.
+#[cfg(feature = "columnar")]
+pub fn left_for_columnar(sql: &str) -> bool {
+    COLUMNAR.iter().any(|c| crate::core::sql_scan::contains_ignore_ascii_case(sql, c.as_bytes()))
+}
+
 /// [`rewrite`] for a statement of `database`, whose tables say which engine
 /// answers it.
 pub fn rewrite_in(database: &crate::core::database::Database, sql: &str) -> Option<String> {
     #[cfg(feature = "columnar")]
-    if COLUMNAR.iter().any(|c| crate::core::sql_scan::contains_ignore_ascii_case(sql, c.as_bytes())) {
+    if left_for_columnar(sql) {
         // A view's query, or the rows of an INSERT, is answered where it
         // would be on its own.
         let head = sql.trim_start().as_bytes();
@@ -393,24 +400,50 @@ const CALLS: &[&str] = &[
     "jsonb_object_agg_unique", "json_object_agg_unique_strict", "jsonb_object_agg_unique_strict", "arg_max", "max_by",
     "arg_min", "min_by", "approx_count_distinct", "percentile_cont", "percentile_disc", "rank", "dense_rank", "percent_rank",
     "cume_dist", "try_cast", "row_to_json", "array", "extract", "range_intersect_agg", "json_object", "json_array", "json", "regexp_replace", "date_part",
-    "regexp_split_to_table", "string_to_table", "json_table", "ts_stat",
+    "regexp_split_to_table", "string_to_table", "json_table", "ts_stat", "string_agg",
 ];
+
+/// Whether `rest`, the text after a `count`, opens `((`, `(ROW(` or either
+/// after a `DISTINCT`.
+fn counts_a_row(rest: &str) -> bool {
+    let Some(r) = rest.trim_start().strip_prefix('(') else { return false };
+    let r = r.trim_start();
+    let r = if starts_with_keyword(r, "DISTINCT") { r[8..].trim_start() } else { r };
+    r.starts_with('(') || (starts_with_keyword(r, "ROW") && r[3..].trim_start().starts_with('('))
+}
+
+/// The row value `item`, `(a, b)` or `ROW(a)`, as a call of `key` over its
+/// fields, a row among them the same way; `None` when it is not one.
+fn row_as_call(item: &str, key: &str) -> Option<String> {
+    let item = item.trim();
+    let named = starts_with_keyword(item, "ROW");
+    let body = if named { item[3..].trim_start() } else { item };
+    if crate::core::stack_limit::low() || !body.starts_with('(') || crate::core::rql::expr::matching_paren(body, 0) != Some(body.len() - 1) {
+        return None;
+    }
+    let inside = &body[1..body.len() - 1];
+    // A query's commas part no fields: `count((SELECT max(x) FROM a, b))`.
+    if !named && ["SELECT", "WITH", "VALUES", "TABLE"].iter().any(|w| starts_with_keyword(inside.trim_start(), w)) {
+        return None;
+    }
+    let fields = if inside.trim().is_empty() { Vec::new() } else { split_top_level(inside, b',') };
+    if !named && fields.len() < 2 {
+        return None;
+    }
+    let fields: Vec<String> = fields.iter().map(|f| row_as_call(f, key).unwrap_or_else(|| f.trim().to_string())).collect();
+    Some(format!("{key}({})", fields.join(", ")))
+}
 
 /// Whether any of it can be in the text, in one pass over its words: a
 /// statement of every other kind pays this and nothing more. Literals are
 /// stepped over.
-/// Whether `rest`, the text after a `count`, opens `(DISTINCT (`.
-fn counts_a_row(rest: &str) -> bool {
-    let Some(r) = rest.trim_start().strip_prefix('(') else { return false };
-    let r = r.trim_start();
-    r.get(..8).is_some_and(|w| w.eq_ignore_ascii_case("DISTINCT")) && r[8..].trim_start().starts_with('(')
-}
-
 fn may_have_one(sql: &str) -> bool {
     let b = sql.as_bytes();
     let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c == b'$' || c >= 0x80;
     let mut i = 0;
     let mut first = true;
+    // `WITH q AS (…) VALUES …`, a table made of one.
+    let mut values = false;
     while i < b.len() {
         let c = b[i];
         if matches!(c, b'\'' | b'"' | b'$' | b'-' | b'/') {
@@ -425,18 +458,15 @@ fn may_have_one(sql: &str) -> bool {
                 i += 1;
             }
             let w = &sql[start..i];
-            if first && w.eq_ignore_ascii_case("VALUES") {
+            if (first || values) && w.eq_ignore_ascii_case("VALUES") {
                 return true;
             }
+            values |= w.eq_ignore_ascii_case("WITH");
             first = false;
             // `count(DISTINCT (a, b))`, a row value counted: looked at only
             // when the words after the name say so, which every other count
             // does not pay for.
             if w.eq_ignore_ascii_case("count") && counts_a_row(&sql[i..]) {
-                return true;
-            }
-            // `generate_series(…)` in a select list ([`srf_in_select_list`]).
-            if w.eq_ignore_ascii_case("generate_series") && !first {
                 return true;
             }
             let hit = match c.to_ascii_lowercase() {
@@ -457,6 +487,10 @@ fn may_have_one(sql: &str) -> bool {
                 return true;
             }
             continue;
+        }
+        // `@ a`, `|/ a`, `||/ a` ([`prefix_operator`]).
+        if (c == b'|' && b.get(i + 1) == Some(&b'/')) || (c == b'@' && !matches!(b.get(i + 1), Some(b'>' | b'@' | b'?')) && (i == 0 || b[i - 1] != b'<')) {
+            return true;
         }
         if matches!(c, b'#' | b'@') && matches!((c, b.get(i + 1)), (b'#', Some(b'-')) | (b'@', Some(b'?' | b'@'))) {
             return true;
@@ -495,117 +529,18 @@ fn next_edit(sql: &str, kept: &[&str], most: usize) -> Option<Edit> {
             return edit;
         }
     }
-    srf_in_select_list(&t).or_else(|| with_ties(&t))
+    with_ties(&t)
 }
 
-/// `SELECT n, generate_series(a, b) FROM t …`, a set-returning call in the
-/// select list, as the row of the FROM it is for each value:
-/// `SELECT n, __srf AS generate_series FROM t, generate_series(a, b) AS
-/// __srf …` (PostgreSQL's meaning for one such call). With no FROM the call
-/// is the FROM. Only a top-level SELECT with one call, at the top of its item,
-/// and no aggregate or GROUP BY (where the call runs after the grouping).
-fn srf_in_select_list(t: &Text) -> Option<Edit> {
-    if !t.is(0, "SELECT") {
-        return None;
-    }
-    // The select list's end, the FROM list's, and the call.
-    let (mut from, mut end, mut call) = (None, t.tokens.len(), None);
-    let mut depth = 0i32;
-    let mut item_start = 1;
-    let mut call_item = None;
-    for i in 1..t.tokens.len() {
-        match t.kind(i)? {
-            Kind::Open => depth += 1,
-            Kind::Close => depth -= 1,
-            Kind::Semicolon if depth == 0 => {
-                end = i;
-                break;
-            }
-            Kind::Comma if depth == 0 && from.is_none() => item_start = i + 1,
-            Kind::Word if depth == 0 => {
-                let w = t.text(i);
-                if from.is_none() && w.eq_ignore_ascii_case("generate_series") && t.opens(i + 1, "(") {
-                    if call.is_some() {
-                        return None;
-                    }
-                    call = Some(i);
-                    call_item = Some(item_start);
-                } else if from.is_none() && w.eq_ignore_ascii_case("FROM") {
-                    from = Some(i);
-                } else if ["WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "OFFSET", "FETCH", "UNION", "INTERSECT", "EXCEPT", "WINDOW", "FOR", "INTO"]
-                    .iter()
-                    .any(|k| w.eq_ignore_ascii_case(k))
-                {
-                    if ["GROUP", "UNION", "INTERSECT", "EXCEPT", "INTO", "WINDOW"].iter().any(|k| w.eq_ignore_ascii_case(k)) {
-                        return None;
-                    }
-                    end = i;
-                    break;
-                }
-            }
-            _ => {}
-        }
-    }
-    let (call, item_start) = (call?, call_item?);
-    let close = t.close(call + 1)?;
-    let list_end = from.unwrap_or(end);
-    if close >= list_end {
-        return None;
-    }
-    let list = t.between(1, list_end);
-    if !crate::core::rql::lexer_query::find_aggregate_calls(list).is_empty() {
-        return None;
-    }
-    // The item: the call, perhaps a cast after it, perhaps an alias.
-    let item_end = (close + 1..list_end).find(|k| t.kind(*k) == Some(Kind::Comma)).unwrap_or(list_end);
-    let after = close + 1;
-    let named = (after..item_end).any(|k| t.is(k, "AS")) || {
-        // A bare alias: a word after the call that no cast reads.
-        let mut k = after;
-        while k < item_end && t.kind(k) == Some(Kind::Cast) {
-            k += 2;
-            while k < item_end && t.kind(k) == Some(Kind::Open) {
-                k = t.close(k)? + 1;
-            }
-        }
-        k < item_end
-    };
-    // Only the call heads its item (`generate_series(…)::date`, aliased
-    // or not); one inside an expression is left alone.
-    if call != item_start {
-        return None;
-    }
-    // `SELECT generate_series(1, 3)` alone is read as it is.
-    if from.is_none() && call == 1 && item_end == list_end && after == item_end {
-        return None;
-    }
-    let args = t.between(call + 1, close + 1);
-    let item = format!(
-        "__srf{}{}",
-        match t.between(after, item_end) {
-            "" => String::new(),
-            cast if cast.starts_with("::") => cast.to_string(),
-            r => format!(" {r}"),
-        },
-        if named { "" } else { " AS generate_series" }
-    );
-    let before = t.between(1, call);
-    let rest_of_list = t.between(item_end, list_end);
-    let function = format!("generate_series{args} AS __srf");
-    let from_list = match from {
-        Some(f) => format!(" FROM {}, {function}", t.between(f + 1, end)),
-        None => format!(" FROM {function}"),
-    };
-    let span_end = if end > 0 { t.tokens[end - 1].end } else { t.sql.len() };
-    Some((t.tokens[1].start, span_end, format!("{before} {item}{rest_of_list}{from_list}").trim_start().to_string()))
-}
-
-/// `VALUES (1, 'a'), (2, 'b') ORDER BY 1`, the whole statement.
+/// `VALUES (1, 'a'), (2, 'b') ORDER BY 1`, the whole statement, or all of it
+/// after its `WITH`.
 fn standalone_values(t: &Text) -> Option<Edit> {
-    if !t.is(0, "VALUES") || !t.opens(1, "(") {
+    let start = if t.is(0, "VALUES") { 0 } else { values_after_with(t.sql)? };
+    let at = (0..t.tokens.len()).find(|&i| t.tokens[i].start == start || start == 0)?;
+    if !t.is(at, "VALUES") || !t.opens(at + 1, "(") {
         return None;
     }
-    let mut i = 1;
+    let mut i = at + 1;
     let mut width = 0;
     loop {
         let close = t.close(i)?;
@@ -622,8 +557,19 @@ fn standalone_values(t: &Text) -> Option<Edit> {
         }
     }
     let names: Vec<String> = (1..=width).map(|n| format!("column{n}")).collect();
-    let body = t.between(0, i);
-    Some((t.tokens[0].start, t.tokens[i - 1].end, format!("SELECT * FROM ({body}) AS __values({})", names.join(", "))))
+    let body = t.between(at, i);
+    Some((t.tokens[at].start, t.tokens[i - 1].end, format!("SELECT * FROM ({body}) AS __values({})", names.join(", "))))
+}
+
+/// Where the `VALUES` that a `WITH` clause introduces starts, of a query or of
+/// a `CREATE TABLE … AS`.
+fn values_after_with(sql: &str) -> Option<usize> {
+    if !crate::core::sql_scan::contains_ignore_ascii_case(sql, b"with") {
+        return None;
+    }
+    let text = super::whole_rows::Text::new(sql)?;
+    let (with, main) = text.main(0, text.t.len())?;
+    (!with.is_empty() && text.is(main, "VALUES")).then(|| text.t[main].start)
 }
 
 /// `x [NOT] BETWEEN SYMMETRIC a AND b` as the two ways round it can hold.
@@ -699,6 +645,7 @@ fn operator(t: &Text, at: usize) -> Option<Edit> {
         "#-" => "jsonb_delete_path",
         "@?" => "__rdb_path_exists",
         "@@" if is_path(t, at + 1) => "__rdb_path_match",
+        "@" | "|/" | "||/" => return prefix_operator(t, at),
         _ => return None,
     };
     let first = t.left_operand(at.checked_sub(1)?)?;
@@ -708,6 +655,33 @@ fn operator(t: &Text, at: usize) -> Option<Edit> {
         t.tokens[end - 1].end,
         format!("{name}({}, {})", t.between(first, at), t.between(at + 1, end)),
     ))
+}
+
+/// `@ a`, `|/ a` and `||/ a`: the absolute value, the square root and the
+/// cube root, which take the arithmetic after them (`|/ 16 + 9` is 5).
+fn prefix_operator(t: &Text, at: usize) -> Option<Edit> {
+    // With an operand before it, it is no operator PostgreSQL has.
+    let starts = match at.checked_sub(1) {
+        None => true,
+        Some(before) => match t.kind(before)? {
+            Kind::Operator | Kind::Open | Kind::Comma => true,
+            Kind::Word => t.ends_operand(before) || t.is(before, "CASE"),
+            _ => false,
+        },
+    };
+    if !starts {
+        return None;
+    }
+    let end = t.right_operand(at + 1, false)?;
+    let operand = t.between(at + 1, end);
+    let call = match t.text(at) {
+        "@" => format!("abs({operand})"),
+        "|/" => format!("sqrt(({operand})::float8)"),
+        _ => format!("cbrt(({operand})::float8)"),
+    };
+    // PostgreSQL names no operator's column.
+    let name = if names_itself(t, at, end) { " AS \"?column?\"" } else { "" };
+    Some((t.tokens[at].start, t.tokens[end - 1].end, format!("{call}{name}")))
 }
 
 /// A literal that can only be a jsonpath beside `@@`: cast to one, or
@@ -759,9 +733,10 @@ fn filtered(tail: &str, condition: &str) -> String {
 }
 
 /// Whether token `i` begins a select item and `end` ends one with no name
-/// of its own: the item is then named as PostgreSQL names the call.
+/// of its own: the item is then named as PostgreSQL names the call. (An
+/// aggregate's `DISTINCT` begins no item.)
 fn names_itself(t: &Text, i: usize, end: usize) -> bool {
-    let begins = i > 0 && (t.is(i - 1, "SELECT") || t.is(i - 1, "DISTINCT") || (t.kind(i - 1) == Some(Kind::Comma) && in_select_list(t, i)));
+    let begins = i > 0 && (t.is(i - 1, "SELECT") || (i > 1 && t.is(i - 1, "DISTINCT") && t.is(i - 2, "SELECT")) || (t.kind(i - 1) == Some(Kind::Comma) && in_select_list(t, i)));
     let ends = end >= t.tokens.len()
         || matches!(t.kind(end), Some(Kind::Comma | Kind::Semicolon))
         || t.is(end, "FROM")
@@ -806,16 +781,15 @@ fn call(t: &Text, at: usize, name: &str) -> Option<Edit> {
         return nested_array(t, at, close, inside);
     }
     if name == "count" {
-        // `count(DISTINCT (a, b))` counts the distinct row values: each
-        // spelled as the JSON array of its fields, which keeps a NULL apart
-        // from the text 'null' and one field's text from the next one's.
-        let rest = inside.get(8..).filter(|_| inside.get(..8).is_some_and(|w| w.eq_ignore_ascii_case("DISTINCT")))?.trim_start();
-        let open = rest.strip_prefix('(')?;
-        let end = crate::core::rql::expr::matching_paren(rest, 0)?;
-        if end != rest.len() - 1 || split_top_level(&open[..end - 1], b',').len() < 2 {
-            return None;
-        }
-        return done(close + 1, format!("count(DISTINCT CAST(json_build_array({}) AS TEXT))", &open[..end - 1]));
+        // `count(DISTINCT (a, b))` counts the distinct row values, each by
+        // what `=` compares its fields by, a NULL among them (`__RDB_ROW_KEY`).
+        // `count((a, b))` counts every row: a row value is never NULL.
+        let with = if starts_with_keyword(inside, "DISTINCT") {
+            format!("count(DISTINCT {})", row_as_call(&inside[8..], "__rdb_row_key")?)
+        } else {
+            format!("count({})", row_as_call(inside, "json_build_array")?)
+        };
+        return done(close + 1, with);
     }
     if t.text(at + 1) != "(" {
         return None;
@@ -974,7 +948,7 @@ fn call(t: &Text, at: usize, name: &str) -> Option<Edit> {
             if !field.trim().trim_matches('\'').eq_ignore_ascii_case("julian") {
                 return None;
             }
-            done(scalar, format!("__rdb_julian({})::float8", x.trim()))
+            done(scalar, format!("__rdb_julian({}, true)::float8", x.trim()))
         }
         _ => aggregate(t, at, close, name, inside),
     }
@@ -1018,12 +992,13 @@ fn aggregate(t: &Text, at: usize, close: usize, name: &str, inside: &str) -> Opt
         "median" => done(end, format!("percentile_cont({inside}, 0.5 ORDER BY {inside}){tail}")),
         "approx_count_distinct" => done(end, format!("count(DISTINCT {inside}){tail}")),
         "json_agg_strict" | "jsonb_agg_strict" => {
-            let (x, _) = ordered(inside);
+            // (Beside whole rows a second argument says that they are.)
+            let (x, _) = ordered(args.first().copied().unwrap_or(inside));
             done(end, format!("{}({inside}){}", name.trim_end_matches("_strict"), filtered(&tail, &format!("({x}) IS NOT NULL"))))
         }
         "json_arrayagg" => {
             let (body, clauses) = json_clauses(inside, false);
-            let (x, _) = ordered(&body);
+            let (x, _) = ordered(split_top_level(&body, b',').first().copied().unwrap_or(&body));
             let tail = if clauses.keeps_nulls { tail } else { filtered(&tail, &format!("({x}) IS NOT NULL")) };
             done(end, clauses.returned(format!("{}({body}){tail}", if clauses.jsonb { "jsonb_agg" } else { "json_agg" })))
         }
@@ -1031,7 +1006,7 @@ fn aggregate(t: &Text, at: usize, close: usize, name: &str, inside: &str) -> Opt
             let (body, clauses) = json_clauses(inside, true);
             let (k, v) = key_and_value(&body)?;
             let tail = if clauses.keeps_nulls { tail } else { filtered(&tail, &format!("({v}) IS NOT NULL")) };
-            let call = object_agg(clauses.jsonb, clauses.unique, &format!("array_agg({k}){tail}"), &format!("array_agg({v}){tail}"));
+            let call = object_agg(clauses.jsonb, clauses.unique, &format!("array_agg({k}){tail}"), &format!("array_agg({}){tail}", json_value(&v)));
             done(end, clauses.returned(call))
         }
         "arg_max" | "max_by" | "arg_min" | "min_by" => {
@@ -1039,9 +1014,14 @@ fn aggregate(t: &Text, at: usize, close: usize, name: &str, inside: &str) -> Opt
             let order = if name.contains("max") { "DESC" } else { "ASC" };
             done(
                 end,
-                format!("(array_agg({x} ORDER BY {y} {order}){})[1]", filtered(&tail, &format!("({x}) IS NOT NULL AND ({y}) IS NOT NULL"))),
+                format!(
+                    "any_value({x} ORDER BY {y} {order}){}",
+                    filtered(&tail, &format!("({x}) IS NOT NULL AND ({y}) IS NOT NULL")),
+                ),
             )
         }
+        // `string_agg(s, d)`, each value with a delimiter of its own.
+        "string_agg" => own_delimiters(inside).and_then(|call| done(end, format!("string_agg({call}){tail}"))),
         "range_intersect_agg" => done(end, format!("__rdb_range_intersect(any_value({inside}){tail}, array_agg({inside}){tail})")),
         _ if name.contains("_object_agg") => {
             let (body, order) = ordered(inside);
@@ -1050,7 +1030,7 @@ fn aggregate(t: &Text, at: usize, close: usize, name: &str, inside: &str) -> Opt
             let (k, v) = (k.trim(), v.trim());
             let tail = if strict { filtered(&tail, &format!("({v}) IS NOT NULL")) } else { tail };
             let unique = name.contains("_unique");
-            let (keys, values) = (format!("array_agg({k}{order}){tail}"), format!("array_agg({v}{order}){tail}"));
+            let (keys, values) = (format!("array_agg({k}{order}){tail}"), format!("array_agg({}{order}){tail}", json_value(v)));
             done(end, object_agg(name.starts_with("jsonb"), unique, &keys, &values))
         }
         "corr" | "covar_pop" | "covar_samp" => regression(name, &args, &tail).and_then(|with| done(end, with)),
@@ -1059,11 +1039,81 @@ fn aggregate(t: &Text, at: usize, close: usize, name: &str, inside: &str) -> Opt
     }
 }
 
+/// The arguments of a `string_agg` whose delimiter is computed for each row:
+/// the value and its delimiter as one text (`__rdb_with_delimiter`), and as
+/// the delimiter what says that they are. `None` for a constant one, which is
+/// read as it is written.
+fn own_delimiters(inside: &str) -> Option<String> {
+    let distinct = starts_with_keyword(inside, "DISTINCT");
+    let (body, order) = ordered(if distinct { inside[8..].trim_start() } else { inside });
+    let args = split_top_level(body, b',');
+    let [value, delimiter] = args[..] else { return None };
+    let (value, delimiter) = (value.trim(), delimiter.trim());
+    let of = Text::of(delimiter);
+    let constant = match of.kind(0)? {
+        Kind::String | Kind::Parameter => of.tokens.len() == 1 || of.kind(1) == Some(Kind::Cast) && !of.tokens.iter().any(|t| t.kind == Kind::Operator),
+        Kind::Word => of.is(0, "NULL"),
+        // A query of no row's columns is a constant by the time it is read.
+        Kind::Open => of.is(1, "SELECT"),
+        _ => false,
+    };
+    if constant {
+        return None;
+    }
+    // The pairs of a DISTINCT are sorted by the keys written, each the value
+    // or its delimiter, and then by what they do not say. Any other key is
+    // left for the reader to refuse.
+    let mut keys = String::new();
+    let order = if distinct {
+        use crate::core::rql::aggregate::same_expression_text;
+        if !order.is_empty() {
+            let written = order.trim_start().get(5..)?.trim_start().get(2..)?;
+            for term in crate::core::rql::order_by::parse(written).ok()? {
+                let key = same_expression_text(&term.token);
+                keys.push(if key == same_expression_text(value) {
+                    'v'
+                } else if key == same_expression_text(delimiter) {
+                    'd'
+                } else {
+                    return None;
+                });
+                keys.push(if term.descending { 'z' } else { 'a' });
+                keys.push(if term.nulls_first.unwrap_or(term.descending) { 'f' } else { 'l' });
+            }
+        }
+        for (key, rest) in [('v', "val"), ('d', "dal")] {
+            if !keys.as_bytes().chunks(3).any(|k| k[0] == key as u8) {
+                keys.push_str(rest);
+            }
+        }
+        ""
+    } else {
+        order
+    };
+    Some(format!(
+        "{}__rdb_with_delimiter({value}, {delimiter}), '{}{keys}'{order}",
+        if distinct { "DISTINCT " } else { "" },
+        crate::core::rql::aggregate::OWN_DELIMITERS
+    ))
+}
+
 /// The call that makes an object of two arrays; the first argument is what a
 /// NULL key is refused with.
 fn object_agg(jsonb: bool, unique: bool, keys: &str, values: &str) -> String {
     let (suffix, refusal) = if jsonb { ("_b", "field name must not be null") } else { ("", "null value not allowed for object key") };
     format!("__rdb_object_agg{suffix}('{refusal}', {unique}, {keys}, {values})")
+}
+
+/// The value `v` of an object aggregate as `array_agg` collects it: as JSON,
+/// which says what an array, a document or a row holds. A condition (`v IS
+/// NULL`, `t LIKE 'x%'`) is collected as the boolean it is: no function takes
+/// one written bare.
+fn json_value(v: &str) -> String {
+    use crate::core::rql::join::{find_keyword, in_a_case};
+    let condition = ["IS", "LIKE", "ILIKE", "SIMILAR", "IN", "BETWEEN", "NOT"]
+        .iter()
+        .any(|word| find_keyword(v, word, 0).is_some_and(|at| !in_a_case(v, at)));
+    if condition { v.to_string() } else { format!("to_json({v})") }
 }
 
 fn regression(name: &str, args: &[&str], tail: &str) -> Option<String> {
@@ -1379,7 +1429,8 @@ pub fn json_table_columns(spec: &str) -> Option<(Vec<JsonColumn>, bool)> {
             let literal = c.text(i - 1);
             literal.strip_prefix('\'')?.strip_suffix('\'')?.replace("''", "'")
         } else {
-            format!("$.{}", serde_json::to_string(&name).ok()?)
+            // The key is the name as it was written, not as it is stored.
+            format!("$.{}", serde_json::to_string(&crate::core::sql_scan::shown_spaces(&name)).ok()?)
         };
         let (behaviour, end) = behaviour(&c, i, c.tokens.len(), if wanted == Wanted::Exists { "FALSE" } else { "NULL" })?;
         if end != c.tokens.len() {
@@ -1494,6 +1545,18 @@ fn with_ties(t: &Text) -> Option<Edit> {
         return None;
     }
     let n = if counted { t.text(fetch + 2) } else { "1" };
+    // The statement's own, whose locks are taken with it
+    // (`pgwire::view_locks`).
+    let mut depth = 0;
+    for k in 0..t.tokens.len() {
+        match t.kind(k)? {
+            Kind::Open => depth += 1,
+            Kind::Close => depth -= 1,
+            _ if k == fetch && depth != 0 => break,
+            Kind::Word if k > fetch && depth == 0 && t.is(k, "FOR") => return None,
+            _ => {}
+        }
+    }
     // The query's own clauses, at its depth.
     let mut depth = 0;
     let (mut select, mut from, mut order) = (None, None, None);
@@ -1557,8 +1620,19 @@ fn with_ties(t: &Text) -> Option<Edit> {
         });
     }
     let keys = keys.join(", ");
+    // Two columns of one name are told apart within.
+    let twice = names.iter().enumerate().any(|(at, name)| names[..at].iter().any(|n| n.eq_ignore_ascii_case(name)));
+    let (list, shown) = if twice {
+        (
+            items.iter().enumerate().map(|(at, item)| format!("{item} AS __t{at}")).collect::<Vec<_>>().join(", "),
+            names.iter().enumerate().map(|(at, name)| format!("__ties.__t{at} AS {name}")).collect::<Vec<_>>().join(", "),
+        )
+    } else {
+        (list.to_string(), names.iter().map(|n| format!("__ties.{n}")).collect::<Vec<_>>().join(", "))
+    };
     let limit = match offset {
-        Some(o) => format!("__ties.place > ({o}) AND __ties.reach <= ({n}) + ({o})"),
+        // (No rows tie with the last of none.)
+        Some(o) => format!("({n}) > 0 AND __ties.place > ({o}) AND __ties.reach <= ({n}) + ({o})"),
         None => format!("__ties.reach <= ({n})"),
     };
     let place = if offset.is_some() { format!(", row_number() OVER (ORDER BY {keys}) AS place") } else { String::new() };
@@ -1566,8 +1640,7 @@ fn with_ties(t: &Text) -> Option<Edit> {
         t.tokens[select].start,
         t.tokens[after + 2].end,
         format!(
-            "SELECT {} FROM (SELECT {list}, rank() OVER (ORDER BY {keys}) AS reach{place}, row_number() OVER (ORDER BY {keys}) AS __at {}) AS __ties WHERE {limit} ORDER BY __ties.__at",
-            names.iter().map(|n| format!("__ties.{n}")).collect::<Vec<_>>().join(", "),
+            "SELECT {shown} FROM (SELECT {list}, rank() OVER (ORDER BY {keys}) AS reach{place}, row_number() OVER (ORDER BY {keys}) AS __at {}) AS __ties WHERE {limit} ORDER BY __ties.__at",
             t.between(from, order),
         ),
     ))
@@ -1583,6 +1656,7 @@ mod tests {
 
     #[test]
     fn predicates_and_operators_take_their_operands() {
+        assert_eq!(r("SELECT @ a, |/ 16 + 9 FROM t WHERE a = @ -10"), "SELECT abs(a) AS \"?column?\", sqrt((16 + 9)::float8) AS \"?column?\" FROM t WHERE a = abs(-10)");
         assert_eq!(
             r("SELECT * FROM t WHERE a + 1 BETWEEN SYMMETRIC 5 AND 2 AND b = 1"),
             "SELECT * FROM t WHERE (a + 1 BETWEEN 5 AND 2 OR a + 1 BETWEEN 2 AND 5) AND b = 1"
@@ -1628,32 +1702,30 @@ mod tests {
         );
         assert_eq!(
             r("SELECT arg_max(name, score) FROM t"),
-            "SELECT (array_agg(name ORDER BY score DESC) FILTER (WHERE (name) IS NOT NULL AND (score) IS NOT NULL))[1] AS arg_max FROM t"
+            "SELECT any_value(name ORDER BY score DESC) FILTER (WHERE (name) IS NOT NULL AND (score) IS NOT NULL) AS arg_max FROM t"
         );
+        assert_eq!(
+            r("SELECT string_agg(s, d || ' ' ORDER BY id) FILTER (WHERE id > 1) FROM t"),
+            "SELECT string_agg(__rdb_with_delimiter(s, d || ' '), '__rdb\u{1}own' ORDER BY id) FILTER (WHERE id > 1) AS string_agg FROM t"
+        );
+        assert_eq!(
+            r("SELECT string_agg(DISTINCT s, d ORDER BY s) x FROM t"),
+            "SELECT string_agg(DISTINCT __rdb_with_delimiter(s, d), '__rdb\u{1}ownvaldal') x FROM t"
+        );
+        assert_eq!(
+            r("SELECT string_agg(DISTINCT s, lower(d) ORDER BY LOWER( d ) DESC NULLS LAST) x FROM t"),
+            "SELECT string_agg(DISTINCT __rdb_with_delimiter(s, lower(d)), '__rdb\u{1}owndzlval') x FROM t"
+        );
+        for sql in [
+            "SELECT string_agg(s, ', ' ORDER BY id), string_agg(s, NULL), string_agg(s, ','::text), string_agg(s, $1) FROM t",
+            "SELECT string_agg(DISTINCT s, d ORDER BY id) FROM t",
+            "SELECT string_agg(s, (SELECT max(d) FROM t)) FROM t",
+        ] {
+            assert_eq!(r(sql), sql);
+        }
         // The window functions of the same names.
         let sql = "SELECT rank() OVER (ORDER BY v), percentile_cont(0.5) WITHIN GROUP (ORDER BY v) FROM t";
         assert_eq!(r(sql), sql);
-    }
-
-    #[test]
-    fn a_set_returning_call_in_a_select_list_is_a_row_source() {
-        assert_eq!(r("SELECT n, generate_series(a, b) FROM sr ORDER BY 1, 2"), "SELECT n, __srf AS generate_series FROM sr, generate_series(a, b) AS __srf ORDER BY 1, 2");
-        assert_eq!(r("SELECT generate_series(1, 3) AS g, 'x'"), "SELECT __srf AS g, 'x' FROM generate_series(1, 3) AS __srf");
-        assert_eq!(
-            r("SELECT generate_series(TIMESTAMPTZ '2026-01-01', TIMESTAMPTZ '2026-01-03', interval '1 day')::date"),
-            "SELECT __srf::date AS generate_series FROM generate_series(TIMESTAMPTZ '2026-01-01', TIMESTAMPTZ '2026-01-03', interval '1 day') AS __srf"
-        );
-        // Left as they are.
-        for sql in [
-            "SELECT generate_series(1, 3)",
-            "SELECT g FROM generate_series(1, 3) g",
-            "SELECT count(*), generate_series(1, 2) FROM t",
-            "SELECT a, generate_series(1, 2) FROM t GROUP BY a",
-            "SELECT generate_series(1, 2), generate_series(1, 3)",
-            "SELECT 1 + generate_series(1, 2)",
-        ] {
-            assert_eq!(r(sql), sql, "{sql}");
-        }
     }
 
     #[test]
@@ -1662,6 +1734,10 @@ mod tests {
         assert_eq!(r("SELECT substring('foobar' from 'o.b')"), "SELECT __rdb_substring_regex('foobar', 'o.b') AS substring");
         assert_eq!(r("SELECT substring(s from 2 for 3) FROM t"), "SELECT substring(s from 2 for 3) FROM t");
         assert_eq!(r("VALUES (1, 'a'), (2, 'b')"), "SELECT * FROM (VALUES (1, 'a'), (2, 'b')) AS __values(column1, column2)");
+        assert_eq!(
+            r("WITH q AS (SELECT 7 AS x) VALUES (2), ((SELECT x FROM q)) ORDER BY 1"),
+            "WITH q AS (SELECT 7 AS x) SELECT * FROM (VALUES (2), ((SELECT x FROM q))) AS __values(column1) ORDER BY 1"
+        );
         assert_eq!(
             r("SELECT json_exists(d, '$.a') FROM t"),
             "SELECT __rdb_json_exists(d, '$.a', 'NULL', 'FALSE') AS json_exists FROM t"

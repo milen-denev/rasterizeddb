@@ -350,9 +350,19 @@ async fn an_average_prints_the_same_digits_at_every_size() {
     }
 }
 
-/// A date with no zone is that day in UTC, which every session's zone is: it
-/// reaches the partitions it names and answers as over a plain table,
-/// whatever a session was told its zone is.
+/// The partition, from 0, of `seed`'s row `id`.
+fn partition_of(id: i64) -> usize {
+    const DAY: i64 = 86_400;
+    match id * 1250 {
+        s if s < 31 * DAY => 0,
+        s if s < 59 * DAY => 1,
+        _ => 2,
+    }
+}
+
+/// A date with no zone is that day in the session's zone where the column has
+/// one, and that day as written where it has none: it reaches the partitions
+/// it lies in and answers as over a plain table.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_date_without_a_zone_reaches_its_partition_alone() {
     let server = TestServer::start().await.expect("server");
@@ -369,7 +379,7 @@ async fn a_date_without_a_zone_reaches_its_partition_alone() {
     ] {
         c.simple_query(sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
     }
-    // Each lies in, or ends exactly at the edge of, one partition.
+    // In UTC each lies in, or ends exactly at the edge of, one partition.
     let conditions = [
         "ts >= '2026-03-10' AND ts < '2026-03-11'",
         "ts >= '2026-03-01' AND ts < '2026-04-01'",
@@ -395,19 +405,82 @@ async fn a_date_without_a_zone_reaches_its_partition_alone() {
                 n += 1;
                 let got = rows(&c, &format!("SELECT id AS zoneless_{n}_, ts FROM {part} WHERE {condition} ORDER BY id")).await;
                 let want = rows(&c, &format!("SELECT id, ts FROM {flat} WHERE {condition} ORDER BY id")).await;
-                assert!(!want.is_empty(), "{condition}");
+                // (In Sofia the first of January began before the first row.)
+                assert!(zone != "UTC" || !want.is_empty(), "{condition}");
                 if got != want {
                     problems.push(format!("{part} {zone} {condition}: {} rows, {} over the plain table", got.len(), want.len()));
                 }
                 let scanned =
                     rows(&c, &format!("SELECT max(rows_scanned)::bigint FROM pg_stat_statements WHERE query LIKE 'SELECT id AS zoneless_{n}_,%'")).await;
                 let scanned: i64 = scanned[0].parse().unwrap_or_else(|_| panic!("rows_scanned: {scanned:?}"));
-                // No partition holds 2,200 of the 6,000 rows.
-                if scanned > 2200 {
-                    problems.push(format!("{part} {zone} {condition}: scanned {scanned} rows"));
+                // The rows of the partitions that hold a match. A month of
+                // another zone can lie in two of UTC's; the matches of
+                // several partitions are gathered, then read once more.
+                let mut held = [0i64; 3];
+                for row in &want {
+                    let id: i64 = row.split(|c: char| !c.is_ascii_digit()).next().unwrap().parse().unwrap_or_else(|_| panic!("{row}"));
+                    held[partition_of(id)] += 1;
+                }
+                let touched: Vec<usize> = (0..3).filter(|p| held[*p] > 0).collect();
+                assert!(zone != "UTC" || touched.len() == 1, "{condition}: {held:?}");
+                let read: i64 = touched.iter().map(|p| (0..ROWS).filter(|id| partition_of(*id) == *p).count() as i64).sum();
+                let most = match touched.len() {
+                    0 => 2200,
+                    1 => read,
+                    _ => read + want.len() as i64,
+                };
+                if scanned > most {
+                    problems.push(format!("{part} {zone} {condition}: scanned {scanned} rows, {most} at most"));
                 }
             }
         }
     }
     assert!(problems.is_empty(), "{} problems:\n{}", problems.len(), problems.join("\n"));
+}
+
+/// A `timestamp` key beside a `timestamptz` in a zone whose clock skips an
+/// hour and repeats one: no partition that holds a match is passed over, with
+/// the partitions cut inside those hours.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_of_offset_hides_no_partition() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server.url()).await;
+    for sql in [
+        "CREATE TABLE ch (id bigint, ts timestamp NOT NULL) PARTITION BY RANGE (ts)",
+        "CREATE TABLE ch_1 PARTITION OF ch FOR VALUES FROM ('2026-03-01') TO ('2026-03-29 03:00')",
+        "CREATE TABLE ch_2 PARTITION OF ch FOR VALUES FROM ('2026-03-29 03:00') TO ('2026-03-29 03:30')",
+        "CREATE TABLE ch_3 PARTITION OF ch FOR VALUES FROM ('2026-03-29 03:30') TO ('2026-03-29 04:00')",
+        "CREATE TABLE ch_4 PARTITION OF ch FOR VALUES FROM ('2026-03-29 04:00') TO ('2026-10-25 03:00')",
+        "CREATE TABLE ch_5 PARTITION OF ch FOR VALUES FROM ('2026-10-25 03:00') TO ('2026-10-25 03:30')",
+        "CREATE TABLE ch_6 PARTITION OF ch FOR VALUES FROM ('2026-10-25 03:30') TO ('2026-10-25 04:00')",
+        "CREATE TABLE ch_7 PARTITION OF ch FOR VALUES FROM ('2026-10-25 04:00') TO ('2026-11-01')",
+        "CREATE TABLE ch_flat (id bigint, ts timestamp NOT NULL)",
+        "INSERT INTO ch_flat SELECT g, timestamp '2026-03-29 00:00' + g * interval '10 minutes' FROM generate_series(0, 47) g",
+        "INSERT INTO ch_flat SELECT 100 + g, timestamp '2026-10-25 00:00' + g * interval '10 minutes' FROM generate_series(0, 47) g",
+        "INSERT INTO ch SELECT id, ts FROM ch_flat",
+        "SET timezone = 'Europe/Sofia'",
+    ] {
+        c.simple_query(sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    let mut problems = Vec::new();
+    let mut found = 0;
+    // Both changes are at 01:00 UTC.
+    for day in ["2026-03-29", "2026-10-25"] {
+        for at in ["00:00", "00:20", "00:30", "00:50", "01:00", "01:20", "01:30", "01:50", "02:00"] {
+            for op in ["<", "<=", "=", ">=", ">"] {
+                let condition = format!("ts {op} TIMESTAMPTZ '{day} {at}:00+00'");
+                let got = rows(&c, &format!("SELECT id FROM ch WHERE {condition} ORDER BY id")).await;
+                let want = rows(&c, &format!("SELECT id FROM ch_flat WHERE {condition} ORDER BY id")).await;
+                found += want.len();
+                if got != want {
+                    problems.push(format!("{condition}: {got:?}, {want:?} over the plain table"));
+                }
+            }
+        }
+    }
+    assert!(found > 0);
+    assert!(problems.is_empty(), "{} problems:\n{}", problems.len(), problems.join("\n"));
+    // 01:10 UTC is 04:10 by the clock, and 03:10, which it skipped.
+    let skipped = rows(&c, "SELECT id FROM ch WHERE ts = TIMESTAMPTZ '2026-03-29 01:10:00+00' ORDER BY id").await;
+    assert_eq!(skipped, rows(&c, "SELECT id FROM ch_flat WHERE id IN (19, 25) ORDER BY id").await);
 }

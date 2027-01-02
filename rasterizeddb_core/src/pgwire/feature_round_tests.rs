@@ -15,6 +15,32 @@ pub(super) async fn db() -> Arc<Database> {
     crate::replication::test_support::in_memory_database().await
 }
 
+/// A database of a test, with the directory it is in, if any: that is removed
+/// after it.
+pub(super) struct Placed {
+    db: Arc<Database>,
+    _dir: Option<tempfile::TempDir>,
+}
+
+impl std::ops::Deref for Placed {
+    type Target = Arc<Database>;
+    fn deref(&self) -> &Arc<Database> {
+        &self.db
+    }
+}
+
+/// [`db`], on disk where `sql` asks for hash partitions, which a database in
+/// memory refuses.
+pub(super) async fn db_for(sql: &str) -> Placed {
+    if !crate::core::sql_scan::contains_ignore_ascii_case(sql, b"PARTITION BY HASH") {
+        return Placed { db: db().await, _dir: None };
+    }
+    crate::replication::test_support::init_globals();
+    let dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(Database::new_named(&dir.path().to_string_lossy(), false, "placed").await);
+    Placed { db, _dir: Some(dir) }
+}
+
 async fn frame(client: &mut tokio::io::DuplexStream) -> (u8, Vec<u8>) {
     let kind = client.read_u8().await.unwrap();
     let len = client.read_i32().await.unwrap() as usize;
@@ -41,22 +67,27 @@ fn data_row(body: &[u8]) -> Vec<Option<String>> {
 }
 
 /// Runs a simple query and reads its reply to `ReadyForQuery`: the rows, or
-/// the first error (its fields, NUL-separated).
+/// the first error (its fields, NUL-separated). Read while the statement runs,
+/// as a client does: a reply longer than the pipe holds waited for ever.
 pub(crate) async fn q(db: &Arc<Database>, s: &mut Session, sql: &str) -> Result<Rows, String> {
-    Box::pin(handle_simple_query(db, &mut s.state, &mut s.server, sql))
-        .await
-        .unwrap_or_else(|e| panic!("{sql}: {e}"));
-    let mut rows = Vec::new();
-    let mut error = None;
-    loop {
-        let (kind, body) = frame(&mut s.client).await;
-        match kind {
-            b'D' => rows.push(data_row(&body)),
-            b'E' if error.is_none() => error = Some(String::from_utf8_lossy(&body).to_string()),
-            b'Z' => return error.map_or(Ok(rows), Err),
-            _ => {}
+    let Session { state, server, client } = s;
+    let run = async {
+        Box::pin(handle_simple_query(db, state, server, sql)).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+    };
+    let read = async {
+        let mut rows = Vec::new();
+        let mut error = None;
+        loop {
+            let (kind, body) = frame(client).await;
+            match kind {
+                b'D' => rows.push(data_row(&body)),
+                b'E' if error.is_none() => error = Some(String::from_utf8_lossy(&body).to_string()),
+                b'Z' => return error.map_or(Ok(rows), Err),
+                _ => {}
+            }
         }
-    }
+    };
+    tokio::join!(run, read).1
 }
 
 pub(super) async fn ok(db: &Arc<Database>, s: &mut Session, sql: &str) -> Rows {
@@ -758,6 +789,54 @@ async fn pgoutput_streams_a_publication() {
     ok(&db, &mut s, "DROP_REPLICATION_SLOT frt_out_slot").await;
 }
 
+/// The walsender sends a `regclass` as its name in the slot's database, under
+/// the type's own oid, whatever another database's catalogue was read for.
+#[cfg(feature = "logical_replication")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pgoutput_sends_an_object_identifier_as_its_name() {
+    let (db, other) = (db().await, db().await);
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE wal_named (id INT)").await;
+    ok(&db, &mut s, "CREATE TABLE wal_regs (c REGCLASS PRIMARY KEY, t REGTYPE)").await;
+    ok(&db, &mut s, "CREATE PUBLICATION frt_reg_pub FOR TABLE wal_regs").await;
+    ok(&db, &mut s, "CREATE_REPLICATION_SLOT frt_reg_slot LOGICAL pgoutput").await;
+    ok(&db, &mut s, "INSERT INTO wal_regs VALUES ('wal_named', 'int4')").await;
+    ok(&db, &mut s, "DELETE FROM wal_regs WHERE t = 23").await;
+    ok(&other, &mut session(&other), "SELECT relname FROM pg_class WHERE relname = 'none'").await;
+
+    let Session { state, server, client } = &mut s;
+    let serve = async {
+        let start = "START_REPLICATION SLOT frt_reg_slot LOGICAL 0/0 (proto_version '1', publication_names 'frt_reg_pub')";
+        Box::pin(handle_simple_query(&db, state, server, start)).await.unwrap();
+    };
+    let consume = async {
+        assert_eq!(frame(client).await.0, b'W');
+        let mut messages = Vec::new();
+        while messages.len() < 7 {
+            let (kind, body) = frame(client).await;
+            assert_eq!(kind, b'd');
+            if body[0] == b'w' {
+                messages.push(body[25..].to_vec());
+            }
+        }
+        client.write_all(&[b'c', 0, 0, 0, 4]).await.unwrap();
+        while frame(client).await.0 != b'Z' {}
+        messages
+    };
+    let ((), messages) = tokio::join!(serve, consume);
+    let of = |tag: u8| messages.iter().find(|m| m[0] == tag).unwrap_or_else(|| panic!("no {}", char::from(tag)));
+    for (column, oid) in [(&b"c\0"[..], 2205u32), (&b"t\0"[..], 2206)] {
+        let told = [column, &oid.to_be_bytes()].concat();
+        assert!(of(b'R').windows(told.len()).any(|w| w == told), "{oid}");
+    }
+    let text = |value: &str| [&b"t"[..], &(value.len() as i32).to_be_bytes(), value.as_bytes()].concat();
+    let row = [&b"N"[..], &2i16.to_be_bytes(), text("wal_named").as_slice(), text("integer").as_slice()].concat();
+    assert_eq!(of(b'I')[5..], row[..]);
+    let key = [&b"K"[..], &2i16.to_be_bytes(), text("wal_named").as_slice(), b"n"].concat();
+    assert_eq!(of(b'D')[5..], key[..]);
+    ok(&db, &mut s, "DROP_REPLICATION_SLOT frt_reg_slot").await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_range_key_of_several_columns_routes_and_prunes_as_a_row() {
     let db = db().await;
@@ -826,4 +905,27 @@ async fn a_range_key_of_several_columns_routes_and_prunes_as_a_row() {
     // LIST takes one column, as in PostgreSQL.
     let e = q(&db, &mut s, "CREATE TABLE l (a INT, b INT) PARTITION BY LIST (a, b)").await.expect_err("list of two");
     assert_eq!(sqlstate_of(&e), "42P16", "{e}");
+}
+
+/// The documented point of a restore and of a backup's check reaches the
+/// statement as it is written. Rewritten as a cast on the way, `AT TIME '…'`
+/// was refused as an `AT` without a value.
+#[cfg(feature = "s3_backup")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restore_to_a_time_is_read_over_the_wire() {
+    let db = db().await;
+    let mut s = session(&db);
+    let dir = tempfile::tempdir().unwrap();
+    let to = dir.path().join("restored");
+    for point in ["TIME '2001-08-20 10:00:00'", "TIMESTAMP '2001-08-20T10:00:00Z'", "time '2001-08-20T10:00:00Z'"] {
+        for sql in [
+            format!("RESTORE DATABASE TO '{}' AT {point}", to.display()),
+            format!("VERIFY BACKUP AT {point}"),
+        ] {
+            // No test's backup has a snapshot that old, where one is
+            // configured at all: refused for that, past the parser.
+            let e = q(&db, &mut s, &sql).await.expect_err(&sql);
+            assert!(!e.contains("AT needs") && !e.contains("syntax"), "{sql}: {e}");
+        }
+    }
 }

@@ -749,6 +749,43 @@ async fn retirement_stops_a_sweep_within_one_chunk() {
     assert_eq!(free_space.free_bytes(), free_before, "a retired sweep published space");
 }
 
+/// A compaction that held no table lock waits for its gate while a schema
+/// change retires the instance and opens another over the files: once it has
+/// the gate it moves and cuts nothing.
+#[tokio::test]
+async fn a_compaction_of_a_retired_instance_does_nothing() {
+    use crate::core::row::table::compact_test_hooks::GATE_PROBE;
+    use std::sync::atomic::{AtomicU8, Ordering};
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_table(dir.path(), "wp_retire_compact").await;
+    for i in 0..64u64 {
+        insert(&t, i, i as i32, "label-long-enough-to-matter").await;
+    }
+    t.wait_filters_ready().await.unwrap();
+    t.delete_rows("cat < 32", full_fetch(&t.schema.fields), None).await.unwrap();
+    let files = || ["", "_pointers"].map(|s| std::fs::read(dir.path().join(format!("wp_retire_compact{s}.db"))).unwrap());
+
+    let probe = std::sync::Arc::new(AtomicU8::new(0));
+    GATE_PROBE.with(|p| *p.borrow_mut() = Some(probe.clone()));
+    let reading = t.compaction_gate.read().await;
+    let retired = async {
+        while probe.load(Ordering::Acquire) != 1 {
+            tokio::task::yield_now().await;
+        }
+        // Its vacuum has stopped then: nothing else writes the files.
+        t.retire().await;
+        let before = files();
+        drop(reading);
+        before
+    };
+    let both = async { tokio::join!(t.compact(), retired) };
+    let (report, before) = tokio::time::timeout(std::time::Duration::from_secs(30), both).await.expect("it hung");
+    GATE_PROBE.with(|p| *p.borrow_mut() = None);
+    let report = report.unwrap();
+    assert_eq!((report.live_rows, report.rows_moved, report.slots_moved, report.rows_bytes_freed), (0, 0, 0, 0));
+    assert!(files() == before, "a retired instance's files were compacted");
+}
+
 use crate::core::vacuum::VacuumConfig;
 
 /// Inserts, deletes and reclamation running at the same time must never leave a
@@ -847,58 +884,6 @@ async fn concurrent_writes_and_reclamation_keep_rows_consistent() {
         let id = u64_of(row, 0);
         assert_eq!(str_of(row, 2), format!("row-{}-original", id));
     }
-}
-
-/// A row that outgrows its extent is relocated, and a relocated row is still
-/// the same row: an update must not make it look newly created.
-#[cfg(feature = "enable_long_row")]
-#[tokio::test(flavor = "multi_thread")]
-async fn a_relocating_update_preserves_the_rows_history() {
-    let dir = tempfile::tempdir().unwrap();
-    let t = open_table(dir.path(), "wp_history").await;
-    for i in 0..5u64 {
-        insert(&t, i, i as i32, "s").await;
-    }
-    t.wait_filters_ready().await.unwrap();
-
-    let before = all_pointers(&t).await;
-    let original = before
-        .iter()
-        .find(|p| !p.deleted && p.id == 1)
-        .unwrap()
-        .clone();
-    assert!(original.created_at > 0);
-
-    // Force a relocation: the new label cannot fit the old extent.
-    t.update_rows(
-        "id = 0",
-        full_fetch(&t.schema.fields),
-        upd(&t.schema.fields, "label", b"a-label-far-too-long-to-fit"),
-        None,
-    )
-    .await
-    .unwrap();
-
-    let after = all_pointers(&t).await;
-    let replacement = after.last().unwrap();
-    assert!(!replacement.deleted);
-    assert_eq!(
-        replacement.created_at, original.created_at,
-        "the update rewrote the row's creation time"
-    );
-    assert_eq!(
-        replacement.version,
-        original.version + 1,
-        "the relocation restarted the version counter"
-    );
-    assert!(
-        replacement.updated_at >= original.created_at,
-        "updated_at was not stamped"
-    );
-
-    // The tombstone it replaced records when the old record died, not the row.
-    let tombstone = after.iter().find(|p| p.deleted).unwrap();
-    assert!(tombstone.deleted_at > 0);
 }
 
 /// A table small enough to scan outright must not have a candidate mask built
@@ -2139,6 +2124,10 @@ fn vacuum_statements_parse() {
     };
 
     assert_eq!(parse("VACUUM"), Some((None, false)));
+    for sql in ["VACUUM ONLY t", "VACUUM FULL ONLY (t)", "VACUUM (FULL) ONLY ( t )"] {
+        assert_eq!(parse(sql), Some((Some("t".to_string()), sql.contains("FULL"))), "{sql}");
+    }
+    assert_eq!(parse("VACUUM ONLY"), Some((Some("ONLY".to_string()), false)));
     assert_eq!(parse("VACUUM;"), Some((None, false)));
     assert_eq!(parse("vacuum full"), Some((None, true)));
     assert_eq!(parse("VACUUM users"), Some((Some("users".into()), false)));
@@ -2465,16 +2454,9 @@ async fn a_fixed_width_update_writes_only_the_columns_it_changes() {
         .unwrap();
     assert_eq!(n, 20);
 
-    // The long-row layout stores a checksum over the whole row, which this path
-    // does not have the bytes to recompute, so it declines there by design.
-    let expected_fast = if cfg!(feature = "enable_long_row") {
-        0
-    } else {
-        20
-    };
     assert_eq!(
         t.in_place_column_updates(),
-        expected_fast,
+        20,
         "the fixed-width path was not taken as expected"
     );
 
@@ -2714,20 +2696,10 @@ async fn a_versioned_table_declines_the_fast_path_while_a_transaction_runs() {
         .unwrap();
     assert_eq!(n, 5);
 
-    // The long-row layout stores a per-row checksum this path cannot recompute
-    // from partial bytes, so it declines there by design and every count below
-    // stays at zero. The *updates* must still land either way, which is what the
-    // row assertions at the end check.
-    let fast: u64 = if cfg!(feature = "enable_long_row") {
-        0
-    } else {
-        1
-    };
-
     let taken_while_quiescent = t.in_place_column_updates();
     assert_eq!(
         taken_while_quiescent,
-        5 * fast,
+        5,
         "the fast path was not available when nothing was running"
     );
 
@@ -2752,7 +2724,7 @@ async fn a_versioned_table_declines_the_fast_path_while_a_transaction_runs() {
     assert_eq!(n, 3);
     assert_eq!(
         t.in_place_column_updates(),
-        taken_while_quiescent + 3 * fast,
+        taken_while_quiescent + 3,
         "the writer's own transaction blocked its own in-place write"
     );
     manager.commit(own);
@@ -4017,6 +3989,53 @@ async fn a_conflicting_write_leaves_no_storage_transaction_open() {
     assert_eq!(run(&t, "").await.len(), rows_before, "nothing the failed statements did is visible");
 }
 
+/// An UPDATE whose statement is ended inside a computation that has no way to
+/// fail gives its storage transaction up as any other failed one.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_ended_computation_leaves_no_storage_transaction_open() {
+    use crate::core::cancel::{CancelReason, STATEMENT_CANCEL, StatementCancel};
+    use crate::core::mvcc::TransactionManager;
+
+    let dir = tempfile::tempdir().unwrap();
+    let dir_str = dir.path().to_string_lossy().to_string();
+    let wal = std::sync::Arc::new(crate::core::wal::Wal::open(dir.path().join(crate::core::wal::DEFAULT_WAL_NAME)).unwrap());
+    crate::core::wal::install_for(&dir_str, wal.clone());
+    let _logged = Logged(dir_str);
+
+    let t = open_table(dir.path(), "wp_ended_update").await;
+    let manager = std::sync::Arc::new(TransactionManager::in_memory());
+    t.enable_versioning(manager.clone());
+    for i in 0..200u64 {
+        // The first rows are written at once, the later ones take their time.
+        insert(&t, i, i as i32, if i < 5 { "" } else { "s" }).await;
+    }
+
+    let field = t.schema.fields.iter().find(|f| f.name == "cat").unwrap();
+    let count = crate::core::rql::expr::parse("regexp_count(repeat(label, 400000), 's')", t.schema.fields.as_slice()).unwrap();
+    let assigned = vec![(field.write_order as u32, count)];
+    let signal = std::sync::Arc::new(StatementCancel::new(None));
+    let ends = signal.clone();
+    let clock = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        ends.flag(CancelReason::Timeout);
+    });
+    let tx = manager.begin_autocommit();
+    let update = t.update_rows_with_expressions(
+        "id >= 0",
+        full_fetch(&t.schema.fields),
+        upd(&t.schema.fields, "cat", &0i32.to_le_bytes()),
+        &assigned,
+        None,
+        tx,
+    );
+    let e = STATEMENT_CANCEL.scope(signal, update).await.unwrap_err();
+    clock.join().unwrap();
+    manager.abort(tx);
+    assert!(e.to_string().contains("statement timeout"), "{e}");
+    assert_eq!(wal.pending_transactions(), 0, "the ended UPDATE left its transaction open");
+    assert!(wal.checkpoint().unwrap(), "the log can be checkpointed again");
+}
+
 /// COUNT(*) over a million rows written by many transactions, with the status
 /// log settled and not: what the settled lookup costs a scan.
 ///
@@ -4703,7 +4722,6 @@ async fn a_reused_extent_is_lent_with_its_own_record_as_the_floor() {
     assert_eq!(floors, vec![slots], "the loan's floor is not the slot of the record that owns it");
 }
 
-
 fn overlaps(listed: &[crate::core::vacuum::Extent], start: u64, end: u64) -> bool {
     listed.iter().any(|e| e.start < end && start < e.start + e.len)
 }
@@ -4886,7 +4904,7 @@ fn half_written_rewrite(
     let path = io.file_str.clone();
     let writer = std::thread::spawn(move || {
         let mut f = std::fs::File::options().write(true).open(&path).unwrap();
-        seq.write(|| {
+        seq.write(0, || {
             // Through the first half of `xmax` (it starts at byte 29).
             f.seek(SeekFrom::Start(pos)).unwrap();
             f.write_all(&new[..33]).unwrap();
@@ -5013,7 +5031,7 @@ async fn stamp_finishes_while_the_count_is_held(dir: &std::path::Path, name: &st
     let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
     let seq = io.inplace.clone();
     let holder = std::thread::spawn(move || {
-        seq.write(|| {
+        seq.write(0, || {
             held_tx.send(()).unwrap();
             release_rx.recv().unwrap();
         })
@@ -5110,4 +5128,183 @@ async fn a_vectored_read_never_returns_half_an_in_place_write() {
         assert!(!finished_early, "a vectored read (sync: {sync}) returned half a write (xmax {got:#x})");
         assert_eq!(got, xmax);
     }
+}
+
+// ---------------------------------------------------------------------------
+// Scans beside a compaction, and rows the log refuses
+// ---------------------------------------------------------------------------
+
+/// `scan` does not finish while the compaction gate is held.
+async fn waits_for_the_gate<F: std::future::Future>(what: &str, scan: F) {
+    let done = tokio::time::timeout(std::time::Duration::from_millis(200), scan).await;
+    assert!(done.is_err(), "{what} read the files while a compaction may cut them");
+}
+
+/// Every scan that holds no table lock takes the compaction gate: held here
+/// as a compaction holds it, none gets past it, and each ends once it is free.
+///
+/// Mutation: `None` for the gate in any of them lets that one finish.
+#[tokio::test(flavor = "multi_thread")]
+async fn scans_without_a_table_lock_wait_for_a_compaction() {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_table(dir.path(), "wp_gate_scans").await;
+    for i in 0..20u64 {
+        insert(&t, i, i as i32, "a label").await;
+    }
+    t.wait_filters_ready().await.unwrap();
+
+    let compacting = t.compaction_gate.write().await;
+    waits_for_the_gate("the checksum scan", t.scan_checksums(None, true)).await;
+    waits_for_the_gate("the search for a peer's rows", t.rows_with_checksums(&[(1, 1)], 1)).await;
+    waits_for_the_gate("the filter backfill", t.backfill_filters()).await;
+    waits_for_the_gate("the ledger's history", t.ledger_versions(1)).await;
+    waits_for_the_gate("the ledger's rows", t.ledger_rows("", &t.visibility_now_for(crate::core::mvcc::transaction::FROZEN_TX))).await;
+    drop(compacting);
+
+    let report = t.scan_checksums(None, true).await;
+    assert_eq!((report.matched + report.unchecked, report.unreadable), (20, 0), "{report:?}");
+    assert_eq!(t.rows_with_checksums(&[(1, 1)], 1).await.len(), 1);
+    assert_eq!(t.backfill_filters().await.unwrap(), 20);
+}
+
+/// The backfill an open starts takes the gate too. One thread: the task has
+/// not run yet when the open returns, so the gate is taken before it.
+#[tokio::test]
+async fn an_opens_backfill_waits_for_a_compaction() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let t = open_table(dir.path(), "wp_gate_open").await;
+        for i in 0..20u64 {
+            insert(&t, i, i as i32, "a label").await;
+        }
+        t.wait_filters_ready().await.unwrap();
+    }
+    let t = open_table(dir.path(), "wp_gate_open").await;
+    let compacting = t.compaction_gate.try_write().expect("a task of the open ran before it returned");
+    assert!(!t.filters_ready().unwrap(), "this open has nothing to backfill");
+    waits_for_the_gate("the open's filter backfill", t.wait_filters_ready()).await;
+    drop(compacting);
+    tokio::time::timeout(std::time::Duration::from_secs(30), t.wait_filters_ready()).await.expect("it hung").unwrap();
+    assert_eq!(run(&t, "id = 7").await.len(), 1);
+}
+
+/// Vacuum's second pass over the pointers runs after the sweep let go of the
+/// gate, and takes it again: a compaction queued behind the sweep runs first.
+#[tokio::test(flavor = "multi_thread")]
+async fn vacuums_second_pass_waits_for_a_compaction() {
+    use crate::core::vacuum::run_once_test_hooks;
+    let dir = tempfile::tempdir().unwrap();
+    let t = Arc::new(open_table(dir.path(), "wp_gate_vacuum").await);
+    for i in 0..64u64 {
+        insert(&t, i, i as i32, "label-long-enough-to-matter").await;
+    }
+    t.wait_filters_ready().await.unwrap();
+    t.delete_rows("cat < 32", full_fetch(&t.schema.fields), None).await.unwrap();
+
+    let park = run_once_test_hooks::arm(&t.data().unwrap().free_space, run_once_test_hooks::AFTER_SCAN);
+    let sweeping = t.clone();
+    let sweep = tokio::spawn(async move {
+        let t = sweeping;
+        let horizon = t.version_horizon();
+        let cleared_below = std::sync::atomic::AtomicU64::new(0);
+        let ctx = crate::core::vacuum::ReclaimContext {
+            horizon: &horizon,
+            filters: None,
+            indexes: None,
+            cleared_below: &cleared_below,
+            compaction_gate: Some(&t.compaction_gate),
+            alive: None,
+            gate: None,
+            stats: None,
+        };
+        // No live row is tracked, so what is dead takes the second pass.
+        let config = VacuumConfig { max_tracked_live_extents: 0, ..Default::default() };
+        let d = t.data().unwrap();
+        crate::core::vacuum::run_once(&*d.io_pointers, &*d.io_rows, &d.free_space, &d.readers, &ctx, &config, true)
+            .await
+            .unwrap()
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(30), park.parked.notified())
+        .await
+        .expect("the sweep never finished its scan");
+    let compaction = tokio::spawn(t.compaction_gate.clone().write_owned());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    // Refused once the writer is in the queue.
+    while t.compaction_gate.try_read().is_ok() {
+        assert!(std::time::Instant::now() < deadline, "the compaction never asked for the gate");
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    }
+    park.release.notify_one();
+    let compacting = tokio::time::timeout(std::time::Duration::from_secs(30), compaction).await.expect("it hung").unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert!(!sweep.is_finished(), "the second pass read the pointers while a compaction may cut them");
+    drop(compacting);
+    let report = tokio::time::timeout(std::time::Duration::from_secs(30), sweep).await.expect("it hung").unwrap();
+    assert!(report.reclaimed_bytes > 0, "{report:?}");
+}
+
+/// A row whose bytes the log refuses fails its statement before a pointer to
+/// it is written, one row or a batch, and leaves no transaction open. The next
+/// ones go on, and are all there is after a restart.
+///
+/// Mutation: without the early returns the pointers are in the file, and the
+/// refusal is only the commit's.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_row_the_log_refuses_writes_no_pointer() {
+    #[cfg(feature = "columnar")]
+    use crate::core::mvcc::transaction::FROZEN_TX;
+    use crate::core::wal::test_hooks::SHORT_WAL_WRITE;
+    let row = |id: u64| {
+        let mut rw = RowWrite { columns_writing_data: SmallVec::new() };
+        rw.columns_writing_data.push(payload(&id.to_le_bytes(), 0, DbType::U64));
+        rw.columns_writing_data.push(payload(&(id as i32).to_le_bytes(), 1, DbType::I32));
+        rw.columns_writing_data.push(payload(b"a label", 2, DbType::STRING));
+        rw
+    };
+    let ids = async |t: &Table<LocalStorageProvider>| {
+        let mut ids: Vec<u64> = run(t, "").await.iter().map(|r| u64_of(r, 0)).collect();
+        ids.sort_unstable();
+        ids
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let _log = logged(dir.path());
+    let wal = crate::core::wal::wal_for(dir.path().to_str().unwrap()).unwrap();
+    let mut expected = vec![1u64];
+    {
+        let t = open_table(dir.path(), "wp_refused").await;
+        // The first insert also writes the ids it reserves.
+        t.insert_row(row(1)).await.unwrap();
+        t.wait_filters_ready().await.unwrap();
+        let pointers = t.data().unwrap().io_pointers.clone();
+        let before = pointers.get_len().await;
+
+        SHORT_WAL_WRITE.with(|h| h.set(Some(3)));
+        assert!(t.insert_row(row(2)).await.is_err(), "a row that is not in the log was acknowledged");
+        assert_eq!(SHORT_WAL_WRITE.with(|h| h.take()), None, "nothing was refused");
+        assert_eq!(pointers.get_len().await, before, "a pointer names the refused row");
+        assert_eq!(wal.pending_transactions(), 0, "the refused row's transaction is still open");
+
+        // A batch, where the build has them.
+        #[cfg(feature = "columnar")]
+        {
+            let batch = t.pack(vec![row(3), row(4)]).unwrap();
+            SHORT_WAL_WRITE.with(|h| h.set(Some(3)));
+            assert!(t.append_packed(&batch, FROZEN_TX).await.is_err(), "rows that are not in the log were acknowledged");
+            assert_eq!(SHORT_WAL_WRITE.with(|h| h.take()), None, "nothing was refused");
+            assert_eq!(pointers.get_len().await, before, "a pointer names a refused row");
+            assert_eq!(wal.pending_transactions(), 0, "the refused batch's transaction is still open");
+        }
+
+        assert_eq!(ids(&t).await, expected);
+        t.insert_row(row(5)).await.unwrap();
+        expected.push(5);
+        #[cfg(feature = "columnar")]
+        {
+            assert!(t.append_packed(&t.pack(vec![row(6), row(7)]).unwrap(), FROZEN_TX).await.is_ok());
+            expected.extend([6, 7]);
+        }
+        assert_eq!(ids(&t).await, expected);
+    }
+    let t = open_table(dir.path(), "wp_refused").await;
+    assert_eq!(ids(&t).await, expected);
 }

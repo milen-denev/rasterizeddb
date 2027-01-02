@@ -126,7 +126,52 @@ pub(crate) fn unwrap_leading_group(sql: &str) -> Option<String> {
         text = format!("{} {} {}", &text[..open], inner.trim(), &text[close + 1..]);
         changed = true;
     }
+    // One further down the list, `FROM a, (b JOIN c ON …)`: a comma binds
+    // less than a join, so it needs no parentheses either.
+    for _ in 0..8 {
+        let end = CLAUSE_ENDS.iter().filter_map(|w| find_keyword(&text, w, from_at)).min().unwrap_or(text.len());
+        let group = crate::core::sql_scan::split_top_level(&text[from_at..end], b',').into_iter().find_map(|item| {
+            // `a CROSS JOIN (b RIGHT JOIN c ON …)`, at the end of an item, is
+            // `a, b RIGHT JOIN c ON …`.
+            if let Some((cross, inner)) = crossed_group(item) {
+                let at = item.as_ptr() as usize - text.as_ptr() as usize;
+                return Some((at, item.len(), format!("{}, {inner}", item[..cross].trim_end())));
+            }
+            let whole = item.starts_with('(') && matching_paren(item, 0) == Some(item.len() - 1);
+            let inner = item.get(1..item.len().saturating_sub(1)).filter(|_| whole)?;
+            let query = ["SELECT", "VALUES", "WITH"].iter().any(|w| starts_with_word(inner.trim_start(), w));
+            if query || find_keyword(inner, "JOIN", 0).is_none() {
+                return None;
+            }
+            let at = item.as_ptr() as usize - text.as_ptr() as usize;
+            Some((at, item.len(), inner.trim().to_string()))
+        });
+        let Some((at, length, inner)) = group else { break };
+        text.replace_range(at..at + length, &inner);
+        changed = true;
+    }
     changed.then_some(text)
+}
+
+/// Where the `CROSS JOIN` of `a … CROSS JOIN (b JOIN c ON …)` stands, and the
+/// join in the parentheses that end `item`.
+fn crossed_group(item: &str) -> Option<(usize, &str)> {
+    let mut from = 0;
+    while let Some(cross) = find_keyword(item, "CROSS", from) {
+        from = cross + "CROSS".len();
+        let rest = item[from..].trim_start();
+        if !starts_with_word(rest, "JOIN") {
+            continue;
+        }
+        let group = rest["JOIN".len()..].trim();
+        if !group.starts_with('(') || matching_paren(group, 0) != Some(group.len() - 1) {
+            continue;
+        }
+        let inner = group[1..group.len() - 1].trim();
+        let query = ["SELECT", "VALUES", "WITH"].iter().any(|w| starts_with_word(inner, w));
+        return (!query && find_keyword(inner, "JOIN", 0).is_some()).then_some((cross, inner));
+    }
+    None
 }
 
 fn nested(sql: &str, columns_of: &dyn Fn(&str) -> Option<Vec<String>>) -> Option<String> {
@@ -135,7 +180,19 @@ fn nested(sql: &str, columns_of: &dyn Fn(&str) -> Option<Vec<String>>) -> Option
         return None;
     }
     let trimmed = sql.trim().trim_end_matches(';').trim_end();
-    if crate::core::rql::cte::has_with_clause(trimmed) || !starts_with_word(trimmed, "SELECT") {
+    // The query a WITH introduces, read as one without it (pgAdmin's column
+    // query: "missing FROM-clause entry for table cs"). Its own names hide
+    // the relations of the same name, and their columns are not known yet.
+    if crate::core::rql::cte::has_with_clause(trimmed) {
+        let (defs, rest) = crate::core::rql::cte::split_with(trimmed).ok()??;
+        let rest = rest.trim();
+        let prefix = trimmed.strip_suffix(rest)?;
+        let seen = |name: &str| {
+            if defs.iter().any(|d| d.name.eq_ignore_ascii_case(name)) { None } else { columns_of(name) }
+        };
+        return nested(rest, &seen).map(|text| format!("{prefix}{text}"));
+    }
+    if !starts_with_word(trimmed, "SELECT") {
         return None;
     }
     let select_at = trimmed.len() - trimmed.trim_start().len() + "SELECT".len();
@@ -517,6 +574,21 @@ mod tests {
         assert_eq!(parenthesised, got);
     }
 
+    /// Mutation caught: a statement with a WITH left as written, or a group
+    /// over a CTE read with the columns of the table it hides.
+    #[test]
+    fn a_nested_join_after_a_with_is_read_too() {
+        let query = "SELECT d.id, pdv.pub FROM d LEFT JOIN (cv pcv JOIN dv pdv ON pcv.id = pdv.id) ON d.id = pcv.nid \
+                     LEFT JOIN w ON w.a = pdv.id";
+        let alone = rewrite_statement(query, &columns).unwrap();
+        assert!(alone.ends_with("LEFT JOIN w ON w.a = __nj0.\"pdv__id\""), "{alone}");
+        assert_eq!(
+            rewrite_statement(&format!("WITH w AS (SELECT 1 AS a) {query}"), &columns),
+            Some(format!("WITH w AS (SELECT 1 AS a) {alone}"))
+        );
+        assert_eq!(rewrite_statement(&format!("WITH cv AS (SELECT 1 AS id) {query}"), &columns), None);
+    }
+
     #[test]
     fn a_leading_parenthesised_join_is_the_join() {
         assert_eq!(
@@ -529,6 +601,19 @@ mod tests {
         );
         assert_eq!(unwrap_leading_group("select * from (select 1) s join t on true"), None);
         assert_eq!(unwrap_leading_group("select * from (a join b on a.i = b.i) as j"), None);
+        // After a comma as well.
+        assert_eq!(
+            unwrap_leading_group("select * from a, (b join c using (id)) where a.id = 1").as_deref(),
+            Some("select * from a, b join c using (id) where a.id = 1")
+        );
+        assert_eq!(unwrap_leading_group("select * from a, (select 1 from b join c using (id)) x"), None);
+        // Crossed, it is the same as after a comma.
+        assert_eq!(
+            unwrap_leading_group("select * from a cross join (b right join c on b.i = c.i) where a.id = 1").as_deref(),
+            Some("select * from a, b right join c on b.i = c.i where a.id = 1")
+        );
+        assert_eq!(unwrap_leading_group("select * from a cross join (select 1 from b join c using (id)) x"), None);
+        assert_eq!(unwrap_leading_group("select * from a cross join b join (c join d on c.i = d.i) on a.i = d.i"), None);
     }
 
     #[test]

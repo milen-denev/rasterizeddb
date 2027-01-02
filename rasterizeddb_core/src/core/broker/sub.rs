@@ -296,6 +296,8 @@ impl PartState {
 pub struct Taken {
     pub partition: u32,
     pub offset: u64,
+    /// How often it was delivered before this time.
+    pub delivered_before: u32,
     pub time_us: i64,
     pub key: Option<Vec<u8>>,
     pub value: Vec<u8>,
@@ -932,17 +934,20 @@ impl Subscription {
             }
             let part = &self.topic.partitions[pi];
             let mut st = p.lock();
-            let mut want: Vec<u64> = Vec::new();
+            // The offset, and how often it was delivered before. The first
+            // delivery to a member is not counted in `deliveries`: what waits
+            // for redelivery without a count had one.
+            let mut want: Vec<(u64, u32)> = Vec::new();
             while out.len() + want.len() < max {
                 let Some(o) = st.redeliver.pop_front() else { break };
                 if !st.is_acked(o) && !st.inflight.contains_key(&o) {
-                    want.push(o);
+                    want.push((o, st.deliveries.get(&o).copied().unwrap_or(1)));
                 }
             }
             let mut cursor = st.cursor.max(part.log_start());
             while out.len() + want.len() < max && cursor < part.next_offset() {
                 if !st.is_acked(cursor) && !st.inflight.contains_key(&cursor) {
-                    want.push(cursor);
+                    want.push((cursor, st.deliveries.get(&cursor).copied().unwrap_or(0)));
                 }
                 cursor += 1;
             }
@@ -950,14 +955,15 @@ impl Subscription {
             want.sort_unstable();
             let mut i = 0;
             while i < want.len() {
-                let Ok(r) = part.read(want[i], DELIVER_BYTES) else { break };
+                let Ok(r) = part.read(want[i].0, DELIVER_BYTES) else { break };
                 let mut matched = false;
                 for b in Batches::trusted(&r.bytes).flatten() {
                     for rec in b.records() {
-                        if i < want.len() && rec.offset == want[i] {
+                        if i < want.len() && rec.offset == want[i].0 {
                             out.push(Taken {
                                 partition: pi as u32,
                                 offset: rec.offset,
+                                delivered_before: want[i].1,
                                 time_us: rec.time_us,
                                 key: rec.key.map(<[u8]>::to_vec),
                                 value: rec.value.to_vec(),
@@ -977,7 +983,7 @@ impl Subscription {
                 let deadline = Instant::now() + Duration::from_millis(self.config.ack_timeout_ms.max(1) as u64);
                 for t in out.iter().filter(|t| t.partition == pi as u32) {
                     st.inflight.insert(t.offset, Inflight { member, deadline });
-                    *st.deliveries.entry(t.offset).or_insert(0) += 1;
+                    st.deliveries.insert(t.offset, t.delivered_before.saturating_add(1));
                 }
                 drop(st);
                 continue;
@@ -1568,7 +1574,10 @@ pub fn resolve_start(topic: &Topic, p: u32, start: Start) -> u64 {
         Start::Earliest => part.log_start(),
         Start::Latest => part.next_offset(),
         Start::Offset(o) => o.clamp(part.log_start(), part.next_offset()),
-        Start::Time(t) => part.offset_for_time(t).unwrap_or_else(|_| part.next_offset()),
+        Start::Time(t) => match part.offset_for_time(t) {
+            Ok(Some((offset, _))) => offset,
+            _ => part.next_offset(),
+        },
     }
 }
 

@@ -183,6 +183,9 @@ fn group_close(bytes: &[u8], open: usize) -> Option<usize> {
     None
 }
 
+/// A scalar subquery that gave a second row, in PostgreSQL's words (21000).
+pub const MORE_THAN_ONE_ROW: &str = "more than one row returned by a subquery used as an expression";
+
 /// A parenthesised `SELECT` standing where a value is expected, in the select
 /// list.
 ///
@@ -241,8 +244,12 @@ pub(crate) fn after_comma_in_from_list(sql: &str, open: usize) -> bool {
                         walked(i);
                         return true;
                     }
-                    "SELECT" | "WHERE" | "ON" | "SET" | "GROUP" | "ORDER" | "HAVING" | "VALUES" | "BY" | "WHEN" | "THEN"
-                    | "ELSE" | "AND" | "OR" | "RETURNING" | "WINDOW" | "LIMIT" => {
+                    // `ON`, `AND` and `OR` are read past: no comma of a
+                    // condition is at its own depth, so one after `JOIN c ON
+                    // …` is the list's. In a WHERE or a select list the word
+                    // that opens it comes next.
+                    "SELECT" | "WHERE" | "SET" | "GROUP" | "ORDER" | "HAVING" | "VALUES" | "BY" | "WHEN" | "THEN"
+                    | "ELSE" | "RETURNING" | "WINDOW" | "LIMIT" => {
                         walked(i);
                         return false;
                     }
@@ -254,6 +261,49 @@ pub(crate) fn after_comma_in_from_list(sql: &str, open: usize) -> bool {
     }
     walked(0);
     false
+}
+
+/// Whether the `FROM` item that `text` begins with, up to its comma or the
+/// clause's end, holds a `RIGHT` or `FULL` join. Its comma is not a `CROSS
+/// JOIN` then, which would take what is before it into that join
+/// (`join::planning_order`).
+fn begins_outer_joined_item(text: &str) -> bool {
+    use crate::core::rql::join::find_keyword;
+    let bytes = text.as_bytes();
+    let (mut depth, mut i) = (0usize, 0usize);
+    while i < bytes.len() {
+        if let Some(end) = crate::core::sql_scan::skip_quoted(bytes, i) {
+            i = end.max(i + 1);
+            continue;
+        }
+        match bytes[i] {
+            b'(' | b'[' => depth += 1,
+            b')' | b']' if depth == 0 => break,
+            b')' | b']' => depth -= 1,
+            b',' | b';' if depth == 0 => break,
+            _ => {}
+        }
+        i += 1;
+    }
+    let item = &text[..i];
+    let end = ["WHERE", "GROUP", "HAVING", "WINDOW", "ORDER", "LIMIT", "OFFSET", "FETCH", "UNION", "INTERSECT", "EXCEPT"]
+        .iter()
+        .filter_map(|w| find_keyword(item, w, 0))
+        .min()
+        .unwrap_or(item.len());
+    let item = &item[..end];
+    ["RIGHT", "FULL"].iter().any(|kind| {
+        let mut from = 0;
+        while let Some(at) = find_keyword(item, kind, from) {
+            from = at + kind.len();
+            let next = item[from..].trim_start();
+            // `RIGHT(name, 2)` is a call.
+            if ["JOIN", "OUTER"].iter().any(|w| crate::core::sql_scan::starts_with_keyword(next, w)) {
+                return true;
+            }
+        }
+        false
+    })
 }
 
 /// `FROM t, (SELECT …) AS x` as `FROM t CROSS JOIN (SELECT …) AS x`: the
@@ -279,7 +329,7 @@ pub(crate) fn comma_derived_tables(sql: &str) -> Option<String> {
                 while k < bytes.len() && bytes[k].is_ascii_whitespace() {
                     k += 1;
                 }
-                if crate::core::sql_scan::starts_with_keyword(&sql[k..], "SELECT") && after_comma_in_from_list(sql, i) {
+                if crate::core::sql_scan::starts_with_keyword(&sql[k..], "SELECT") && after_comma_in_from_list(sql, i) && !begins_outer_joined_item(&sql[i..]) {
                     commas.push(sql[..i].trim_end().len() - 1);
                 }
             }
@@ -302,6 +352,30 @@ pub(crate) fn comma_derived_tables(sql: &str) -> Option<String> {
     }
     out.push_str(&sql[copied..]);
     Some(out)
+}
+
+/// Whether `at` is directly inside the parentheses of a call whose syntax
+/// says `FROM`: `extract(year FROM …)`, `substring(s FROM …)`.
+fn in_a_from_call(sql: &str, at: usize) -> bool {
+    let bytes = sql.as_bytes();
+    let mut depth = 0usize;
+    let mut quoted = false;
+    for i in (0..at).rev() {
+        match bytes[i] {
+            // A doubled quote ends and opens again, from either side.
+            b'\'' => quoted = !quoted,
+            _ if quoted => {}
+            b')' => depth += 1,
+            b'(' if depth > 0 => depth -= 1,
+            b'(' => {
+                let head = sql[..i].trim_end();
+                let start = bytes[..head.len()].iter().rposition(|b| !(b.is_ascii_alphanumeric() || *b == b'_')).map_or(0, |p| p + 1);
+                return ["extract", "substring", "trim", "overlay"].iter().any(|f| bytes[start..head.len()].eq_ignore_ascii_case(f.as_bytes()));
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 fn scalar_subquery(sql: &str, correlated: bool) -> Option<InSubquery> {
@@ -359,10 +433,16 @@ fn scalar_subquery(sql: &str, correlated: bool) -> Option<InSubquery> {
                 // `DELETE … USING (SELECT …) s` names a derived source the
                 // same way; read as a value, a source of two rows was refused
                 // as "returned 2 rows".
+                // Nor is the `FROM` of a call one: `extract(year FROM (SELECT …))`.
+                // Nor is what follows `LATERAL`, a derived table that reads
+                // the items before it: taken for a value of the row a DELETE
+                // writes, the one in `id IN (SELECT … JOIN LATERAL (SELECT
+                // …) x …)` was moved out of its query.
                 // Asked for a SELECT alone: a tuple of a long VALUES list is
                 // none, and the look back is as long as the list.
-                let derived_table = || (matches!(previous_word.as_str(), "FROM" | "JOIN" | "USING")
-                    && word_before_previous != "DISTINCT")
+                let derived_table = || (matches!(previous_word.as_str(), "FROM" | "JOIN" | "USING" | "LATERAL")
+                    && word_before_previous != "DISTINCT"
+                    && !(previous_word == "FROM" && in_a_from_call(sql, open)))
                     || after_comma_in_from_list(sql, open);
                 // A parenthesised branch of a `UNION` is a query of its own,
                 // not a value: `(SELECT … LIMIT 2) UNION (SELECT …)`. Taken for
@@ -451,6 +531,12 @@ fn scalar_subquery(sql: &str, correlated: bool) -> Option<InSubquery> {
                 previous_word = upper[start..i].to_string();
             }
             c if c.is_ascii_whitespace() => {
+                i += 1;
+            }
+            // A comma ends what the word before it opened: `… AS "exists",
+            // (SELECT …)` is a value.
+            b',' => {
+                previous_word.clear();
                 i += 1;
             }
             _ => {
@@ -563,6 +649,210 @@ pub fn outer_refs(inner_sql: &str) -> Vec<(String, String)> {
     found
 }
 
+/// Where a scalar subquery stands, which says whether its value may be
+/// written as a bare literal ([`value_place`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ValuePlace {
+    /// In the select list of the SELECT around it, whatever statement that is
+    /// in (`CREATE TABLE … AS SELECT (…) AS x`).
+    Item,
+    /// Read by a function or an operator, or one of a CASE's values.
+    Inside,
+    /// An element of `ARRAY[…]`, or `quote_literal`'s argument.
+    Element,
+    /// Under a cast of its own, `(SELECT …)::text`.
+    Cast,
+    /// Compared with a constant, which gives a bare literal no type.
+    BesideConstant,
+    /// The whole compared, assigned or listed value: the other side, or the
+    /// column, types it.
+    Whole,
+}
+
+/// The [`ValuePlace`] of the subquery at `start..end` of `sql`, its
+/// parentheses included.
+pub(crate) fn value_place(sql: &str, start: usize, end: usize) -> ValuePlace {
+    use crate::core::sql_scan::{is_identifier_byte, skip_quoted};
+    #[derive(Clone, Copy, PartialEq)]
+    enum Open {
+        Group,
+        Call,
+        Literal,
+        Keyword,
+        Bracket,
+    }
+    // The words a parenthesis after which is not a call's.
+    const NOT_CALLS: &[&str] = &[
+        "IN", "ANY", "ALL", "SOME", "EXISTS", "VALUES", "AND", "OR", "NOT", "WHERE", "ON", "HAVING", "SELECT", "DISTINCT",
+        "SET", "THEN", "ELSE", "WHEN", "CASE", "BETWEEN", "LIKE", "ILIKE", "TO", "IS", "FROM", "JOIN", "BY", "LIMIT",
+        "OFFSET", "FETCH", "AS", "OVER", "FILTER", "ROW", "USING", "RETURNING", "UNION", "EXCEPT", "INTERSECT", "ESCAPE",
+        "DEFAULT", "LATERAL", "INTO", "END", "SYMMETRIC",
+    ];
+    // Of those, the ones whose parenthesis only groups what is in it.
+    const GROUPS: &[&str] = &[
+        "AND", "OR", "NOT", "WHERE", "ON", "HAVING", "SELECT", "DISTINCT", "THEN", "ELSE", "WHEN", "CASE", "BETWEEN", "LIKE",
+        "ILIKE", "BY", "LIMIT", "OFFSET", "RETURNING", "SYMMETRIC",
+    ];
+    let bytes = sql.as_bytes();
+    // Each parenthesis open at `start`: how it opened, and whether the last
+    // clause word in it is SELECT (`None`: there is none).
+    let mut opened: Vec<(Open, Option<bool>)> = Vec::new();
+    let mut top: Option<bool> = None;
+    // The word the text before `i` ends in, if it does.
+    let mut last: Option<&str> = None;
+    let mut i = 0usize;
+    while i < start {
+        if let Some(past) = skip_quoted(bytes, i) {
+            // A quoted name may be a function's.
+            last = (bytes[i] == b'"').then_some("\"");
+            i = past.max(i + 1);
+            continue;
+        }
+        let b = bytes[i];
+        if is_identifier_byte(b) {
+            let from = i;
+            while i < start && is_identifier_byte(bytes[i]) {
+                i += 1;
+            }
+            let word = &sql[from..i];
+            let is = |w: &str| word.eq_ignore_ascii_case(w);
+            let clause = if is("SELECT") {
+                Some(true)
+            } else if is("FROM") && last.is_some_and(|w| w.eq_ignore_ascii_case("DISTINCT")) {
+                // `x IS DISTINCT FROM y`.
+                None
+            } else if ["FROM", "WHERE", "GROUP", "HAVING", "ORDER", "SET", "VALUES", "LIMIT", "OFFSET", "RETURNING", "WINDOW"].iter().any(|w| is(w)) {
+                Some(false)
+            } else {
+                None
+            };
+            if clause.is_some() {
+                match opened.last_mut() {
+                    // `extract(hour FROM x)`: a call's word opens no clause.
+                    Some((Open::Call | Open::Literal | Open::Bracket, None)) if clause == Some(false) => {}
+                    Some((_, within)) => *within = clause,
+                    None => top = clause,
+                }
+            }
+            last = Some(word);
+            continue;
+        }
+        match b {
+            b'(' => {
+                let how = match last {
+                    None => Open::Group,
+                    Some(w) if GROUPS.iter().any(|k| w.eq_ignore_ascii_case(k)) => Open::Group,
+                    Some(w) if NOT_CALLS.iter().any(|k| w.eq_ignore_ascii_case(k)) => Open::Keyword,
+                    Some(w) if w.eq_ignore_ascii_case("quote_literal") || w.eq_ignore_ascii_case("quote_nullable") => Open::Literal,
+                    Some(_) => Open::Call,
+                };
+                opened.push((how, None));
+            }
+            b'[' => opened.push((Open::Bracket, None)),
+            b')' | b']' => {
+                opened.pop();
+            }
+            _ => {}
+        }
+        if !b.is_ascii_whitespace() {
+            last = None;
+        }
+        i += 1;
+    }
+    // `((SELECT …))` stands where its outer parentheses do.
+    let (mut start, mut end) = (start, end);
+    while opened.last() == Some(&(Open::Group, None)) {
+        let before = sql[..start].trim_end();
+        let after = sql[end..].trim_start();
+        if !before.ends_with('(') || !after.starts_with(')') {
+            break;
+        }
+        start = before.len() - 1;
+        end = sql.len() - after.len() + 1;
+        opened.pop();
+    }
+    let before = sql[..start].trim_end();
+    let after = sql[end..].trim_start();
+    let operator = |b: &u8| b"+-*/%^|&#~@?!<>=".contains(b);
+    let compares = |op: &str| matches!(op, "=" | "<>" | "!=" | "<" | ">" | "<=" | ">=");
+    let next = &after[..after.bytes().take_while(|b| operator(b)).count()];
+    let held = &before[before.len() - before.bytes().rev().take_while(|b| operator(b)).count()..];
+    let word_after = |w: &str| crate::core::sql_scan::starts_with_keyword(after, w);
+    if after.starts_with("::") {
+        return ValuePlace::Cast;
+    }
+    if after.starts_with('[')
+        || (!next.is_empty() && !compares(next))
+        || (!held.is_empty() && !compares(held) && held != "=>" && !before.ends_with(":="))
+        || (word_after("AT") && crate::core::sql_scan::starts_with_keyword(after[2..].trim_start(), "TIME"))
+    {
+        return ValuePlace::Inside;
+    }
+    if !next.is_empty() || compares(held) {
+        let constant = if next.is_empty() {
+            let operand = before[..before.len() - held.len()].trim_end();
+            // `'…'`, or `'…'::type`, as the first of two subqueries is by now.
+            // (A boolean one is `true::boolean`.)
+            ends_in_whole_literal(operand)
+                || operand.rsplit_once("::").is_some_and(|(value, ty)| {
+                    (ends_in_whole_literal(value)
+                        || ty.eq_ignore_ascii_case("boolean") && (value.ends_with("true") || value.ends_with("false")))
+                        && !ty.is_empty()
+                        && ty.bytes().all(|b| is_identifier_byte(b) || matches!(b, b'(' | b')' | b'[' | b']'))
+                        // `coalesce(b, 'true'::boolean)` is no constant.
+                        && ty.matches('(').count() == ty.matches(')').count()
+                })
+        } else {
+            let operand = after[next.len()..].trim_start();
+            operand.starts_with('\'')
+                || operand.strip_prefix('(').is_some_and(|o| crate::core::sql_scan::starts_with_keyword(o.trim_start(), "SELECT"))
+        };
+        return if constant { ValuePlace::BesideConstant } else { ValuePlace::Whole };
+    }
+    let word_before = |w: &str| {
+        let head = before.as_bytes();
+        head.len() > w.len()
+            && head[head.len() - w.len()..].eq_ignore_ascii_case(w.as_bytes())
+            && !is_identifier_byte(head[head.len() - w.len() - 1])
+    };
+    if ["THEN", "ELSE", "WHEN", "CASE"].iter().any(|w| word_before(w)) {
+        return ValuePlace::Inside;
+    }
+    match opened.last() {
+        Some((_, Some(select))) => if *select { ValuePlace::Item } else { ValuePlace::Whole },
+        Some((Open::Bracket, None)) => ValuePlace::Element,
+        Some((Open::Literal, None)) => ValuePlace::Element,
+        Some((Open::Call, None)) => ValuePlace::Inside,
+        Some(_) => ValuePlace::Whole,
+        None => if top == Some(true) { ValuePlace::Item } else { ValuePlace::Whole },
+    }
+}
+
+/// Whether `text` ends in a quoted constant that is an operand of its own:
+/// `a = 'x'`, `date 'x'`, and not the end of `f | B'0001'`.
+fn ends_in_whole_literal(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    if bytes.len() < 2 || !text.ends_with('\'') {
+        return false;
+    }
+    let mut open = bytes.len() - 1;
+    loop {
+        let Some(quote) = text[..open].rfind('\'') else { return false };
+        // `''` inside the constant is a quote of its text.
+        if quote > 0 && bytes[quote - 1] == b'\'' {
+            open = quote - 1;
+            continue;
+        }
+        open = quote;
+        break;
+    }
+    let head = text[..open].trim_end();
+    let before = head.trim_end_matches(|c: char| c.is_alphanumeric() || c == '_');
+    let word = &head[before.len()..];
+    !["LIKE", "ILIKE", "TO", "ESCAPE"].iter().any(|w| word.eq_ignore_ascii_case(w))
+        && !before.trim_end().ends_with(['+', '-', '*', '/', '%', '^', '|', '&', '#', '~', '@', '?', '!', '<', '>', '='])
+}
+
 /// Renders the single value a scalar subquery returned.
 ///
 /// A subquery in value position must yield at most one row of one column;
@@ -574,8 +864,9 @@ pub fn outer_refs(inner_sql: &str) -> Vec<(String, String)> {
 /// a literal no document parses from.
 /// `zoned`: the value, when it is a timestamp, is a `timestamptz`
 /// (`cte::zoned_timestamp_items`), whose literal carries its `+00`, so a text
-/// column it is assigned to or compared with sees PostgreSQL's text.
-pub fn rows_to_scalar(rows: &[Row], document: bool, exact_text: bool, zoned: bool) -> Result<String, String> {
+/// column it is assigned to or compared with sees PostgreSQL's text; one said
+/// to be a `timestamp` is its wall clock, bare. `None`: not known.
+pub fn rows_to_scalar(rows: &[Row], document: bool, exact_text: bool, zoned: Option<bool>) -> Result<String, String> {
     match rows.len() {
         // No rows makes the expression NULL, and NULL is what it becomes.
         // It used to be an empty string, which is a *value*: `WHERE id = ''`
@@ -589,13 +880,18 @@ pub fn rows_to_scalar(rows: &[Row], document: bool, exact_text: bool, zoned: boo
                 return Err("a subquery used as a value must select exactly one column".to_string());
             }
             let column = &row.columns[0];
+            // It goes on as text of the statement, which is copied and read
+            // again on the way to its value. Measured beside the rows it was
+            // made of: 9 times a text's or an array's size.
+            let size = column.data.into_slice().len() as u64;
+            let _room = crate::core::large_memory::room_for_value(size, 7 * size)?;
             let db_type = if document && column.column_type == DbType::STRING {
                 DbType::JSONB
             } else {
                 column.column_type.clone()
             };
-            let literal = if zoned && db_type == DbType::DATETIME {
-                zoned_timestamp_literal(column.data.into_slice())
+            let literal = if let (Some(zoned), DbType::DATETIME) = (zoned, &db_type) {
+                if zoned { zoned_timestamp_literal(column.data.into_slice()) } else { bare_timestamp_literal(column.data.into_slice()) }
             } else if matches!(db_type, DbType::F64 | DbType::F32) {
                 // A float stays a float: written back bare, `0.1` is a
                 // `numeric` constant, so `(SELECT max(f) …)` over a float8
@@ -621,10 +917,7 @@ pub fn rows_to_scalar(rows: &[Row], document: bool, exact_text: bool, zoned: boo
                 )
             })
         }
-        n => Err(format!(
-            "a subquery used as a value returned {} rows, but must return at most one",
-            n
-        )),
+        _ => Err(MORE_THAN_ONE_ROW.to_string()),
     }
 }
 
@@ -710,7 +1003,8 @@ pub fn find_exists(sql: &str) -> Option<ExistsClause> {
             return Some(ExistsClause {
                 start,
                 end: m,
-                inner_sql: hoist_outer_on_terms(sql[j + 1..m - 1].trim()),
+                // (`EXISTS ((SELECT …))`: brackets in brackets group nothing.)
+                inner_sql: hoist_outer_on_terms(crate::core::sql_scan::without_outer_parentheses(&sql[j + 1..m - 1])),
                 negated,
             });
         }
@@ -931,7 +1225,9 @@ pub fn exists_to_in_pinned(
     // `FROM` becomes the rewritten subquery's `FROM`, and the join path runs it
     // like any other. Only the *set of inner names* had to grow — the rewrite
     // itself never depended on there being exactly one relation.
-    let joined = relation_text.to_ascii_uppercase().contains(" JOIN ");
+    // (`FROM a, b` joins too.)
+    let joined = crate::core::rql::join::find_keyword(relation_text, "JOIN", 0).is_some()
+        || crate::core::sql_scan::split_top_level(relation_text, b',').len() > 1;
     let inner = inner_names(relation_text);
     if inner.is_empty() {
         return Err("EXISTS names no relation".to_string());
@@ -1094,6 +1390,81 @@ pub fn exists_to_in_pinned(
     }
 }
 
+/// Whether the condition at `start..end` of `sql` only decides which rows are
+/// kept: a term of a `WHERE`, `ON` or `HAVING`, under nothing but
+/// `AND`, `OR` and parentheses, where UNKNOWN is as good as false. Under
+/// `NOT`, compared, or as a value (a select item) it is not.
+pub(crate) fn unknown_is_false(sql: &str, start: usize, end: usize) -> bool {
+    use crate::core::sql_scan::{is_identifier_byte, matching_close, skip_quoted, starts_with_keyword};
+    let bytes = sql.as_bytes();
+    // Each parenthesis open at `start`: where, whether it only groups a
+    // condition, and whether the last clause word in it opens a condition.
+    let mut opened: Vec<(usize, bool, Option<bool>)> = vec![(0, false, None)];
+    // Whether the text so far ends where a condition's term begins.
+    let mut term = false;
+    let mut i = 0usize;
+    while i < start {
+        if let Some(past) = skip_quoted(bytes, i) {
+            i = past.max(i + 1);
+            term = false;
+            continue;
+        }
+        let b = bytes[i];
+        if is_identifier_byte(b) {
+            let from = i;
+            while i < start && is_identifier_byte(bytes[i]) {
+                i += 1;
+            }
+            let word = &sql[from..i];
+            let among = |words: &[&str]| words.iter().any(|w| word.eq_ignore_ascii_case(w));
+            let opens = among(&["WHERE", "ON", "HAVING"]);
+            if (opens || among(&["SELECT", "FROM", "SET", "GROUP", "ORDER", "VALUES", "RETURNING", "CASE", "WHEN", "THEN", "ELSE", "END"]))
+                && let Some(frame) = opened.last_mut()
+            {
+                frame.2 = Some(opens);
+            }
+            term = opens || among(&["AND", "OR"]);
+            continue;
+        }
+        match b {
+            b'(' => {
+                opened.push((i, term, None));
+                term = true;
+            }
+            b')' => {
+                if opened.len() > 1 {
+                    opened.pop();
+                }
+                term = false;
+            }
+            _ if b.is_ascii_whitespace() => {}
+            _ => term = false,
+        }
+        i += 1;
+    }
+    // What may follow a term: nothing, the end of its group, or a word that
+    // does not read it as a value (`IS` and `IN` do, and an operator).
+    let ends = |at: usize| {
+        let after = sql[at..].trim_start();
+        after.is_empty()
+            || after.starts_with([')', ';'])
+            || after.starts_with(|c: char| c.is_ascii_alphabetic())
+                && !["IS", "IN", "NOT", "BETWEEN"].iter().any(|w| starts_with_keyword(after, w))
+    };
+    if !term || !ends(end) {
+        return false;
+    }
+    for (open, groups, clause) in opened.iter().rev() {
+        if let Some(condition) = clause {
+            return *condition;
+        }
+        if !groups || !matching_close(sql, *open).is_some_and(|close| ends(close + 1)) {
+            return false;
+        }
+    }
+    false
+}
+
 /// Splits `<predicate> GROUP BY … HAVING …` at its first top-level `GROUP BY`
 /// or `HAVING`, returning `(predicate, grouping)`; `grouping` is empty when
 /// there is neither.
@@ -1170,6 +1541,9 @@ pub(crate) fn from_list_reads_outer(inner: &str, outer_relations: &[String]) -> 
     // A call opening an item only: the word after FROM, a comma, JOIN or
     // LATERAL, with its parenthesis. `ON (u.k = t.k)` and an alias's column
     // list `e(value)` are parentheses too, and name nothing a function reads.
+    // A query opening an item reads the outer row at any depth: it was taken
+    // for one that reads nothing around it and run on its own ("missing
+    // FROM-clause entry for table t").
     let bytes = list.as_bytes();
     let (mut depth, mut i, mut item_start) = (0usize, 0usize, true);
     while i < bytes.len() {
@@ -1180,6 +1554,20 @@ pub(crate) fn from_list_reads_outer(inner: &str, outer_relations: &[String]) -> 
                 continue;
             }
             b'(' => {
+                if item_start
+                    && depth == 0
+                    && ["SELECT", "WITH", "VALUES"].iter().any(|w| crate::core::sql_scan::starts_with_keyword(list[i + 1..].trim_start(), w))
+                    && let Some(close) = crate::core::rql::expr::matching_paren(list, i)
+                {
+                    let query = &list[i + 1..close];
+                    let named = names_given_in(query);
+                    let reads = qualified_names(query).iter().any(|q| {
+                        outer_relations.iter().any(|o| o.eq_ignore_ascii_case(q)) && !named.iter().any(|n| n.eq_ignore_ascii_case(q))
+                    });
+                    if reads {
+                        return true;
+                    }
+                }
                 depth += 1;
                 item_start = false;
             }
@@ -1219,6 +1607,29 @@ pub(crate) fn from_list_reads_outer(inner: &str, outer_relations: &[String]) -> 
         i += 1;
     }
     false
+}
+
+/// Every name `query` gives a relation it reads, at any depth: a table's own
+/// and each alias. A qualifier among them is not a name around it.
+fn names_given_in(query: &str) -> Vec<String> {
+    use crate::core::rql::lock_set::{is_kw, relation_references, skip_alias, tokens_spanned, Tok};
+    let mut out: Vec<String> =
+        relation_references(query).into_iter().filter(|r| !r.aliased).map(|r| r.name).collect();
+    // A word an alias can be: after a relation's name or a parenthesis.
+    let toks = tokens_spanned(query).0;
+    // (`WHERE t.id` has a word before it too, and a dot behind.)
+    for i in 1..toks.len() {
+        // (`FROM t x` leaves `t` to the query around it.)
+        let begins = ["FROM", "JOIN", "ONLY", "LATERAL"].iter().any(|w| is_kw(&toks[i - 1], w));
+        let follows = !begins && matches!(&toks[i - 1], Tok::Word { .. } | Tok::Punct(')'));
+        let qualifies = toks.get(i + 1) == Some(&Tok::Punct('.'));
+        if follows && !qualifies && !is_kw(&toks[i], "AS") && skip_alias(&toks, i) > i {
+            if let Tok::Word { text, .. } = &toks[i] {
+                out.push(text.to_string());
+            }
+        }
+    }
+    out
 }
 
 /// Every qualifier `q` written as `q.column` in `text`, outside quotes.
@@ -1950,17 +2361,27 @@ pub fn value_to_literal(db_type: &DbType, bytes: &[u8]) -> Option<String> {
         DbType::JSONTEXT => value_codec::quote_sql(std::str::from_utf8(bytes).ok()?),
         // Its canonical text, which reads back as the same vector.
         DbType::TSVECTOR => value_codec::quote_sql(std::str::from_utf8(bytes).ok()?),
+        // As `records::read_held` reads it back, fields and types.
+        DbType::RECORD => value_codec::quote_sql(&crate::core::rql::records::held(bytes)),
         DbType::UUID => value_codec::quote_sql(&value_codec::format_uuid(bytes)),
         DbType::INET => value_codec::quote_sql(&value_codec::format_inet(bytes)?),
         DbType::CIDR => format!("{}::cidr", value_codec::quote_sql(&value_codec::format_cidr(bytes)?)),
         // A `timestamp` (without time zone) has the same eight bytes and
         // text; it had no arm, and `(SELECT now()::timestamp)` was refused.
         DbType::DATETIME | DbType::TIMESTAMP => {
-            value_codec::quote_sql(&value_codec::format_timestamp_us(i64::from_le_bytes(le::<
-                8,
-            >(
-                bytes,
-            )?)))
+            // Its stored microseconds, which either type reads back as they
+            // are: with UTC's offset once a bare text would be read in the
+            // session's zone. One said to be a `TIMESTAMP` is a wall clock,
+            // and bare: a `timestamptz` that reads it takes the instant it
+            // names here, as PostgreSQL's cast does. (`DATETIME` alone does
+            // not say which of the two it is; a caller that knows it is an
+            // instant writes [`zoned_timestamp_literal`].)
+            let us = i64::from_le_bytes(le::<8>(bytes)?);
+            value_codec::quote_sql(&if *db_type == DbType::TIMESTAMP || crate::core::session_zone::current().is_utc() {
+                value_codec::format_timestamp_us(us)
+            } else {
+                value_codec::format_timestamptz_us(us)
+            })
         }
         // A result value may carry its own display scale (an `AVG`); see
         // `value_codec::decimal_cell_with_scale`.
@@ -2058,7 +2479,7 @@ pub fn value_to_literal(db_type: &DbType, bytes: &[u8]) -> Option<String> {
         }
         // Variable-width types whose literal is their own text syntax.
         DbType::BYTEA => value_codec::quote_sql(&value_codec::format_bytea(bytes)),
-        DbType::ARRAY => value_codec::quote_sql(&value_codec::format_array(bytes)?),
+        DbType::ARRAY => value_codec::quote_sql(&value_codec::format_array_as(bytes, false)?),
         // An empty value is how a NULL arrives for a variable-width column.
         // Anything else of an unknown type has no faithful literal, and
         // inventing one would store a value nobody wrote.
@@ -2100,12 +2521,20 @@ pub fn value_to_literal(db_type: &DbType, bytes: &[u8]) -> Option<String> {
 /// a substituted value by, and keeps exact inside an `IN` list over
 /// `character(n)` (`predicate_rewrite::spell_out_list_or_range`), where a
 /// computed item written in the statement is read blank-padded.
-/// A `timestamptz` value's literal, with the `+00` its text has (the session
-/// is UTC). Read back into a `timestamp` column the zone is discarded and
-/// the value is the same; into a `timestamptz` one it is the same instant.
+/// A `timestamptz` value's literal, with its offset in the session's zone.
+/// Read back into a `timestamp` column the zone is discarded and the value is
+/// its wall clock here, as PostgreSQL casts it; into a `timestamptz` one it is
+/// the same instant.
 pub fn zoned_timestamp_literal(bytes: &[u8]) -> Option<String> {
     let us = i64::from_le_bytes(bytes.try_into().ok()?);
-    Some(value_codec::quote_sql(&format!("{}+00", value_codec::format_timestamp_us(us))))
+    Some(value_codec::quote_sql(&value_codec::show_timestamptz_us(us)))
+}
+
+/// A `timestamp` value's literal: its wall clock, bare. A `timestamptz` column
+/// reads it in the session's zone, as PostgreSQL's assignment cast does.
+pub fn bare_timestamp_literal(bytes: &[u8]) -> Option<String> {
+    let us = i64::from_le_bytes(bytes.try_into().ok()?);
+    Some(value_codec::quote_sql(&value_codec::format_timestamp_us(us)))
 }
 
 pub fn subquery_literal(db_type: &DbType, bytes: &[u8], exact_text: bool) -> Option<String> {
@@ -2148,10 +2577,16 @@ pub fn subquery_literal(db_type: &DbType, bytes: &[u8], exact_text: bool) -> Opt
 /// …)` read it as a date and matched the whole day. A scalar subquery's value
 /// is not written so: it also stands in select lists, typed by other means.
 pub fn compared_subquery_literal(db_type: &DbType, bytes: &[u8], exact_text: bool) -> Option<String> {
+    // In a zone other than UTC the type is always said for an instant: its
+    // text, read by a `timestamp` or a `date`, would be another value. (The
+    // rows come from `executor::run_subquery_for`, which tells the two apart.)
+    if *db_type == DbType::DATETIME && !crate::core::session_zone::current().is_utc() {
+        return zoned_timestamp_literal(bytes).map(|literal| format!("{literal}::timestamptz"));
+    }
     let literal = subquery_literal(db_type, bytes, exact_text)?;
     Some(
         if matches!(db_type, DbType::TIMESTAMP | DbType::DATETIME)
-            && <[u8; 8]>::try_from(bytes).is_ok_and(|b| i64::from_le_bytes(b).rem_euclid(86_400_000_000) != 0)
+            && <[u8; 8]>::try_from(bytes).is_ok_and(|b| !crate::core::date_input::begins_a_day(i64::from_le_bytes(b)))
         {
             format!("{literal}::{}", if *db_type == DbType::TIMESTAMP { "timestamp" } else { "timestamptz" })
         } else {
@@ -2215,13 +2650,8 @@ pub fn quantified_predicate(
         } else {
             column.column_type.clone()
         };
-        let key = match (db_type == DbType::DECIMAL)
-            .then(|| crate::core::value_codec::canonical_numeric_cell(bytes))
-            .flatten()
-        {
-            Some(canonical) => canonical,
-            None => bytes.to_vec(),
-        };
+        // By value: `x = ALL` and `x <> ANY` ask whether two values differ.
+        let key = value_codec::equality_key(&db_type, bytes).into_owned();
         if !seen.insert((db_type.to_byte(), key)) {
             continue;
         }
@@ -2233,10 +2663,13 @@ pub fn quantified_predicate(
         return Err(format!("{} {quantifier} (subquery) over a json value is not supported", q.op));
     }
     let x = q.operand.as_str();
-    let bare = crate::core::rql::window_join::is_bare_reference(x);
+    // (A `character varying` beside a `character(n)` is read through `rtrim`,
+    // NULL where the column is.)
+    let column = x.strip_prefix("rtrim(").and_then(|c| c.strip_suffix(')')).unwrap_or(x);
+    let bare = crate::core::rql::window_join::is_bare_reference(column);
     let unknown = || -> Result<String, String> {
         if bare {
-            Ok(format!("{x} IN (NULL)"))
+            Ok(format!("{column} IN (NULL)"))
         } else {
             Err(format!(
                 "{} {quantifier} (subquery) over an expression, when the subquery yields a NULL, is not \
@@ -2430,8 +2863,8 @@ pub fn rows_to_value_list_as(
     out.push('(');
     let mut had_null = false;
     let mut first = true;
-    // Keyed by type tag and stored bytes, so equal values of different types
-    // (a UNION can mix them) are never merged.
+    // Keyed by type tag and value, so equal values of different types (a
+    // UNION can mix them) are never merged.
     let mut seen: ahash::HashSet<(u8, std::borrow::Cow<[u8]>)> =
         ahash::HashSet::with_capacity_and_hasher(rows.len(), Default::default());
 
@@ -2453,18 +2886,7 @@ pub fn rows_to_value_list_as(
         } else {
             column.column_type.clone()
         };
-        let key = if db_type == DbType::JSONB {
-            let mut key = Vec::with_capacity(bytes.len() + 8);
-            crate::core::jsonb::push_group_key(bytes, &mut key);
-            std::borrow::Cow::Owned(key)
-        } else if let Some(canonical) = (db_type == DbType::DECIMAL)
-            .then(|| crate::core::value_codec::canonical_numeric_cell(bytes))
-            .flatten()
-        {
-            std::borrow::Cow::Owned(canonical)
-        } else {
-            std::borrow::Cow::Borrowed(bytes)
-        };
+        let key = value_codec::equality_key(&db_type, bytes);
         if !seen.insert((db_type.to_byte(), key)) {
             continue;
         }
@@ -2505,6 +2927,41 @@ pub fn rows_to_value_list_as(
 #[cfg(test)]
 mod correlation_tests {
     use super::*;
+
+    /// Two values `=` calls equal are one value to a quantifier and to a
+    /// list, whichever bytes hold them.
+    #[test]
+    fn equal_values_are_one_whatever_their_bytes() {
+        let row = |ty: DbType, bytes: &[u8]| {
+            let mut data = crate::memory_pool::MEMORY_POOL.acquire(bytes.len());
+            data.into_slice_mut().copy_from_slice(bytes);
+            let mut columns = crate::core::row::row::RowColumns::new();
+            columns.push(crate::core::row::row::Column { schema_id: 0, data, column_type: ty });
+            Row { position: 0, columns, length: 0 }
+        };
+        let interval = |t: &str| {
+            row(DbType::INTERVAL, &crate::core::pg_types::encode_interval(crate::core::pg_types::parse_interval(t).unwrap()))
+        };
+        let float = |f: f64| row(DbType::F64, &f.to_le_bytes());
+        for (equal, other) in [
+            ([interval("1 mon"), interval("30 days")], interval("1 day")),
+            ([float(0.0), float(-0.0)], float(1.0)),
+        ] {
+            let sql = |quantifier: &str| format!("SELECT 1 FROM t WHERE v {quantifier} (SELECT v FROM u)");
+            let predicate = |quantifier: &str, rows: &[Row]| {
+                let sql = sql(quantifier);
+                let found = crate::core::sql_scan::find_quantified_subquery(&sql).unwrap().unwrap();
+                quantified_predicate(&found, rows, false, true).unwrap()
+            };
+            assert!(predicate("= ALL", &equal).starts_with("(v = "), "{}", predicate("= ALL", &equal));
+            assert!(predicate("<> ANY", &equal).starts_with("(v <> "), "{}", predicate("<> ANY", &equal));
+            assert_eq!(rows_to_value_list(&equal, false, true).unwrap().0.matches(',').count(), 0);
+            let [first, _] = equal;
+            let two = [first, other];
+            assert!(predicate("<> ANY", &two).starts_with("(v IS NOT NULL"), "{}", predicate("<> ANY", &two));
+            assert_eq!(rows_to_value_list(&two, false, true).unwrap().0.matches(',').count(), 1);
+        }
+    }
 
     #[test]
     fn a_row_operand_is_told_from_a_single_one() {
@@ -2724,6 +3181,11 @@ mod tests {
             multi_exists_predicate(&positive, &[row(1, 1)], &[], false).unwrap(),
             "((a.x = 1 AND a.y = 1))"
         );
+        // As a value, an outer NULL is false and not unknown.
+        assert_eq!(
+            multi_exists_predicate(&positive, &[row(1, 1)], &[], true).unwrap(),
+            "(a.x IS NOT NULL AND a.y IS NOT NULL AND ((a.x = 1 AND a.y = 1)))"
+        );
 
         // No inner rows: NOT EXISTS holds for everything, EXISTS for nothing.
         assert_eq!(multi_exists_predicate(&positive, &[], &[], false).unwrap(), "1 = 0");
@@ -2757,9 +3219,12 @@ mod tests {
             ("SELECT (1), (SELECT 1)", true),
             ("SELECT a FROM t, (SELECT 1) AS x", false),
             ("SELECT a FROM t, u WHERE a IN (1, (SELECT 1))", true),
+            ("SELECT a FROM t CROSS JOIN LATERAL (SELECT 1) AS x", false),
         ] {
             assert_eq!(find_scalar_subquery(sql).is_some(), value, "{sql}");
         }
+        let joined = "DELETE FROM t WHERE a IN (SELECT u.a FROM u CROSS JOIN LATERAL (SELECT v.b FROM v WHERE v.b = u.a) x)";
+        assert!(find_correlated_scalar_subquery(joined).is_none());
     }
 
     #[test]
@@ -2828,6 +3293,17 @@ mod tests {
         assert!(rewritten.contains(r#"SELECT "d0"."tagsid" FROM"#), "{rewritten}");
         assert!(rewritten.contains(r#"WHERE "d0"."tagsid" IS NOT NULL"#), "{rewritten}");
         assert!(!rewritten.contains(r#"d0"."tagsid IS"#), "{rewritten}");
+    }
+
+    /// So does one of a list, `FROM a, b`, or of a join over several lines.
+    #[test]
+    fn an_inner_key_of_several_relations_is_kept_whole() {
+        for from in ["a, b", "a JOIN b ON true", "a\nJOIN\nb ON true"] {
+            let sql = format!("SELECT id FROM o WHERE EXISTS (SELECT 1 FROM {from} WHERE b.id = o.id)");
+            let (clause, _) = strip_exists_tail(&find_exists(&sql).unwrap()).unwrap();
+            let rewritten = exists_to_in(&clause, &["o".to_string()]).unwrap();
+            assert_eq!(rewritten, format!("o.id IN (SELECT b.id FROM {from} WHERE b.id IS NOT NULL)"));
+        }
     }
 
     #[test]
@@ -2944,5 +3420,69 @@ mod pinned_exists_tests {
             exists_to_in_pinned(&clause, &outer, &|_, _, _| None, true).unwrap(),
             "(b.id IS NOT NULL AND b.id IN (SELECT bench_id FROM orders o WHERE bench_id IS NOT NULL AND (o.amount > 3)))"
         );
+    }
+
+    #[test]
+    fn a_scalar_subquerys_place_is_read() {
+        use ValuePlace::*;
+        for (sql, want) in [
+            ("SELECT @", Item),
+            ("CREATE TABLE c AS SELECT @ AS x", Item),
+            ("INSERT INTO t (a) SELECT (@)", Item),
+            ("SELECT length(@)", Inside),
+            ("SELECT extract(hour FROM @)", Inside),
+            ("SELECT \"my f\"(1, @)", Inside),
+            ("SELECT 'a' || @", Inside),
+            ("SELECT @ + 1", Inside),
+            ("SELECT CASE WHEN a THEN @ END", Inside),
+            ("SELECT @ AT TIME ZONE 'UTC'", Inside),
+            ("INSERT INTO t VALUES (1, length(@))", Inside),
+            ("UPDATE t SET a = substr(@, 1, 2)", Inside),
+            ("SELECT ARRAY[1, @]", Element),
+            ("SELECT quote_literal(@)", Element),
+            ("SELECT * FROM t WHERE a = @::text", Cast),
+            ("SELECT * FROM t WHERE @ = '1'", BesideConstant),
+            ("SELECT * FROM t WHERE '1'::date = @", BesideConstant),
+            ("SELECT * FROM t WHERE true::boolean = @", BesideConstant),
+            ("SELECT * FROM t WHERE a = 1 AND date '1''2' = @", BesideConstant),
+            ("SELECT * FROM t WHERE coalesce(b, 'true'::boolean) = @", Whole),
+            ("SELECT * FROM t WHERE f | B'0001' = @", Whole),
+            ("SELECT * FROM t WHERE f | '0001'::bit(4) = @", Whole),
+            ("SELECT * FROM t WHERE a = @", Whole),
+            ("SELECT * FROM t WHERE a = (@)", Whole),
+            ("SELECT * FROM t WHERE 'ü' <> b AND a IN (@)", Whole),
+            ("SELECT * FROM t WHERE a IS DISTINCT FROM @", Whole),
+            ("INSERT INTO t VALUES (1, @)", Whole),
+            ("UPDATE t SET a = @", Whole),
+            ("SELECT * FROM t LIMIT @", Whole),
+        ] {
+            let at = sql.find('@').unwrap();
+            let sql = sql.replace('@', "(SELECT 1)");
+            assert_eq!(value_place(&sql, at, at + "(SELECT 1)".len()), want, "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_conditions_unknown_is_false_only_where_it_filters() {
+        for (sql, want) in [
+            ("SELECT * FROM t WHERE @", true),
+            ("SELECT * FROM t WHERE a = 1 AND (b OR @) ORDER BY a", true),
+            ("SELECT * FROM t JOIN u ON @ WHERE a", true),
+            ("SELECT * FROM t WHERE a IN (SELECT 1 FROM u WHERE @)", true),
+            ("SELECT * FROM t WHERE NOT @", false),
+            ("SELECT * FROM t WHERE NOT (a AND @)", false),
+            ("SELECT * FROM t WHERE (@) IS FALSE", false),
+            ("SELECT * FROM t WHERE @ = a", false),
+            ("SELECT * FROM t WHERE @ IN (false)", false),
+            ("SELECT * FROM t WHERE coalesce(@, a)", false),
+            ("SELECT * FROM t WHERE CASE WHEN @ THEN a END", false),
+            ("SELECT @ FROM t", false),
+            ("SELECT a AND @ FROM t", false),
+            ("SELECT * FROM t WHERE a ORDER BY @", false),
+        ] {
+            let at = sql.find('@').unwrap();
+            let sql = sql.replace('@', "EXISTS (SELECT 1)");
+            assert_eq!(unknown_is_false(&sql, at, at + "EXISTS (SELECT 1)".len()), want, "{sql}");
+        }
     }
 }

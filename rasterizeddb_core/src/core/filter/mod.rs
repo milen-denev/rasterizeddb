@@ -1189,6 +1189,11 @@ impl TableFilters {
         })
     }
 
+    /// The columns [`Self::on_insert`] reads, by `write_order`.
+    pub(crate) fn columns_read(&self) -> impl Iterator<Item = u32> + '_ {
+        self.meta.iter().map(|m| m.write_order)
+    }
+
     /// Index every column of a freshly written row.
     ///
     /// Columns absent from `row_write` are explicitly cleared rather than left

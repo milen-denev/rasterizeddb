@@ -40,11 +40,18 @@ pub fn is_column(name: &str) -> bool {
 /// expression-key column whose declaration is known; the name otherwise.
 pub fn shown(name: &str, generated: &[GeneratedColumn]) -> String {
     if is_column(name)
-        && let Some(expression) = crate::core::rql::generated::expression_for(name, generated)
+        && let Some(expression) = crate::core::rql::generated::shown_for(name, generated)
     {
-        return expression.to_string();
+        return expression.into_owned();
     }
     name.to_string()
+}
+
+/// `expression` as an index's list of keys has it: a call bare, any other in
+/// parentheses of its own, without which it is no key.
+pub(crate) fn as_key(expression: &str) -> String {
+    let own = crate::core::sql_scan::in_own_parentheses(expression);
+    if own.starts_with('(') { format!("({own})") } else { own }
 }
 
 /// A message naming key columns, each expression's column as the expression
@@ -52,7 +59,7 @@ pub fn shown(name: &str, generated: &[GeneratedColumn]) -> String {
 pub fn shown_in(message: &str, generated: &[GeneratedColumn]) -> String {
     let mut out = message.to_string();
     for g in generated.iter().filter(|g| !g.is_deleted && is_column(&g.column)) {
-        out = out.replace(&g.column, &g.expression);
+        out = out.replace(&g.column, &g.shown());
     }
     out
 }
@@ -138,8 +145,34 @@ fn unwrapped(text: &str) -> &str {
 }
 
 /// Whether `item` is an expression, not a column with its modifiers.
-fn is_expression(item: &str) -> bool {
+pub(crate) fn is_expression(item: &str) -> bool {
     !item.trim().is_empty() && crate::core::rql::unique_key::key_column(item).is_err()
+}
+
+/// The expression `item` of a key's list is, without what surrounds it.
+pub(crate) fn expression_of(item: &str) -> &str {
+    unwrapped(without_modifiers(item))
+}
+
+/// Whether `text` is one call of a function and nothing around it.
+pub(crate) fn is_call(text: &str) -> bool {
+    let word = text.bytes().take_while(|b| b.is_ascii_alphanumeric() || *b == b'_').count();
+    word > 0
+        && text[word..].starts_with('(')
+        && crate::core::rql::unique_key::list_close(&text[word..]) == Some(text.len() - word - 1)
+}
+
+/// What `item` of a key's list is called in a name derived from it: its
+/// column, the function it calls, or `expr`.
+pub(crate) fn label(item: &str) -> String {
+    match crate::core::rql::unique_key::key_column(item) {
+        Ok(column) => column,
+        Err(_) => {
+            let text = expression_of(item);
+            let word = text.bytes().take_while(|b| b.is_ascii_alphanumeric() || *b == b'_').count();
+            if is_call(text) { text[..word].to_ascii_lowercase() } else { "expr".to_string() }
+        }
+    }
 }
 
 /// Whether `sql` is a `CREATE UNIQUE INDEX` with an expression in its key:
@@ -156,28 +189,9 @@ pub fn is_statement(sql: &str) -> bool {
 /// and for any other statement. Unnamed, it was answered `CREATE INDEX` and
 /// enforced nothing.
 pub fn named(sql: &str) -> Option<String> {
+    let what = labels(sql)?;
     let parts = parts(sql)?;
     let on_at = crate::core::rql::join::find_keyword(parts.head, "ON", 19)?;
-    let between = parts.head[19..on_at].trim();
-    if !between.is_empty() && !between.eq_ignore_ascii_case("CONCURRENTLY") {
-        return None;
-    }
-    let mut what: Vec<String> = Vec::with_capacity(parts.items.len());
-    for item in &parts.items {
-        let label = match crate::core::rql::unique_key::key_column(item) {
-            Ok(column) => column.to_string(),
-            // After its function, or `expr`.
-            Err(_) => {
-                let text = unwrapped(without_modifiers(item));
-                let word = text.bytes().take_while(|b| b.is_ascii_alphanumeric() || *b == b'_').count();
-                let call = word > 0 && text[word..].starts_with('(') && {
-                    crate::core::rql::unique_key::list_close(&text[word..]) == Some(text.len() - word - 1)
-                };
-                if call { text[..word].to_ascii_lowercase() } else { "expr".to_string() }
-            }
-        };
-        what.push(label);
-    }
     let name = crate::core::rql::unique_key::name_with_label(&format!("{}_{}", parts.table, what.join("_")), "_idx");
     Some(format!(
         "{} \"{}\" {}{}{}",
@@ -187,6 +201,19 @@ pub fn named(sql: &str) -> Option<String> {
         parts.items.join(","),
         parts.tail
     ))
+}
+
+/// What a `CREATE UNIQUE INDEX` without a name is named after, a word for
+/// each of its keys; `None` for one that has a name and for any other
+/// statement.
+pub(crate) fn labels(sql: &str) -> Option<Vec<String>> {
+    let parts = parts(sql)?;
+    let on_at = crate::core::rql::join::find_keyword(parts.head, "ON", 19)?;
+    let between = parts.head[19..on_at].trim();
+    if !between.is_empty() && !between.eq_ignore_ascii_case("CONCURRENTLY") {
+        return None;
+    }
+    Some(parts.items.iter().map(|item| label(item)).collect())
 }
 
 /// The hidden column `expression` is kept in: [`PREFIX`] and a hash of the
@@ -221,7 +248,7 @@ pub fn column_name(expression: &str) -> String {
 }
 
 /// The type the hidden column is declared with, or why there is none.
-fn column_type(expr: &crate::core::rql::expr::Expr) -> Result<&'static str, String> {
+pub(crate) fn column_type(expr: &crate::core::rql::expr::Expr) -> Result<&'static str, String> {
     let db_type = crate::core::rql::expr::static_type(expr);
     Ok(match db_type {
         DbType::STRING | DbType::CHAR => "TEXT",
@@ -245,6 +272,37 @@ fn column_type(expr: &crate::core::rql::expr::Expr) -> Result<&'static str, Stri
     })
 }
 
+/// `expression` of a key over `fields`, read with the functions it calls put
+/// in. Refused where it may give another value at another time.
+pub(crate) fn read(
+    database: &Database,
+    expression: &str,
+    fields: &[crate::core::row::schema::SchemaField],
+) -> Result<crate::core::rql::expr::Expr, String> {
+    // The column keeps the client's text beside that (`stored_calls`), and is
+    // named after it.
+    let resolved = crate::core::rql::stored_calls::current(Some(database.id), expression, Some(expression))
+        .map_err(|e| format!("cannot read the index expression {expression}: {e}"))?;
+    // One whose function reads a table is read with a NULL in the place of
+    // what it gives (`rql::asked`).
+    let resolved: std::borrow::Cow<'_, str> = match crate::core::rql::asked::stand_ins_now(database, expression) {
+        Ok(Some(text)) => text.into(),
+        Ok(None) => resolved,
+        Err(e) if e == crate::core::rql::asked::NOT_IMMUTABLE => {
+            return Err("functions in index expression must be marked IMMUTABLE".to_string());
+        }
+        Err(e) => return Err(e.replace("a generated column", "a unique index")),
+    };
+    let volatile = |text: &str| {
+        crate::core::rql::generated::is_volatile(text) || crate::core::rql::generated::moves_a_sequence(text)
+    };
+    if volatile(expression) || volatile(&resolved) {
+        return Err("functions in index expression must be marked IMMUTABLE".to_string());
+    }
+    crate::core::rql::generated::parse_expression(&resolved, fields)
+        .map_err(|e| format!("cannot read the index expression {expression}: {e}"))
+}
+
 /// What `sql` runs as, when it is a `CREATE UNIQUE INDEX` with an expression
 /// in its key and its table exists: `Ok(None)` for any other statement, and
 /// for a table that does not exist (the statement's own error says so).
@@ -255,6 +313,11 @@ pub fn plan(database: &Database, sql: &str) -> Result<Option<Plan>, String> {
     }
     let Some(view) = database.schema_view(parts.table) else { return Ok(None) };
     let schema = view.schema();
+    // Before it is given the hidden columns: it takes those, and no index.
+    #[cfg(feature = "columnar")]
+    if schema.special.is_column_only() {
+        return Err(crate::core::columnar::refuse_unique_index(&schema.name));
+    }
     let fields: Vec<crate::core::row::schema::SchemaField> = schema.fields.iter().filter(|f| !f.is_deleted).cloned().collect();
     let table = schema.name.clone();
 
@@ -266,11 +329,7 @@ pub fn plan(database: &Database, sql: &str) -> Result<Option<Plan>, String> {
             continue;
         }
         let expression = unwrapped(without_modifiers(item));
-        if crate::core::rql::generated::is_volatile(expression) || crate::core::rql::generated::moves_a_sequence(expression) {
-            return Err(format!("functions in index expression must be marked IMMUTABLE: {expression}"));
-        }
-        let parsed = crate::core::rql::generated::parse_expression(expression, &fields)
-            .map_err(|e| format!("cannot read the index expression {expression}: {e}"))?;
+        let parsed = read(database, expression, &fields)?;
         let column = column_name(expression);
         if !items.iter().any(|i| i == &column) {
             let known = fields.iter().any(|f| f.name.eq_ignore_ascii_case(&column));
@@ -290,9 +349,286 @@ pub fn plan(database: &Database, sql: &str) -> Result<Option<Plan>, String> {
     Ok(Some(Plan { adds, statement: format!("{}{}{}", parts.head, items.join(", "), parts.tail) }))
 }
 
+/// `sql`, a `CREATE UNIQUE INDEX`, with the calls of its expressions that the
+/// types of the table's columns tell written as those of the functions they
+/// mean ([`super::stored_calls`]); `None` where it has none.
+pub(crate) async fn with_told_calls(
+    database: &rclite::Arc<Database>,
+    sql: &str,
+    tx: crate::core::mvcc::TxId,
+) -> Result<Option<String>, String> {
+    use super::stored_calls::{self, Columns};
+    let Some(parts) = parts(sql).filter(|p| p.items.iter().any(|i| is_expression(i)) && super::functions::has_functions(database)) else {
+        return Ok(None);
+    };
+    let Some(columns) = database.schema_view(parts.table).map(|view| Columns::of_a_table(view.schema())) else { return Ok(None) };
+    let mut items: Vec<String> = Vec::with_capacity(parts.items.len());
+    let mut changed = false;
+    for item in &parts.items {
+        let expression = unwrapped(without_modifiers(item));
+        let told = match is_expression(item) {
+            true => Box::pin(stored_calls::declared(database, expression, &columns, tx)).await?,
+            false => None,
+        };
+        match told.filter(|(kept, _)| kept != expression) {
+            Some((kept, _)) => {
+                items.push(item.replacen(expression, &kept, 1));
+                changed = true;
+            }
+            None => items.push(item.to_string()),
+        }
+    }
+    Ok(changed.then(|| format!("{}{}{}", parts.head, items.join(", "), parts.tail)))
+}
+
+/// `INSERT … ON CONFLICT (org, lower(name))` with each expression of the
+/// target as the hidden column the index over it keeps it in, wherever in
+/// `sql` the clause is. `None` when there is none, and for a target no
+/// unique index of the table has: the statement's own check refuses that.
+///
+/// An expression is the index's when it is spelled as the index's is
+/// ([`column_name`]), or reads as the same one (`lower("name")`).
+pub fn conflict_target(database: &Database, sql: &str) -> Option<String> {
+    let mut edits = Vec::new();
+    for (table, list) in targeted(sql) {
+        if let Some(columns) = target_columns(database, &table, &sql[list.open + 1..list.close], &sql[list.close + 1..], false) {
+            edits.push((list.open + 1..list.close, columns));
+        }
+    }
+    (!edits.is_empty()).then(|| crate::core::sql_scan::put_in(sql, edits))
+}
+
+/// [`conflict_target`] of the lists that call one of several functions of a
+/// name: which is told by the types of the table's columns, and no index over
+/// a call of another is meant.
+pub(crate) async fn told_conflict_target(
+    database: &rclite::Arc<Database>,
+    sql: &str,
+    tx: Option<crate::core::mvcc::TxId>,
+) -> Result<Option<String>, (&'static str, String)> {
+    use super::stored_calls::{self, Columns};
+    let targets = targeted(sql);
+    if targets.is_empty() {
+        return Ok(None);
+    }
+    let as_seen = tx.unwrap_or(crate::core::mvcc::transaction::FROZEN_TX);
+    if let Some(wait) = super::functions::ready(database, as_seen) {
+        wait.await;
+    }
+    let mut edits = Vec::new();
+    for (table, list) in targets {
+        let columns = match database.schema_view(&table) {
+            Some(view) => Columns::of_a_table(view.schema()),
+            None => match database.partitioned_table(&table) {
+                Some(parent) => Columns::of_a_table(&parent.shell().schema),
+                None => continue,
+            },
+        };
+        let mut items: Vec<String> = Vec::new();
+        let mut told = false;
+        for item in crate::core::rql::unique_key::split_items(&sql[list.open + 1..list.close]) {
+            let expression = unwrapped(without_modifiers(item));
+            let kept = match is_expression(item) {
+                true => Box::pin(stored_calls::declared(database, expression, &columns, as_seen)).await,
+                false => Ok(None),
+            };
+            match kept {
+                Ok(Some((kept, _))) if kept != expression => {
+                    items.push(format!("({kept})"));
+                    told = true;
+                }
+                _ => items.push(item.to_string()),
+            }
+        }
+        match target_columns(database, &table, &items.join(", "), &sql[list.close + 1..], true) {
+            Some(columns) => edits.push((list.open + 1..list.close, columns)),
+            None if !told => {}
+            None => {
+                let message = "there is no unique or exclusion constraint matching the ON CONFLICT specification";
+                return Err(("42P10", message.to_string()));
+            }
+        }
+    }
+    Ok((!edits.is_empty()).then(|| crate::core::sql_scan::put_in(sql, edits)))
+}
+
+/// The `ON CONFLICT (…)` lists of `sql` with an expression in them, each with
+/// the table its `INSERT` writes.
+fn targeted(sql: &str) -> Vec<(String, TargetList)> {
+    use crate::core::rql::lock_set::{is_kw, relation_span_at, tokens_spanned, Tok};
+    let lists = expression_targets(sql);
+    if lists.is_empty() {
+        return Vec::new();
+    }
+    let (toks, spans) = tokens_spanned(sql);
+    let mut out = Vec::new();
+    for list in lists {
+        // The word itself, which a literal may hold too.
+        let Ok(at) = spans.binary_search_by_key(&list.word, |span| span.start) else { continue };
+        if !is_kw(&toks[at], "CONFLICT") {
+            continue;
+        }
+        // The `INSERT INTO` the clause ends, in the same parentheses.
+        let mut depth = 0usize;
+        let mut into = None;
+        for i in (1..at).rev() {
+            match &toks[i] {
+                Tok::Punct(')') => depth += 1,
+                Tok::Punct('(') if depth == 0 => break,
+                Tok::Punct('(') => depth -= 1,
+                Tok::Punct(';') if depth == 0 => break,
+                t if depth == 0 && is_kw(t, "INTO") && is_kw(&toks[i - 1], "INSERT") => {
+                    into = Some(i);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let Some((table, last, _)) = into.and_then(|i| relation_span_at(&toks, i + 1)) else { continue };
+        let quoted = matches!(toks.get(last), Some(Tok::Word { quoted: true, .. }));
+        let table = if quoted { table } else { table.to_ascii_lowercase() };
+        out.push((table, list));
+    }
+    out
+}
+
+/// An `ON CONFLICT (…)` list: where its `CONFLICT`, its `(` and its `)` are.
+struct TargetList {
+    word: usize,
+    open: usize,
+    close: usize,
+}
+
+/// The `ON CONFLICT (…)` lists of `sql` that hold an expression. Reads only
+/// the text, and little of it: every `INSERT` asks.
+fn expression_targets(sql: &str) -> Vec<TargetList> {
+    const WORD: &[u8] = b"conflict";
+    let bytes = sql.as_bytes();
+    let mut lists = Vec::new();
+    // What the lists' ends were looked for in. A text of many words like a
+    // clause's, each left open, is not read again for every one of them.
+    let mut read = 0usize;
+    for at in memchr::memchr2_iter(b'c', b'C', bytes) {
+        if !bytes.get(at..at + WORD.len()).is_some_and(|w| w.eq_ignore_ascii_case(WORD)) {
+            continue;
+        }
+        let before = bytes[..at].trim_ascii_end();
+        if before.len() == at || !before.get(before.len().saturating_sub(2)..).is_some_and(|w| w.eq_ignore_ascii_case(b"on")) {
+            continue;
+        }
+        let mut open = at + WORD.len();
+        while bytes.get(open).is_some_and(u8::is_ascii_whitespace) {
+            open += 1;
+        }
+        if bytes.get(open) != Some(&b'(') {
+            continue;
+        }
+        if read > sql.len().saturating_mul(16) {
+            break;
+        }
+        let close = crate::core::rql::unique_key::list_close(&sql[open..]).map(|c| open + c);
+        read += close.unwrap_or(sql.len()) - open;
+        let Some(close) = close else { continue };
+        if crate::core::rql::unique_key::split_items(&sql[open + 1..close]).iter().any(|i| is_expression(i)) {
+            lists.push(TargetList { word: at, open, close });
+        }
+    }
+    lists
+}
+
+/// The key columns of `table` that `list`, a conflict target with an
+/// expression, stands for; `after` is what follows it. `None` when no unique
+/// index has them, or only a partial one and the clause has no predicate; nor,
+/// but where `told`, for a call that [`told_conflict_target`] reads.
+fn target_columns(database: &Database, table: &str, list: &str, after: &str, told: bool) -> Option<String> {
+    let schema = match database.schema_view(table) {
+        Some(view) => view.schema().clone(),
+        None => database.partitioned_table(table)?.shell().schema.clone(),
+    };
+    let fields: Vec<crate::core::row::schema::SchemaField> = schema.fields.iter().filter(|f| !f.is_deleted).cloned().collect();
+    // What an expression reads as, with the functions it calls put in.
+    let read = |text: &str| {
+        crate::core::rql::generated::parse_expression(text, &fields).ok().map(|expr| format!("{expr:?}"))
+    };
+    let mut names: Vec<String> = Vec::new();
+    let mut shown: Vec<String> = Vec::new();
+    for item in crate::core::rql::unique_key::split_items(list) {
+        if !is_expression(item) {
+            names.push(crate::core::rql::unique_key::key_column(item).ok()?.to_ascii_lowercase());
+            shown.push(item.trim().to_string());
+            continue;
+        }
+        let expression = unwrapped(without_modifiers(item));
+        if !told
+            && super::functions::has_functions(database)
+            && super::functions::called_routines(database, expression).iter().any(|name| super::functions::may_be_told_by_type(database, name))
+        {
+            return None;
+        }
+        let mut kept = schema.generated.iter().filter(|g| !g.is_deleted && is_column(&g.column));
+        let hashed = column_name(expression);
+        // One that says which of several functions it calls, as one kept since
+        // there was but the one says it now.
+        let several = super::stored_calls::one_of_several(expression);
+        let as_kept = |g: &GeneratedColumn| super::stored_calls::as_kept(database.id, g.written.as_deref().unwrap_or(&g.expression));
+        let plain = |text: &str| column_name(&super::stored_calls::without_given_casts(text));
+        let same_name = |g: &&GeneratedColumn| match several.is_empty() {
+            true => g.column.eq_ignore_ascii_case(&hashed),
+            false => plain(&as_kept(g)) == plain(expression),
+        };
+        let column = match kept.clone().find(same_name) {
+            Some(g) => g.column.clone(),
+            None => {
+                let resolved = crate::core::rql::stored_calls::current(Some(database.id), expression, Some(expression)).ok()?;
+                let wanted = read(&resolved)?;
+                kept.find(|g| {
+                    if !several.is_empty() && super::stored_calls::one_of_several(&as_kept(g)) != several {
+                        return false;
+                    }
+                    g.current(Some(database.id)).ok().and_then(|text| read(&text)).is_some_and(|have| have == wanted)
+                })?
+                .column
+                .clone()
+            }
+        };
+        names.push(column.to_ascii_lowercase());
+        shown.push(column);
+    }
+    names.sort();
+    names.dedup();
+    let predicate = crate::core::sql_scan::starts_with_keyword(after.trim_start(), "WHERE");
+    let found = schema.unique_keys.iter().filter(|k| !k.is_deleted && k.exclusion.is_none() && (predicate || k.predicate.is_none())).any(|k| {
+        // A key on a collation's companion is a key on its column.
+        let mut columns: Vec<String> = k
+            .columns
+            .iter()
+            .map(|c| crate::core::rql::collation::companion_of(c).map_or(c.as_str(), |(base, _)| base).to_ascii_lowercase())
+            .collect();
+        columns.sort();
+        columns.dedup();
+        columns == names
+    });
+    found.then(|| shown.join(", "))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_conflict_target_with_an_expression_is_found() {
+        let found = |sql: &str| {
+            expression_targets(sql).iter().map(|l| sql[l.open + 1..l.close].to_string()).collect::<Vec<String>>()
+        };
+        assert_eq!(found("INSERT INTO t VALUES (1) ON CONFLICT (org, lower(name)) DO NOTHING"), ["org, lower(name)"]);
+        assert_eq!(found("insert into t values (1) on\nconflict((a + 1))where a > 0 do nothing"), ["(a + 1)"]);
+        assert!(found("INSERT INTO t VALUES (1) ON CONFLICT (org, name DESC) DO NOTHING").is_empty());
+        assert!(found("INSERT INTO t VALUES (1) ON CONFLICT DO NOTHING").is_empty());
+        assert!(found("SELECT conflict (lower(a)) FROM t").is_empty());
+        assert!(found("SELECT 'on conflict (").is_empty());
+        // Many left open are not each read to the end.
+        assert!(found(&"on conflict (".repeat(20_000)).is_empty());
+    }
 
     #[test]
     fn an_expression_in_the_key_is_told_from_a_column() {
@@ -332,8 +668,21 @@ mod tests {
     #[test]
     fn a_hidden_column_is_shown_as_its_expression() {
         let column = column_name("lower(name)");
-        let generated = vec![GeneratedColumn { column: column.clone(), expression: "lower(name)".to_string(), is_deleted: false }];
+        let generated = vec![GeneratedColumn { column: column.clone(), expression: "lower(name)".to_string(), written: None, is_deleted: false }];
         assert_eq!(shown(&column, &generated), "lower(name)");
+        // One that calls a function, as its client wrote it.
+        let calling = column_name("f(name)");
+        let generated = vec![
+            generated[0].clone(),
+            GeneratedColumn {
+                column: calling.clone(),
+                expression: "CAST((name || '!') AS text)".to_string(),
+                written: Some("f(name)".to_string()),
+                is_deleted: false,
+            },
+        ];
+        assert_eq!(shown(&calling, &generated), "f(name)");
+        assert_eq!(shown_in(&format!("key ({calling})"), &generated), "key (f(name))");
         assert_eq!(shown("org", &generated), "org");
         assert_eq!(shown(&column, &[]), column);
     }

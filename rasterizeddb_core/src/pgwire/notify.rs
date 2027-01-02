@@ -254,6 +254,15 @@ fn after<'a>(text: &'a str, word: &str) -> Option<&'a str> {
 /// The two arguments, as written, of a statement that is one call of
 /// `pg_notify` and nothing else.
 pub(crate) fn call_arguments(sql: &str) -> Option<(&str, &str)> {
+    called(sql).map(|(arguments, _)| arguments)
+}
+
+/// The column that statement gives: `pg_notify`, or what `AS` calls it.
+pub(crate) fn column_name(sql: &str) -> Option<String> {
+    called(sql).map(|(_, name)| name)
+}
+
+fn called(sql: &str) -> Option<((&str, &str), String)> {
     let call = after(sql.trim_start(), "select")?.trim_start();
     let call = after(call, "pg_catalog.").unwrap_or(call);
     let call = after(call, "pg_notify")?.trim_start();
@@ -262,12 +271,20 @@ pub(crate) fn call_arguments(sql: &str) -> Option<(&str, &str)> {
     }
     let call = call.trim_end().trim_end_matches(';').trim_end();
     let close = crate::core::sql_scan::matching_paren_at(call.as_bytes(), 0)?;
-    if close + 1 != call.len() {
-        return None;
-    }
+    let name = match call[close + 1..].trim_start() {
+        "" => "pg_notify".to_string(),
+        rest => {
+            let name = after(rest, "as").filter(|name| name.starts_with(|c: char| c == '"' || c.is_whitespace()))?.trim();
+            // (`AS "a", now() AS "b"` is no one name.)
+            if name.starts_with('"') && crate::core::sql_scan::quoted_end(name.as_bytes(), 0, b'"') != name.len() {
+                return None;
+            }
+            identifier(name)?
+        }
+    };
     let parts = crate::core::sql_scan::split_top_level(&call[1..close], b',');
     match parts.as_slice() {
-        [channel, payload] => Some((*channel, *payload)),
+        [channel, payload] => Some(((*channel, *payload), name)),
         _ => None,
     }
 }
@@ -305,13 +322,14 @@ fn checked(channel: String, payload: String) -> Result<NotifyStatement, (&'stati
     Ok(NotifyStatement::Notify(channel, payload))
 }
 
-/// Runs a notification statement.
+/// Runs a notification statement: `function_form` is the name of its column,
+/// for a call of `pg_notify`.
 pub(super) async fn run<S>(
     database: &Arc<Database>,
     state: &mut SessionState,
     stream: &mut S,
     statement: NotifyStatement,
-    function_form: bool,
+    function_form: Option<String>,
     omit_description: bool,
 ) -> io::Result<()>
 where
@@ -358,13 +376,14 @@ where
                 }
                 None => publish(database.id, state.backend_pid, &channel, &payload),
             }
-            if function_form {
+            if let Some(name) = function_form {
                 // `pg_notify` returns void, whose text is empty: one row, one
                 // empty column, described as text (as `Describe` describes it).
                 if !omit_description {
                     let mut description = Vec::new();
                     description.extend_from_slice(&1i16.to_be_bytes());
-                    description.extend_from_slice(b"pg_notify\0");
+                    description.extend_from_slice(name.as_bytes());
+                    description.push(0);
                     description.extend_from_slice(&0i32.to_be_bytes());
                     description.extend_from_slice(&0i16.to_be_bytes());
                     description.extend_from_slice(&25i32.to_be_bytes());
@@ -434,6 +453,18 @@ mod tests {
         );
         assert!(parse_notify_statement("SELECT pg_notify(c, 'x') FROM t").is_none());
         assert!(parse_notify_statement("SELECT 1").is_none());
+        // The column's own name.
+        assert_eq!(
+            parse_notify_statement("SELECT pg_notify('Jobs', 'x') AS \"N\"").unwrap().unwrap(),
+            NotifyStatement::Notify("Jobs".into(), "x".into())
+        );
+        assert_eq!(column_name("SELECT pg_notify('a', 'b') AS N;").as_deref(), Some("n"));
+        assert_eq!(column_name("SELECT pg_notify('a', 'b')").as_deref(), Some("pg_notify"));
+        assert_eq!(column_name("SELECT pg_notify('a', 'b') ASN"), None);
+        assert_eq!(column_name("SELECT pg_notify('a', 'b') AS n FROM t"), None);
+        assert_eq!(column_name("SELECT pg_notify('a', 'b') AS \"x\"\"y\"").as_deref(), Some("x\"y"));
+        assert_eq!(column_name("SELECT pg_notify('a', 'b') AS \"x\", now() AS \"y\""), None);
+        assert_eq!(column_name("SELECT pg_notify('a', 'b') AS \"x\" FROM t AS \"u\""), None);
         // Arguments to compute are no literals, and only a whole call is one.
         assert!(parse_notify_statement("SELECT pg_notify('a', 'b') || lower('C')").is_none());
         assert!(parse_notify_statement("SELECT pg_notify('a', 'b'::text)").is_none());

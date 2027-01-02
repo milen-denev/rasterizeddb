@@ -153,7 +153,7 @@ async fn shorthands_are_what_they_stand_for() {
         ["1|1", "2|3", "3|3"]
     );
     let e = c.simple_query("SELECT rank() OVER nope FROM sh").await.expect_err("no window");
-    assert_eq!(e.code().map(|s| s.code()), Some("42P20"));
+    assert_eq!(e.code().map(|s| s.code()), Some("42704"));
     c.batch_execute("UPDATE sh SET (g, v) = (g + 10, upper(v)) WHERE id = 1").await.expect("row assign");
     c.batch_execute("UPDATE sh SET (g, v) = (SELECT 99, 'q') WHERE id = 2").await.expect("row subquery");
     assert_eq!(rows(&c, "SELECT g, v FROM sh WHERE id < 3 ORDER BY id").await, ["11|A", "99|q"]);
@@ -741,8 +741,9 @@ async fn a_join_on_any_over_a_catalogue_array_is_described() {
     assert_eq!(st.columns().len(), 7, "described columns");
     let got = c.query(&st, &[&"xo", &"public"]).await.expect("query");
     let names: Vec<String> = got.iter().map(|r| r.get::<_, String>(0)).collect();
-    assert_eq!(names, ["id", "name"]);
-    assert!(got[0].get::<_, bool>(5), "id is the key");
+    // A row for each constraint: the key's NOT NULL is one, as in PostgreSQL 18.
+    assert_eq!(names, ["id", "id", "name"]);
+    assert_eq!(got.iter().filter(|r| r.get::<_, bool>(5)).count(), 1, "id is the key");
 }
 
 /// `x = ANY (b.arr)` in a join's ON, over user tables: the join_on pass read
@@ -1029,7 +1030,7 @@ async fn a_constraint_using_an_index() {
     rows(&c, "ALTER TABLE ui ADD CONSTRAINT ui_ab UNIQUE USING INDEX ui_ab").await;
     assert_eq!(
         rows(&c, "SELECT conname, contype FROM pg_constraint WHERE conrelid = 'ui'::regclass ORDER BY 1").await,
-        ["PK_ui|p", "ui_ab|u"]
+        ["PK_ui|p", "ui_ab|u", "ui_id_not_null|n"]
     );
     assert!(c.simple_query("INSERT INTO ui VALUES (1, 9, 9)").await.is_err(), "the key refuses a duplicate id");
     assert!(c.simple_query("INSERT INTO ui VALUES (3, 1, 2)").await.is_err(), "and a duplicate (a, b)");
@@ -1204,7 +1205,7 @@ async fn partial_and_expression_indexes_are_listed() {
         [
             "ed_bj_pkey|CREATE UNIQUE INDEX ed_bj_pkey ON public.ed_bj USING btree (id)",
             "ed_ex_sub|CREATE INDEX ed_ex_sub ON public.ed_bj USING btree (name, substr(value, 1, 255))",
-            "ed_p1|CREATE INDEX ed_p1 ON public.ed_bj USING btree (t) WHERE (status = 'running')",
+            "ed_p1|CREATE INDEX ed_p1 ON public.ed_bj USING btree (t) WHERE ((status)::text = 'running'::text)",
         ]
     );
     assert_eq!(rows(&c, "SELECT count(*) FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE c.relname = 'ed_p1' AND i.indpred IS NOT NULL").await, ["1"]);
@@ -1737,16 +1738,17 @@ async fn an_update_waits_for_a_row_lock() {
     rows(&a, "ROLLBACK").await;
 }
 
-/// A view whose query has its own WITH is refused at CREATE (0A000), as
-/// it could not be read back: it was made, and every read of it failed.
+/// A view whose query has its own WITH is made and read back.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_view_over_a_cte() {
     let server = TestServer::start().await.expect("server");
     let c = connect(&server).await;
     rows(&c, "create table vt (id int primary key, g text, n int); insert into vt values (1,'a',5)").await;
-    let e = c.simple_query("CREATE VIEW vtv AS WITH s AS (SELECT g FROM vt) SELECT g FROM s").await.expect_err("refused");
-    assert_eq!(e.code().map(|c| c.code()), Some("0A000"), "{e:?}");
-    assert_eq!(rows(&c, "select count(*) from pg_views where viewname = 'vtv'").await, ["0"]);
+    rows(&c, "CREATE VIEW vtv AS WITH s AS (SELECT g FROM vt) SELECT g FROM s").await;
+    assert_eq!(rows(&c, "select count(*) from pg_views where viewname = 'vtv'").await, ["1"]);
+    assert_eq!(rows(&c, "select g from vtv").await, ["a"]);
+    rows(&c, "insert into vt values (2,'b',6)").await;
+    assert_eq!(rows(&c, "select v.g, vt.n from vtv v join vt on vt.g = v.g order by 1").await, ["a|5", "b|6"]);
 }
 
 /// pg_indexes.indexdef and pg_get_indexdef quote a name as PostgreSQL's
@@ -1798,7 +1800,7 @@ async fn n8n_retire_stale_occurrences_is_described() {
 /// UPDATE … FROM and DELETE … USING on a table with no key: each joined row
 /// is written back by all its values (a NULL by IS NULL), rows equal in
 /// every column together, as PostgreSQL writes each one. A float column
-/// still refuses (its values may not compare as stored).
+/// is compared by its text.
 #[tokio::test(flavor = "multi_thread")]
 async fn joined_writes_on_a_table_with_no_key() {
     let server = TestServer::start().await.expect("server");
@@ -1817,8 +1819,8 @@ async fn joined_writes_on_a_table_with_no_key() {
     assert_eq!(rows(&c, "SELECT a, b, n FROM ed_nk").await, ["3|z|0"]);
     rows(&c, "CREATE TABLE ed_nk_f (a int, f float8)").await;
     rows(&c, "INSERT INTO ed_nk_f VALUES (1, 0.1)").await;
-    let e = c.execute("DELETE FROM ed_nk_f USING ed_nk_s s WHERE ed_nk_f.a = s.a", &[]).await.expect_err("a float column");
-    assert!(format!("{e:?}").contains("needs a unique column"), "{e:?}");
+    let n = c.execute("DELETE FROM ed_nk_f USING ed_nk_s s WHERE ed_nk_f.a = s.a", &[]).await.unwrap();
+    assert_eq!(n, 1);
 }
 
 /// Grafana's dashboard-version cleanup: a derived table joined by a comma,
@@ -1872,10 +1874,10 @@ async fn serial_sequence_read_per_row_over_a_join() {
          FROM pg_constraint con \
          LEFT JOIN pg_class rel ON con.conrelid = rel.oid \
          LEFT JOIN pg_attribute att ON att.attrelid = con.conrelid AND att.attnum = con.conkey[1] \
-         WHERE con.connamespace IN ('public'::regnamespace) AND rel.relname IN ('ed_ser', 'ed_plain') ORDER BY 1",
+         WHERE con.connamespace IN ('public'::regnamespace) AND rel.relname IN ('ed_ser', 'ed_plain') ORDER BY 1, con.contype",
     )
     .await;
-    assert_eq!(got, ["ed_plain|code|NULL", "ed_ser|id|t"]);
+    assert_eq!(got, ["ed_plain|code|NULL", "ed_plain|code|NULL", "ed_ser|id|NULL", "ed_ser|id|t"]);
 }
 
 /// Row locks over a join, as n8n sends them at every start (TypeORM's

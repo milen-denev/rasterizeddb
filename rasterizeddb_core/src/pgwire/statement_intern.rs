@@ -35,7 +35,7 @@ const CAPACITY: usize = 16 * 1024;
 /// A longer text, and a list of more columns, is its session's own: the
 /// table keeps what no session holds any more until it is swept, and these
 /// are too large to be kept for nobody.
-const LONGEST_TEXT: usize = 16 * 1024;
+const LONGEST_TEXT: usize = crate::core::kept::INTERNED;
 const MOST_COLUMNS: usize = 256;
 
 /// One interning table: values bucketed by hash, so the value type needs no

@@ -124,7 +124,8 @@ fn grant_or_revoke(tokens: &[Token], grant: bool) -> Result<Vec<String>, TsqlErr
         if FIXED_ROLES.contains(&g.to_ascii_lowercase().as_str()) {
             return Err(fixed_role_refusal(&g));
         }
-        grantees.push(quote_ident(&g));
+        // Everyone, not a role of that name.
+        grantees.push(if g.eq_ignore_ascii_case("public") { "PUBLIC".to_string() } else { quote_ident(&g) });
         i += 1;
         if tokens.get(i).is_some_and(|t| t.is_op(",")) {
             i += 1;
@@ -141,9 +142,10 @@ fn grant_or_revoke(tokens: &[Token], grant: bool) -> Result<Vec<String>, TsqlErr
     let on_text = if schema_wide {
         if executes { "ALL FUNCTIONS IN SCHEMA public".to_string() } else { "ALL TABLES IN SCHEMA public".to_string() }
     } else if executes {
-        format!("FUNCTION {}", quote_ident(&target))
+        format!("FUNCTION {}", quote_ident(&target.to_lowercase()))
     } else {
-        format!("TABLE {}", quote_ident(&target))
+        // Folded, as CREATE TABLE and CREATE VIEW store a name.
+        format!("TABLE {}", quote_ident(&target.to_lowercase()))
     };
     Ok(vec![format!(
         "{verb} {} ON {on_text} {to} {}{}{}",
@@ -275,6 +277,9 @@ mod tests {
         assert_eq!(ok("ALTER ROLE readers ADD MEMBER app"), vec!["GRANT \"readers\" TO \"app\"".to_string()]);
         assert_eq!(ok("GRANT SELECT ON OBJECT::dbo.orders TO app"), vec!["GRANT SELECT ON TABLE \"orders\" TO \"app\"".to_string()]);
         assert_eq!(ok("REVOKE SELECT ON dbo.orders FROM app CASCADE"), vec!["REVOKE SELECT ON TABLE \"orders\" FROM \"app\" CASCADE".to_string()]);
+        // Everyone, and a table's name folded as CREATE TABLE stores it: a
+        // role `public` and a table `Customers` were not there.
+        assert_eq!(ok("GRANT SELECT ON dbo.Customers TO public"), vec!["GRANT SELECT ON TABLE \"customers\" TO PUBLIC".to_string()]);
         assert!(matches!(t("DENY SELECT ON orders TO app"), Some(Err(_))));
         assert!(matches!(t("ALTER ROLE db_datareader ADD MEMBER app"), Some(Err(_))));
         assert!(t("CREATE TABLE x (a int)").is_none());

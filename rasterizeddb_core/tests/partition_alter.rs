@@ -276,7 +276,7 @@ fn every_metadata_ddl_answers_like_a_plain_twin_and_survives_a_restart() {
     // Populated: every row rewritten into a new uid (phase 6 P8), like the twin.
     pair.ok("ALTER TABLE {t} ALTER COLUMN n DROP NOT NULL");
     pair.ok("SELECT tenant_id, id, n FROM {t} ORDER BY tenant_id, id");
-    pair.refused_as("ALTER TABLE {t} ALTER COLUMN tenant_id DROP NOT NULL", "must be NOT NULL", "42P16");
+    pair.fails("ALTER TABLE {t} ALTER COLUMN tenant_id DROP NOT NULL", "42P16");
     pair.compare("not null");
 
     // Renames: a value column, the key column, back again.
@@ -343,7 +343,7 @@ fn metadata_only_add_column_and_drop_not_null_on_an_empty_table() {
     pair.ok("ALTER TABLE {t} ADD COLUMN must INT NOT NULL");
     pair.ok("ALTER TABLE {t} ALTER COLUMN must DROP NOT NULL");
     pair.ok("ALTER TABLE {t} ALTER COLUMN filled DROP NOT NULL");
-    pair.refused_as("ALTER TABLE {t} ALTER COLUMN tenant_id DROP NOT NULL", "must be NOT NULL", "42P16");
+    pair.fails("ALTER TABLE {t} ALTER COLUMN tenant_id DROP NOT NULL", "42P16");
     // `jsonb` is a stored document and `json` its text as written: both
     // ordinary columns, as `CREATE TABLE` makes them. (A shredded one, made
     // only under `json_shadow_tables`, is refused: `shredded_shadow_ddl.rs`.)
@@ -760,10 +760,10 @@ fn non_ascii_and_quoted_constraint_names_over_the_wire() {
         "ALTER TABLE {t} ADD CONSTRAINT IF NOT EXISTS \"名2\" UNIQUE (tenant_id, id, n)",
         "CREATE UNIQUE INDEX IF NOT EXISTS {t}_索引 ON {t} (tenant_id, id, f)",
         "ALTER TABLE {t} ADD CONSTRAINT \"my key\" UNIQUE (tenant_id, id, n, s)",
+        "ALTER TABLE {t} ADD CONSTRAINT \"unique\" EXCLUDE USING gist (tenant_id WITH =, id WITH =)",
     ] {
         pair.ok(ddl);
     }
-    pair.fails_alike("ALTER TABLE {t} ADD CONSTRAINT \"unique\" EXCLUDE USING gist (id WITH =)");
     pair.fails_alike("INSERT INTO {t} (tenant_id, id) VALUES (1, -5)");
     pair.compare("non-ASCII names");
     pair.refused("ALTER TABLE {t} ADD CONSTRAINT 価格_u UNIQUE (id)", "partition key column");

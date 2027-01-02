@@ -64,6 +64,7 @@ mod backend_tests;
 pub mod kv_registry;
 pub mod kv_sql;
 pub mod mirror;
+pub(crate) mod dropped;
 mod operator_locations;
 #[cfg(test)]
 mod placement_tests;
@@ -379,6 +380,9 @@ pub struct StorageManager {
     /// location's files read its directory instead
     /// ([`StorageManager::partition_files_in`]).
     partitions: Mutex<HashMap<u64, HashMap<String, u64>>>,
+    /// The tables the pool file named when the database was opened that its
+    /// catalogue does not have ([`StorageManager::note_catalogue`]).
+    lines_only: Mutex<HashSet<String>>,
     /// Whether customers share this server (a tenancy policy), so that the
     /// pool file alone vouches for no location.
     guarded: bool,
@@ -391,6 +395,7 @@ impl StorageManager {
             root: None,
             writing: Mutex::new(()),
             partitions: Mutex::new(HashMap::new()),
+            lines_only: Mutex::new(HashSet::new()),
             guarded: false,
             state: RwLock::new(PoolState::new(Vec::new())),
         }
@@ -423,6 +428,7 @@ impl StorageManager {
             root: Some(root.clone()),
             writing: Mutex::new(()),
             partitions: Mutex::new(HashMap::new()),
+            lines_only: Mutex::new(HashSet::new()),
             guarded,
             state: RwLock::new(PoolState::new(vec![StorageLocation::root(root.clone())])),
         };
@@ -448,6 +454,15 @@ impl StorageManager {
                     *state = PoolState::new(vec![StorageLocation::root(root.clone())]);
                     false
                 });
+                let outside: Vec<String> = state.locations.iter().skip(1).map(|l| l.path.clone()).collect();
+                for path in outside {
+                    if let Some(name) = name_in_use(&path) {
+                        rename_location(&mut state, &root, &path, &name);
+                        // The backup finds a location's log by the name the
+                        // file has.
+                        left_out = true;
+                    }
+                }
                 if guarded && operator_locations::settle(&mut state, &root) {
                     left_out = true;
                 }
@@ -502,6 +517,20 @@ impl StorageManager {
             .iter()
             .find(|l| l.path == path)
             .map(|l| l.role)
+    }
+
+    /// `path` as this pool names the directory: a location's own spelling of
+    /// it, when `path` is one of them reached another way (a link, a bind
+    /// mount). Everything here compares names, so a statement's path goes
+    /// through this first.
+    pub fn as_named(&self, path: &str) -> String {
+        let path = normalize(path);
+        let state = self.state.read();
+        let mut names = state.locations.iter().chain(&state.held_locations).map(|l| &l.path);
+        if names.clone().any(|at| *at == path) {
+            return path;
+        }
+        names.find(|at| operator_locations::same(at, &path)).cloned().unwrap_or(path)
     }
 
     /// Whether `path` is enabled. `None` when it is not a location at all.
@@ -599,6 +628,19 @@ impl StorageManager {
     pub fn unconfirmed(&self) -> Vec<StorageLocation> {
         let state = self.state.read();
         state.locations.iter().filter(|l| !l.confirmed).chain(&state.held_locations).cloned().collect()
+    }
+
+    /// The other database of this server that keeps a table of this name in
+    /// the location `dir`, whose files a table moved there would take the
+    /// place of; `None` when none does.
+    ///
+    /// Where customers share the server a location that takes tables is one
+    /// database's alone, whatever another's file says.
+    pub fn kept_by_another(&self, dir: &str, table: &str) -> Option<String> {
+        if self.guarded {
+            return None;
+        }
+        operator_locations::keeper(self.root.as_deref()?, dir, table)
     }
 
     /// Why no partition file in the location `dir` may be deleted for being
@@ -755,6 +797,24 @@ impl StorageManager {
         removed
     }
 
+    /// Told the tables of the database's catalogue as it opens: a line of the
+    /// pool file for any other is no claim to the files it names, which may
+    /// be another database's ([`operator_locations::refusal`]).
+    pub(crate) fn note_catalogue(&self, tables: &HashSet<&str>) {
+        let lines_only = {
+            let state = self.state.read();
+            let named = state.placements.keys().chain(state.held_tables.keys());
+            named.filter(|table| !tables.contains(table.as_str())).cloned().collect()
+        };
+        *self.lines_only.lock() = lines_only;
+    }
+
+    /// Whether `table` was in the pool file and not in the catalogue when the
+    /// database was opened. It may have been created since.
+    pub(crate) fn was_a_line_only(&self, table: &str) -> bool {
+        self.lines_only.lock().contains(table)
+    }
+
     /// Carries a placement across a rename. A renamed table does not move.
     pub fn rename(&self, old_name: &str, new_name: &str) {
         let moved = {
@@ -802,7 +862,13 @@ impl StorageManager {
                 "weight must be at least 1; use DISABLE to take a location out".to_string(),
             );
         }
-        if path == root {
+        if role == LocationRole::Backup {
+            self.takes_a_mirror()?;
+        }
+        // The name another database here has the directory under: its log is
+        // found by the name, and two of them would write one file.
+        let path = name_in_use(&path).unwrap_or(path);
+        if operator_locations::same(&path, root) {
             return Err(format!(
                 "{} is this database's own directory and is always in the pool",
                 path
@@ -814,21 +880,23 @@ impl StorageManager {
         // the data, and a `DROP` sweep of the outer one takes the inner with it.
         {
             let state = self.state.read();
-            if state.held_locations.iter().any(|l| l.path == path) {
+            // One directory under two names would be two locations with one
+            // set of files: a table moved from one to the other was emptied.
+            if state.held_locations.iter().any(|l| operator_locations::same(&l.path, &path)) {
                 return Err(format!("{path} is a storage location that waits to be confirmed"));
             }
-            if let Some(clash) = state.locations.iter().find(|l| l.path == path) {
-                return Err(format!(
-                    "{} is already a storage location ({})",
-                    clash.path,
-                    clash.role.as_str()
-                ));
+            if let Some(clash) = state.locations.iter().find(|l| operator_locations::same(&l.path, &path)) {
+                return Err(if clash.path == path {
+                    format!("{} is already a storage location ({})", clash.path, clash.role.as_str())
+                } else {
+                    format!(
+                        "{path} is the same directory as {}, which is already a storage location ({})",
+                        clash.path,
+                        clash.role.as_str()
+                    )
+                });
             }
-            if let Some(clash) = state
-                .locations
-                .iter()
-                .find(|l| contains_path(&l.path, &path) || contains_path(&path, &l.path))
-            {
+            if let Some(clash) = state.locations.iter().find(|l| operator_locations::overlap(&l.path, &path)) {
                 return Err(format!(
                     "{} overlaps the existing storage location {}",
                     path, clash.path
@@ -867,6 +935,19 @@ impl StorageManager {
             }
         }
 
+        // The files a dropped database had there go first: a table created
+        // meanwhile could have the name of one. Asked only in a server that
+        // is open, which has finished with those it could at its start.
+        if crate::core::database::catalog::open_at(root).is_some() {
+            let data = operator_locations::beside(root).unwrap_or_else(|| PathBuf::from(root));
+            if let Some(name) = dropped::pending(&data, &path) {
+                return Err(format!(
+                    "{path} still has files of the dropped database {name:?}, which this server is deleting: try \
+                     again in a moment, or after its next start"
+                ));
+            }
+        }
+
         std::fs::create_dir_all(&path)
             .map_err(|e| format!("{} cannot be used as a storage location: {}", path, e))?;
 
@@ -881,6 +962,10 @@ impl StorageManager {
         // Before the location is recorded: a directory holding a log that
         // cannot be replayed is refused here, not at the next restart.
         recover_location(&path)?;
+
+        if role == LocationRole::Backup {
+            self.starts_a_mirror(&path)?;
+        }
 
         // First, so that no restart finds it in the pool file alone.
         if self.guarded {
@@ -905,10 +990,13 @@ impl StorageManager {
     /// nothing to confirm; else what to tell the operator.
     pub fn confirm_location(&self, path: &str) -> Result<Option<Vec<String>>, String> {
         let root = self.root.as_deref().ok_or("this database is in memory")?;
-        let path = normalize(path);
+        let path = self.as_named(path);
         let Some(location) = self.unconfirmed().into_iter().find(|l| l.path == path) else {
             return Ok(None);
         };
+        if location.role == LocationRole::Backup {
+            self.takes_a_mirror()?;
+        }
         if whose(root, &path, location.role) == Whose::Another {
             return Err(format!("{path} is another database's directory, or holds this one's"));
         }
@@ -924,6 +1012,9 @@ impl StorageManager {
         std::fs::create_dir_all(&path)
             .map_err(|e| format!("{path} cannot be used as a storage location: {e}"))?;
         recover_location(&path)?;
+        if location.role == LocationRole::Backup {
+            self.starts_a_mirror(&path)?;
+        }
         operator_locations::record(root, &path, true)?;
 
         let mut opens_later: Vec<String> = Vec::new();
@@ -1041,7 +1132,7 @@ impl StorageManager {
             return Err(format!(
                 "{} still holds {} table(s): {}. Move them with \
                  STORAGE MOVE TABLE <name> TO '<path>' first, or DISABLE the location \
-                 to stop new tables landing there",
+                 to stop new tables landing there; one whose files are lost goes with DROP TABLE <name> FORCE",
                 path,
                 names.len(),
                 names.join(", ")
@@ -1065,7 +1156,33 @@ impl StorageManager {
         Ok((path, waiting))
     }
 
+    /// Refuses a mirror for a database with partitioned tables. Their files
+    /// are not mirrored, so with one in the pool every one of them is refused
+    /// at the next start (`partition::table`): the statement that added it
+    /// succeeded, and a restart later the tables were gone until it was
+    /// dropped.
+    fn takes_a_mirror(&self) -> Result<(), String> {
+        let root = self.root.as_deref().ok_or("this database is in memory")?;
+        match operator_locations::own_uids(root).len() {
+            0 => Ok(()),
+            n => Err(format!(
+                "this database has {n} partitioned table(s), and partitioned tables in a storage pool with backup \
+                 mirrors are not supported yet: they would not open after a restart"
+            )),
+        }
+    }
+
+    /// `path` is mirrored into from now on, and whatever it has was not
+    /// written to meanwhile.
+    fn starts_a_mirror(&self, path: &str) -> Result<(), String> {
+        mirror::start_over(path).map_err(|e| format!("{path} cannot be used as a backup location: {e}"))
+    }
+
     pub fn set_enabled(&self, path: &str, enabled: bool) -> Result<String, String> {
+        if enabled && self.role_of(path) == Some(LocationRole::Backup) && self.is_enabled(path) == Some(false) {
+            self.takes_a_mirror()?;
+            self.starts_a_mirror(&normalize(path))?;
+        }
         self.alter(path, |location| location.enabled = enabled)
     }
 
@@ -1077,6 +1194,9 @@ impl StorageManager {
                 "the database's own directory holds the catalogue and cannot be a backup"
                     .to_string(),
             );
+        }
+        if role == LocationRole::Backup && self.role_of(&normalized) == Some(LocationRole::Primary) {
+            self.takes_a_mirror()?;
         }
         // Demoting a primary that still holds tables would leave them on a
         // location nothing places into — which is fine — but promoting is the
@@ -1103,6 +1223,9 @@ impl StorageManager {
             {
                 return Err(why);
             }
+        }
+        if role == LocationRole::Backup && self.role_of(&normalized) == Some(LocationRole::Primary) {
+            self.starts_a_mirror(&normalized)?;
         }
         self.alter(path, |location| location.role = role)
     }
@@ -1320,9 +1443,13 @@ impl StorageManager {
     /// written yet counts (the dealer's reservation), and so does any
     /// partition data file in the directory: that covers a table whose map
     /// could not be read this start, which never registered its counts.
+    ///
+    /// The partitions of another database's tables do not count: two that
+    /// were given one directory by 1.2.9 could neither leave it.
     fn partitions_holding(&self, path: &str) -> Option<String> {
         let dealt = self.partition_totals().get(path).copied().unwrap_or(0);
-        let files = match partition_data_files(Path::new(path)) {
+        let root = self.root.as_deref().unwrap_or("");
+        let files = match partition_data_files(Path::new(path), |uid| !operator_locations::is_anothers(root, uid)) {
             Ok(n) => n,
             Err(e) if e.kind() == io::ErrorKind::NotFound => 0,
             Err(e) => {
@@ -1335,9 +1462,8 @@ impl StorageManager {
             return None;
         }
         Some(format!(
-            "{path} holds partitions of partitioned tables ({} materialized, {files} partition file(s)); \
-             partitions cannot be moved off a location yet. DISABLE the location to stop new partitions \
-             landing there",
+            "{path} holds partitions of partitioned tables ({} materialized, {files} partition file(s)). DISABLE \
+             the location, which stops new partitions landing there, and move these with STORAGE REBALANCE PARTITIONS",
             dealt
         ))
     }
@@ -2265,7 +2391,95 @@ fn parse_pool(text: &str, root: &str, state: &mut PoolState, guarded: bool) -> R
     state.originals = originals;
     state.held_locations = held_locations;
     state.held_tables = held_tables;
-    Ok(left_out)
+    Ok(fold_spellings(state, root, guarded) || left_out)
+}
+
+/// Makes one location of those that are one directory under several names, as
+/// 1.2.9 took them: each name had a log of its own over the same file, and a
+/// table moved from one to the other was emptied. The tables follow. Returns
+/// whether the file is to be written again; not for another spelling of
+/// `root` alone, which is how the data directory was opened this time.
+fn fold_spellings(state: &mut PoolState, root: &str, guarded: bool) -> bool {
+    if state.locations.len() + state.held_locations.len() <= 1 {
+        return false;
+    }
+    let mut changed = false;
+    let mut other_names: Vec<(String, String)> = Vec::new();
+    let mut kept: Vec<StorageLocation> = Vec::with_capacity(state.locations.len());
+    for location in std::mem::take(&mut state.locations) {
+        let Some(at) = kept.iter().position(|l| operator_locations::same(&l.path, &location.path)) else {
+            kept.push(location);
+            continue;
+        };
+        changed |= at > 0;
+        // A mirror of a directory into itself is none.
+        if kept[at].role == LocationRole::Backup && location.role == LocationRole::Primary {
+            kept[at] = StorageLocation { path: kept[at].path.clone(), ..location.clone() };
+        }
+        other_names.push((location.path, kept[at].path.clone()));
+    }
+    // Those that wait are judged with the others where customers share the
+    // server; elsewhere nothing looks at them.
+    if guarded {
+        for location in std::mem::take(&mut state.held_locations) {
+            match kept.iter().position(|l| operator_locations::same(&l.path, &location.path)) {
+                Some(at) => {
+                    changed = true;
+                    other_names.push((location.path, kept[at].path.clone()));
+                }
+                None => state.held_locations.push(location),
+            }
+        }
+    }
+    state.locations = kept;
+    for (from, to) in other_names {
+        if from != to {
+            warn!("the storage locations {to} and {from} of the database in {root} are one directory: it is {to} from now on");
+            rename_location(state, root, &from, &to);
+        }
+    }
+    changed
+}
+
+/// Calls the directory `from` `to` wherever the pool of the database at
+/// `root` names it. The maps of its partitioned tables go on naming `from`,
+/// so that is written down as a restore does: a link nothing names any more
+/// may be removed.
+fn rename_location(state: &mut PoolState, root: &str, from: &str, to: &str) {
+    for location in state.locations.iter_mut().chain(&mut state.held_locations) {
+        if location.path == from {
+            location.path = to.to_string();
+        }
+    }
+    for spec in state.placements.values_mut() {
+        if TableBackend::parse(spec).directory() == Some(from) {
+            *spec = to.to_string();
+        }
+    }
+    for at in state.held_tables.values_mut().chain(state.aliases.iter_mut().map(|(_, now)| now)) {
+        if *at == from {
+            *at = to.to_string();
+        }
+    }
+    if !operator_locations::own_uids(root).is_empty() {
+        state.aliases.retain(|(was, _)| was != from);
+        state.aliases.push((from.to_string(), to.to_string()));
+    }
+}
+
+/// Whether two paths are one directory, whatever each is called.
+pub(crate) fn same_place(a: &str, b: &str) -> bool {
+    operator_locations::same(a, b)
+}
+
+/// The name the directory `path` has in this process, when it is open here
+/// under another one: a log is found by its directory's name, and two logs
+/// over one file overwrite each other.
+fn name_in_use(path: &str) -> Option<String> {
+    if crate::core::wal::wal_for(path).is_some() {
+        return None;
+    }
+    crate::core::wal::registered().into_iter().map(|(dir, _)| dir).find(|dir| operator_locations::same(dir, path))
 }
 
 /// What a restore into a new directory names the subdirectory a location's
@@ -2424,17 +2638,18 @@ fn sum_partitions(by_table: &HashMap<u64, HashMap<String, u64>>) -> HashMap<Stri
 }
 
 /// Partition data files (`__pt_<uid>_<pid>.db` and its pointers file) in
-/// `dir`.
-fn partition_data_files(dir: &Path) -> io::Result<usize> {
+/// `dir` of the tables `counts` takes, asked once for each.
+fn partition_data_files(dir: &Path, counts: impl Fn(u64) -> bool) -> io::Result<usize> {
     let mut n = 0;
+    let mut asked: HashMap<u64, bool> = HashMap::new();
     for entry in std::fs::read_dir(dir)? {
         let Ok(name) = entry?.file_name().into_string() else {
             continue;
         };
-        if matches!(
-            crate::core::partition::files::parse_name(&name),
-            Some(crate::core::partition::files::PartFile::Data { .. })
-        ) {
+        if let Some(crate::core::partition::files::PartFile::Data { uid, .. }) =
+            crate::core::partition::files::parse_name(&name)
+            && *asked.entry(uid).or_insert_with(|| counts(uid))
+        {
             n += 1;
         }
     }
@@ -2512,7 +2727,13 @@ fn deal(state: &PoolState, root: &str, partitions: &HashMap<String, u64>) -> Str
 /// writes would land on the bytes its records describe, and the replay that
 /// runs once the cause is cleared would put the older records back over them.
 /// The caller refuses instead.
+///
+/// Asking for the log, replaying it and installing it are one step: of two
+/// databases that open at once with this location, the second uses the log the
+/// first installed.
 fn recover_location(path: &str) -> Result<(), String> {
+    let location_lock = crate::core::database::opening::location_lock(path);
+    let _alone = location_lock.lock();
     if crate::core::wal::wal_for(path).is_some() {
         return Ok(());
     }

@@ -4,8 +4,11 @@
 //! tail (`row_pointer::WIDE_NUMERIC_ESCAPE`). Expected answers are
 //! PostgreSQL 18's.
 
+use rclite::Arc;
+
 use super::correlated_subquery_tests::pg_rows;
 use super::owner_tests::{ok, send, session};
+use crate::core::database::Database;
 
 const BIG: &str = "123456789012345678901234567890123456789012345.6789";
 const EXP_M83: &str = "0.0000000000000000000000000000000000008985825944049381";
@@ -227,9 +230,157 @@ async fn a_declared_precision_past_38_digits_holds_its_values() {
         texts(pg_rows(&db, &mut s, "SELECT count(*), sum(x) FROM dq").await),
         ["2|12348.24159265358979323846264338327950288"]
     );
-    // A declaration of 38 digits or fewer still holds 30 places at most.
-    let e = send(&db, &mut s, "CREATE TABLE dz (x numeric(38,35))").await.expect_err("scale 35 of 38");
-    assert!(e.contains("at most 30"), "{e}");
+    for (declared, want) in [
+        ("numeric(0,5)", "precision 0 must be between 1 and 1000"),
+        ("numeric(5,-2)", "negative NUMERIC scale"),
+        ("numeric(60,50)[]", "elements of an array"),
+        ("numeric(0,5)[]", "precision 0"),
+    ] {
+        let e = send(&db, &mut s, &format!("CREATE TABLE dz (x {declared})")).await.expect_err(declared);
+        assert!(e.contains(want), "{declared}: {e}");
+    }
+    // Held to its precision in a cast and in an array's elements too.
+    for q in ["SELECT 0.01::numeric(3,5)", "SELECT '{0.01}'::numeric(3,5)[]"] {
+        let e = send(&db, &mut s, q).await.expect_err(q);
+        assert!(e.contains("numeric field overflow") && e.contains("10^-2"), "{q}: {e}");
+    }
+    assert_eq!(texts(pg_rows(&db, &mut s, "SELECT 0.00123::numeric(3,5)").await), ["0.00123"]);
+    // An operand only the evaluator reads is compared as exactly.
+    ok(&db, &mut s, "CREATE TABLE ev (id int primary key, c numeric(12,6))").await;
+    ok(&db, &mut s, "INSERT INTO ev VALUES (1, 0.000001), (2, 0), (3, 2)").await;
+    for (cond, want) in [
+        ("CASE WHEN id > 0 THEN c * c END > 0", vec!["1", "3"]),
+        ("CASE WHEN id > 0 THEN c * c END = 0.000000000001", vec!["1"]),
+        ("CASE WHEN id > 0 THEN c * c END IN (4, 0)", vec!["2", "3"]),
+        ("CASE WHEN id > 0 THEN c * c END = 4.0", vec!["3"]),
+    ] {
+        assert_eq!(texts(pg_rows(&db, &mut s, &format!("SELECT id FROM ev WHERE {cond} ORDER BY id")).await), want, "{cond}");
+    }
+}
+
+/// A WHERE, a grouping key and a HAVING compute a NUMERIC past nine places as
+/// a select list does. Each was cut at nine: `c * c > 0` lost the row of
+/// 0.000001, and `GROUP BY c * c` put it in the group of 0.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_condition_computes_past_nine_places() {
+    // On disk: an in-memory database takes no partitioned table.
+    let dir = tempfile::tempdir().unwrap();
+    let _ = crate::MAX_PERMITS_THREADS.set(4);
+    let _ = crate::BATCH_SIZE.set(512);
+    let _ = crate::core::processor::concurrent_processor::ENABLE_CACHE.set(false);
+    let db = Arc::new(Database::new_named(&dir.path().to_string_lossy(), false, "past_nine").await);
+    let mut s = session(&db);
+    let columns = "(id int primary key, a numeric(20,12), b numeric(10,4), c numeric(12,6), h numeric(38,2), i int)";
+    ok(&db, &mut s, &format!("CREATE TABLE cp {columns}")).await;
+    ok(&db, &mut s, &format!("CREATE TABLE ch {columns} PARTITION BY HASH (id)")).await;
+    for m in 0..4 {
+        ok(&db, &mut s, &format!("CREATE TABLE ch_{m} PARTITION OF ch FOR VALUES WITH (MODULUS 4, REMAINDER {m})")).await;
+    }
+    for t in ["cp", "ch"] {
+        ok(
+            &db,
+            &mut s,
+            &format!(
+                "INSERT INTO {t} VALUES (1, 0.123456789123, 1.5, 0.000001, 1.25, 1), \
+                 (2, 99999999.999999999998, 2, 0.001, 123456789012345678901234567890123456.50, 2), \
+                 (3, -0.000000000001, 3.0001, 3, -1, 3), (4, 0.333333333333, 0, 0, 0, 0), (5, NULL, NULL, NULL, NULL, NULL)"
+            ),
+        )
+        .await;
+        for (cond, want) in [
+            ("c * c > 0", "1,2,3"),
+            ("c * c = 0.000000000001", "1"),
+            ("c * c * c > 0", "1,2,3"),
+            ("a + 0.000000000001 > 0.123456789123", "1,2,4"),
+            ("a * 2 = 0.666666666666", "4"),
+            ("a > 1/3.0", "2"),
+            ("a IN (0.123456789123, 7)", "1"),
+            ("b / 3 > 1.00003333", "3"),
+            ("h + 0.5 = 123456789012345678901234567890123457", "2"),
+            ("h > a", "1,2"),
+            ("a + 1 IS NULL", "5"),
+            ("a + 1 IS NOT NULL", "1,2,3,4"),
+            ("i * 2 IS NULL OR id = 1", "1,5"),
+            ("NOT (a * b IS NULL)", "1,2,3,4"),
+        ] {
+            let got = texts(pg_rows(&db, &mut s, &format!("SELECT id FROM {t} WHERE {cond} ORDER BY id")).await).join(",");
+            assert_eq!(got, want, "{t}: {cond}");
+            let counted = texts(pg_rows(&db, &mut s, &format!("SELECT count(*) FROM {t} WHERE {cond}")).await);
+            assert_eq!(counted, [want.split(',').count().to_string()], "{t}: count {cond}");
+        }
+        for (having, want) in [
+            ("sum(c) * sum(c) > 0", "1,2,3"),
+            ("sum(a) * 0.000000000001 > 0", "1,2,4"),
+            ("sum(a) + 1 IS NULL", "5"),
+            ("max(c) * max(c) = 0.000000000001", "1"),
+            ("round(avg(b)) = 3 OR count(*) > 1", "3"),
+            ("sum(i)::numeric / 2 = 0.5", "1"),
+            ("coalesce(max(i), 0) < id", "4,5"),
+            ("sum(i) > 1 AND sum(c) * 2 < 1", "2"),
+        ] {
+            let got = texts(pg_rows(&db, &mut s, &format!("SELECT id FROM {t} GROUP BY id HAVING {having} ORDER BY id")).await);
+            assert_eq!(got.join(","), want, "{t}: having {having}");
+        }
+        let groups = texts(pg_rows(&db, &mut s, &format!("SELECT c * c, count(*) FROM {t} GROUP BY c * c ORDER BY 1")).await);
+        assert_eq!(
+            groups,
+            ["0.000000000000|1", "0.000000000001|1", "0.000001000000|1", "9.000000000000|1", "NULL|1"],
+            "{t}"
+        );
+    }
+    // Over a join too; a column outside the grouping is still refused.
+    let joined = "SELECT cp.id FROM cp JOIN ch ON ch.id = cp.id GROUP BY cp.id HAVING sum(ch.c) * sum(cp.c) > 0 ORDER BY 1";
+    assert_eq!(texts(pg_rows(&db, &mut s, joined).await), ["1", "2", "3"]);
+    let e = send(&db, &mut s, "SELECT i FROM cp GROUP BY i HAVING sum(b) > c").await.expect_err("c is no key");
+    assert!(e.contains("must appear in the GROUP BY clause"), "{e}");
+    drop(s);
+    drop(db);
+    crate::core::wal::remove_for(&dir.path().to_string_lossy());
+}
+
+/// An ALTER COLUMN TYPE whose rounding breaks a CHECK is refused as the
+/// violation it is (23514), a CHECK with more than nine places too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retype_judges_a_check_past_nine_places() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE ck (n numeric(20,13), CHECK (n < 0.1234567891236))").await;
+    ok(&db, &mut s, "INSERT INTO ck VALUES (0.1234567891235)").await;
+    let e = send(&db, &mut s, "ALTER TABLE ck ALTER COLUMN n TYPE NUMERIC(20,12)").await.expect_err("it rounds to 0.123456789124");
+    assert!(e.contains("23514") || e.contains("violated by some row"), "{e}");
+}
+
+/// `NUMERIC(p, s)` with more than 30 places, or more places than digits: the
+/// column keeps the declaration PostgreSQL keeps.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_declared_scale_past_the_units_is_kept() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE fine (id int PRIMARY KEY, a numeric(38,33), b numeric(5,10), c numeric(35,35))").await;
+    ok(&db, &mut s, "INSERT INTO fine VALUES (1, 1.5, 0.0000012345, 0.5), (2, -0.25, 0.00000000005, 0)").await;
+    assert_eq!(
+        texts(pg_rows(&db, &mut s, "SELECT a, b, c FROM fine ORDER BY id").await),
+        [
+            "1.500000000000000000000000000000000|0.0000012345|0.50000000000000000000000000000000000",
+            "-0.250000000000000000000000000000000|0.0000000001|0.00000000000000000000000000000000000",
+        ]
+    );
+    assert_eq!(texts(pg_rows(&db, &mut s, "SELECT id FROM fine WHERE a > 1.4 AND b = 0.0000012345").await), ["1"]);
+    ok(&db, &mut s, "UPDATE fine SET a = a * 2, b = b / 2 WHERE id = 1").await;
+    assert_eq!(
+        texts(pg_rows(&db, &mut s, "SELECT a, b FROM fine WHERE id = 1").await),
+        ["3.000000000000000000000000000000000|0.0000006173"]
+    );
+    for refused in ["(3, 100000, 0, 0)", "(3, 0, 0.00001, 0)", "(3, 0, 0, 1)"] {
+        let e = send(&db, &mut s, &format!("INSERT INTO fine VALUES {refused}")).await.unwrap_err();
+        assert!(e.contains("numeric field overflow"), "{refused}: {e}");
+    }
+    let shown = "SELECT format_type(atttypid, atttypmod) FROM pg_attribute WHERE attrelid = 'fine'::regclass AND attnum > 1 ORDER BY attnum";
+    assert_eq!(texts(pg_rows(&db, &mut s, shown).await), ["numeric(38,33)", "numeric(5,10)", "numeric(35,35)"]);
+    ok(&db, &mut s, "CREATE TABLE grown (id int PRIMARY KEY, a numeric(10,2))").await;
+    ok(&db, &mut s, "INSERT INTO grown VALUES (1, 12.34)").await;
+    ok(&db, &mut s, "ALTER TABLE grown ALTER COLUMN a TYPE numeric(38,32), ADD COLUMN b numeric(2,4) DEFAULT 0.0012").await;
+    assert_eq!(texts(pg_rows(&db, &mut s, "SELECT a, b FROM grown").await), ["12.34000000000000000000000000000000|0.0012"]);
 }
 
 /// A join meets a value past 38 digits however many zeros either side wrote

@@ -438,7 +438,7 @@ fn catalogue_answers_dump_every_partitioned_row() {
         r.rows(sql);
     }
     assert!(r.query("ALTER TABLE public.t ALTER COLUMN k ADD GENERATED ALWAYS AS IDENTITY (SEQUENCE NAME other_seq)").is_err());
-    assert!(r.query("ALTER TABLE public.t ALTER COLUMN id DROP IDENTITY").is_err(), "refused, not ignored");
+    assert!(r.query("ALTER TABLE public.t ALTER COLUMN k DROP IDENTITY").is_err(), "not an identity column");
     r.copy_in("COPY public.t (id, n, k) FROM stdin;", "1\t10\t1\n2\t20\t2\n7\t30\t3\n").expect("COPY of identity values");
     r.rows("SELECT pg_catalog.setval('public.t_id_seq', 7, true)");
     r.rows("SELECT pg_catalog.setval('public.n_seq', 30, true)");
@@ -573,6 +573,242 @@ fn real_pg_dump_round_trips_plain_and_partitioned_tables() {
     }
 }
 
+/// Functions, a procedure, a trigger, domains (one whose check calls a
+/// function), row-level security and comments.
+const ROUTINES: &[&str] = &[
+    "CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy')",
+    "CREATE FUNCTION is_mail(t text) RETURNS boolean LANGUAGE sql IMMUTABLE STRICT AS $$ SELECT t LIKE '%@%' $$",
+    "CREATE DOMAIN email AS text NOT NULL CHECK (VALUE LIKE '%@%')",
+    "CREATE DOMAIN work_mail AS text CONSTRAINT mail_shape CHECK (is_mail(VALUE))",
+    "CREATE FUNCTION add_vat(x numeric) RETURNS numeric LANGUAGE sql IMMUTABLE AS $$ SELECT x * 1.2 $$",
+    "CREATE FUNCTION feeling(m mood) RETURNS text LANGUAGE sql AS $$ SELECT m::text $$",
+    "CREATE FUNCTION touch() RETURNS trigger LANGUAGE plpgsql AS \
+     $$ BEGIN NEW.note := coalesce(NEW.note, 'it''s new'); RETURN NEW; END $$",
+    "CREATE TABLE notes (id INT PRIMARY KEY, mail email, work work_mail, state mood, note TEXT)",
+    "CREATE PROCEDURE add_note(n int) LANGUAGE sql AS $$ INSERT INTO notes (id, mail) VALUES (n, 'p@x.org') $$",
+    "CREATE TRIGGER notes_touch BEFORE INSERT ON notes FOR EACH ROW EXECUTE FUNCTION touch()",
+    "CREATE POLICY seen ON notes FOR SELECT USING (id > 0)",
+    "ALTER TABLE notes ENABLE ROW LEVEL SECURITY",
+    "ALTER TABLE notes FORCE ROW LEVEL SECURITY",
+    "COMMENT ON POLICY seen ON notes IS 'all of them'",
+    "COMMENT ON FUNCTION add_vat(numeric) IS 'with tax'",
+    "COMMENT ON TABLE notes IS 'What was said'",
+    "COMMENT ON COLUMN notes.mail IS 'Who said it'",
+    "INSERT INTO notes (id, mail, work, state) VALUES (1, 'a@x.org', NULL, 'ok'), (2, 'b@x.org', 'c@x.org', NULL)",
+    "CREATE VIEW nv WITH (security_barrier = true, security_invoker = true) AS \
+     SELECT id, note FROM notes WHERE id < 100 WITH LOCAL CHECK OPTION",
+    "ALTER VIEW nv ALTER COLUMN note SET DEFAULT 'by the view'",
+    "CREATE VIEW nc AS SELECT count(*) AS n FROM notes",
+    "CREATE FUNCTION kept() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$",
+    "CREATE TRIGGER nc_kept INSTEAD OF INSERT OR DELETE ON nc FOR EACH ROW EXECUTE FUNCTION kept()",
+    "CREATE TRIGGER notes_seen AFTER UPDATE ON notes REFERENCING NEW TABLE AS n OLD TABLE o FOR EACH STATEMENT EXECUTE FUNCTION kept()",
+];
+
+/// What the catalogues say of [`ROUTINES`]: the same before and after.
+const ROUTINE_READS: &[&str] = &[
+    "SELECT proname, prokind, provolatile, proisstrict, pg_get_function_arguments(oid) FROM pg_proc \
+     WHERE pronamespace = (SELECT oid FROM pg_namespace WHERE nspname = 'public') ORDER BY proname",
+    "SELECT tgname, pg_get_triggerdef(oid) FROM pg_trigger WHERE NOT tgisinternal ORDER BY tgname",
+    "SELECT typname, typtype, typnotnull FROM pg_type WHERE typname IN ('mood', 'email', 'work_mail') ORDER BY typname",
+    "SELECT attname, format_type(atttypid, atttypmod) FROM pg_attribute WHERE attrelid = 'notes'::regclass AND attnum > 0 ORDER BY attnum",
+    "SELECT obj_description('notes'::regclass), col_description('notes'::regclass, 2)",
+    "SELECT obj_description(oid, 'pg_proc') FROM pg_proc WHERE proname = 'add_vat'",
+    "SELECT relrowsecurity, relforcerowsecurity FROM pg_class WHERE relname = 'notes'",
+    "SELECT polname, polcmd, polpermissive, polqual FROM pg_policy ORDER BY polname",
+    "SELECT obj_description(oid, 'pg_policy') FROM pg_policy WHERE polname = 'seen'",
+    // The check's own text: a dump that wraps it adds a pair of parentheses
+    // at each round.
+    "SELECT conname, pg_get_constraintdef(oid) FROM pg_constraint WHERE conname = 'email_check'",
+    "SELECT * FROM notes ORDER BY id",
+    "SELECT relname, reloptions FROM pg_class WHERE relname IN ('nv', 'nc') ORDER BY relname",
+    "SELECT adnum, pg_get_expr(adbin, adrelid) FROM pg_attrdef WHERE adrelid = 'nv'::regclass",
+    "SELECT table_name, check_option, is_updatable, is_insertable_into, is_trigger_deletable FROM information_schema.views \
+     WHERE table_name IN ('nv', 'nc') ORDER BY table_name",
+];
+
+/// A dump carries the functions, the procedure, the trigger, the domains, the
+/// row-level security (lost, the restored table showed every row to
+/// everyone) and the comments, and they work after a restore. Catches: any of `pg_dump`'s
+/// queries for them answered with no rows, which leaves them out with exit
+/// status 0 and nothing said.
+#[test]
+fn real_pg_dump_round_trips_routines_triggers_domains_and_comments() {
+    let Some(bin) = pg_bin() else {
+        eprintln!("skipped: no pg_dump, pg_restore and psql on PATH or in RDB_PG_BIN");
+        return;
+    };
+    let (_server, port, cleanup) = start("pg_dump_routines");
+    let mut pg = Pg::connect(port, "postgres");
+    for sql in ROUTINES {
+        pg.query(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    let source: Vec<Rows> = ROUTINE_READS.iter().map(|sql| pg.rows(sql)).collect();
+    let tool = |name: &str| {
+        let mut c = Command::new(bin.join(name));
+        c.args(["-h", "127.0.0.1", "-p", &port.to_string(), "-U", "rasterized", "-w"]).env("PGCONNECT_TIMEOUT", "30");
+        c
+    };
+    let plain = cleanup.0.join("routines.sql");
+    let custom = cleanup.0.join("routines.custom");
+    for (format, file) in [("-Fp", &plain), ("-Fc", &custom)] {
+        let mut c = tool("pg_dump");
+        c.args([format, "--no-owner", "-d", "postgres", "-f"]).arg(file);
+        run(c, Duration::from_secs(300)).unwrap_or_else(|e| panic!("pg_dump {format}: {e}"));
+    }
+    let text = std::fs::read_to_string(&plain).unwrap();
+    let at = |needle: &str| text.find(needle).unwrap_or_else(|| panic!("the dump lacks `{needle}`:\n{text}"));
+    at("CREATE FUNCTION public.add_vat(x numeric) RETURNS numeric");
+    at("CREATE FUNCTION public.feeling(m public.mood) RETURNS text");
+    at("CREATE FUNCTION public.touch() RETURNS trigger");
+    at("CREATE PROCEDURE public.add_note(IN n integer)");
+    at("CREATE DOMAIN public.email AS text NOT NULL");
+    at("CREATE TRIGGER notes_touch BEFORE INSERT ON public.notes FOR EACH ROW EXECUTE FUNCTION public.touch();");
+    at("COMMENT ON FUNCTION public.add_vat(x numeric) IS 'with tax';");
+    at("COMMENT ON COLUMN public.notes.mail IS 'Who said it';");
+    at("CREATE POLICY seen ON public.notes FOR SELECT USING (id > 0);");
+    at("ALTER TABLE public.notes ENABLE ROW LEVEL SECURITY;");
+    at("ALTER TABLE ONLY public.notes FORCE ROW LEVEL SECURITY;");
+    at("WITH LOCAL CHECK OPTION;");
+    at("CREATE TRIGGER nc_kept INSTEAD OF INSERT OR DELETE ON public.nc FOR EACH ROW EXECUTE FUNCTION public.kept();");
+    at(
+        "CREATE TRIGGER notes_seen AFTER UPDATE ON public.notes REFERENCING OLD TABLE AS o NEW TABLE AS n \
+         FOR EACH STATEMENT EXECUTE FUNCTION public.kept();",
+    );
+    // Found by PostgreSQL only by its schema, as a dump empties `search_path`.
+    at("CHECK (public.is_mail(VALUE))");
+    // The function its check calls comes first, or the restore stops there.
+    assert!(at("CREATE FUNCTION public.is_mail(") < at("CREATE DOMAIN public.work_mail"), "{text}");
+    assert!(!text.contains("__domain_") && !text.contains("__enum_"), "an internal check is in the dump:\n{text}");
+
+    for (database, restore) in [("routines_plain", "plain"), ("routines_custom", "custom")] {
+        pg.rows(&format!("CREATE DATABASE {database}"));
+        let mut c = if restore == "plain" {
+            let mut c = tool("psql");
+            c.args(["-X", "-q", "-v", "ON_ERROR_STOP=1", "-d", database, "-f"]).arg(&plain);
+            c
+        } else {
+            let mut c = tool("pg_restore");
+            c.args(["--no-owner", "--exit-on-error", "-d", database]).arg(&custom);
+            c
+        };
+        c.env("PGOPTIONS", "");
+        run(c, Duration::from_secs(300)).unwrap_or_else(|e| panic!("restore {restore}: {e}"));
+        let mut r = Pg::connect(port, database);
+        for (sql, want) in ROUTINE_READS.iter().zip(&source) {
+            assert_eq!(&r.rows(sql), want, "{restore}: {sql}");
+        }
+        assert_eq!(cell(&r.rows("SELECT add_vat(10) = 12"), 0, 0), "t", "{restore}");
+        assert_eq!(cell(&r.rows("INSERT INTO notes (id, mail) VALUES (3, 'd@x.org') RETURNING note"), 0, 0), "it's new");
+        assert!(r.query("INSERT INTO notes (id, mail) VALUES (4, 'nobody')").is_err(), "{restore}: the domain's check");
+        r.rows("CALL add_note(5)");
+        assert_eq!(cell(&r.rows("SELECT count(*) FROM notes"), 0, 0), "4", "{restore}");
+    }
+}
+
+/// A column-only table with keys, `ck`, and a row table made alike, `hk`: each
+/// referenced by another.
+#[cfg(feature = "columnar")]
+const KEYED: &[&str] = &[
+    "CREATE TABLE {t} (a INT PRIMARY KEY, b TEXT, c INT NOT NULL, g INT GENERATED ALWAYS AS (c + 1) STORED, \
+     UNIQUE NULLS NOT DISTINCT (b, c))",
+    "CREATE UNIQUE INDEX {t}_u ON {t} (c)",
+    "CREATE TABLE {t}c (a INT REFERENCES {t} (a) ON DELETE CASCADE)",
+    "INSERT INTO {t} (a, b, c) SELECT i, CASE WHEN i % 5 > 0 THEN 'b' || i END, i FROM generate_series(1, 200) i",
+    "INSERT INTO {t}c VALUES (1), (2)",
+];
+
+/// A column-only table with keys is dumped and restored as one, and `psql`
+/// describes it as it does a row table.
+#[cfg(feature = "columnar")]
+#[test]
+fn real_pg_dump_round_trips_a_column_only_table_with_keys() {
+    let Some(bin) = pg_bin() else {
+        eprintln!("skipped: no pg_dump, pg_restore and psql on PATH or in RDB_PG_BIN");
+        return;
+    };
+    let (_server, port, cleanup) = start("pg_dump_keyed");
+    let mut pg = Pg::connect(port, "postgres");
+    for t in ["ck", "hk"] {
+        for (at, sql) in KEYED.iter().enumerate() {
+            let using = if t == "ck" && at == 0 { " USING column_only" } else { "" };
+            let sql = format!("{}{using}", sql.replace("{t}", t));
+            pg.query(&sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        }
+    }
+    let tool = |name: &str| {
+        let mut c = Command::new(bin.join(name));
+        c.args(["-h", "127.0.0.1", "-p", &port.to_string(), "-U", "rasterized", "-w"]).env("PGCONNECT_TIMEOUT", "30");
+        c
+    };
+    let described = |database: &str, t: &str| {
+        let mut c = tool("psql");
+        c.args(["-X", "-d", database, "-c", &format!("\\d {t}")]);
+        let out = c.output().expect("psql");
+        assert!(out.status.success(), "\\d {t}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).to_string()
+    };
+    let shown = described("postgres", "ck");
+    assert_eq!(shown, described("postgres", "hk").replace("hk", "ck"));
+    for part in [
+        "    \"ck_pkey\" PRIMARY KEY, btree (a)\n",
+        "    \"ck_b_c_key\" UNIQUE CONSTRAINT, btree (b, c) NULLS NOT DISTINCT\n",
+        "    \"ck_u\" UNIQUE, btree (c)\n",
+        "    TABLE \"ckc\" CONSTRAINT \"ckc_a_fkey\" FOREIGN KEY (a) REFERENCES ck(a) ON DELETE CASCADE\n",
+    ] {
+        assert!(shown.contains(part), "{part} is not in\n{shown}");
+    }
+
+    let plain = cleanup.0.join("keyed.sql");
+    let custom = cleanup.0.join("keyed.custom");
+    for (format, file) in [("-Fp", &plain), ("-Fc", &custom)] {
+        let mut c = tool("pg_dump");
+        c.args([format, "--no-owner", "-d", "postgres", "-f"]).arg(file);
+        run(c, Duration::from_secs(300)).unwrap_or_else(|e| panic!("pg_dump {format}: {e}"));
+    }
+    let text = std::fs::read_to_string(&plain).unwrap();
+    for part in [
+        "SET default_table_access_method = column_only;",
+        "ADD CONSTRAINT ck_pkey PRIMARY KEY (a);",
+        "ADD CONSTRAINT ck_b_c_key UNIQUE NULLS NOT DISTINCT (b, c);",
+        "CREATE UNIQUE INDEX ck_u ON public.ck USING btree (c);",
+        "ADD CONSTRAINT ckc_a_fkey FOREIGN KEY (a) REFERENCES public.ck(a) ON DELETE CASCADE;",
+    ] {
+        assert!(text.contains(part), "the dump lacks `{part}`:\n{text}");
+    }
+    let all = "SELECT a, b, c, g FROM ck ORDER BY a";
+    let want = pg.rows(all);
+    assert_eq!(want.len(), 200);
+    for (database, restore) in [("keyed_plain", "plain"), ("keyed_custom", "custom")] {
+        pg.rows(&format!("CREATE DATABASE {database}"));
+        let mut c = if restore == "plain" {
+            let mut c = tool("psql");
+            c.args(["-X", "-q", "-v", "ON_ERROR_STOP=1", "-d", database, "-f"]).arg(&plain);
+            c
+        } else {
+            let mut c = tool("pg_restore");
+            c.args(["--no-owner", "--exit-on-error", "-d", database]).arg(&custom);
+            c
+        };
+        c.env("PGOPTIONS", "");
+        run(c, Duration::from_secs(300)).unwrap_or_else(|e| panic!("restore {restore}: {e}"));
+        let mut r = Pg::connect(port, database);
+        assert_eq!(r.rows(all), want, "{restore}");
+        assert_eq!(cell(&r.rows("SELECT amname FROM pg_class c JOIN pg_am a ON a.oid = c.relam WHERE relname = 'ck'"), 0, 0), "column_only");
+        assert_eq!(described(database, "ck"), shown, "{restore}");
+        for sql in [
+            "INSERT INTO ck (a, b, c) VALUES (7, 'n', 1000)",
+            "INSERT INTO ck (a, b, c) VALUES (1000, 'n', 7)",
+            "INSERT INTO ck (a, b, c) VALUES (1000, NULL, 5)",
+        ] {
+            let e = r.query(sql).expect_err(sql);
+            assert!(e.contains("duplicate key"), "{restore}: {sql}: {e}");
+        }
+        assert!(r.query("INSERT INTO ckc VALUES (1000)").expect_err("no parent").contains("foreign key"), "{restore}");
+        r.rows("DELETE FROM ck WHERE a = 1");
+        assert_eq!(cell(&r.rows("SELECT count(*) FROM ckc"), 0, 0), "1", "{restore}: cascaded");
+    }
+}
+
 /// The `pms` layout: composite keys on and onto hash-partitioned tables.
 const PMS: &[&str] = &[
     "CREATE TABLE \"case\" (domain_id BIGINT NOT NULL, id BIGINT NOT NULL, PRIMARY KEY (domain_id, id))",
@@ -682,5 +918,52 @@ fn real_pg_dump_round_trips_composite_keys_on_partitioned_tables() {
         }
         r.rows("DELETE FROM step WHERE domain_id = -3");
         assert_eq!(cell(&r.rows("SELECT count(*) FROM field"), 0, 0), "2", "{restore}: cascaded");
+    }
+}
+
+/// `pg_restore -j` starts what the dump's dependencies allow: a partition's
+/// index is attached once both keys are made, a foreign key is added once
+/// the key it refers to is, and the parent's key may be added at the same
+/// moment as a partition's own. Catches: `relation "pr_pk" does not exist`
+/// and `multiple primary keys for table "pr1" are not allowed`.
+#[test]
+fn a_parallel_restore_keeps_every_key() {
+    let Some(bin) = pg_bin() else {
+        eprintln!("skipped: no pg_dump, pg_restore and psql on PATH or in RDB_PG_BIN");
+        return;
+    };
+    let (_server, port, cleanup) = start("pg_dump_parallel");
+    let mut pg = Pg::connect(port, "postgres");
+    pg.rows("CREATE TABLE pr (id INT, k INT NOT NULL, t TEXT, CONSTRAINT pr_pk PRIMARY KEY (id, k)) PARTITION BY RANGE (k)");
+    for i in 1..=6 {
+        pg.rows(&format!("CREATE TABLE pr{i} PARTITION OF pr FOR VALUES FROM ({}) TO ({})", i * 10, i * 10 + 10));
+        pg.rows(&format!("CREATE TABLE up{i} (id INT PRIMARY KEY, t TEXT)"));
+        pg.rows(&format!("INSERT INTO up{i} SELECT g, 't' || g FROM generate_series(1, 2000) g"));
+        pg.rows(&format!("CREATE TABLE down{i} (id INT PRIMARY KEY, up INT REFERENCES up{i}, k INT, FOREIGN KEY (up, k) REFERENCES pr)"));
+    }
+    pg.rows("INSERT INTO pr SELECT g, 10 + g % 60, 't' || g FROM generate_series(1, 600) g");
+    pg.rows("INSERT INTO down3 SELECT g, g, 10 + g % 60 FROM generate_series(1, 600) g");
+    let tool = |name: &str| {
+        let mut c = Command::new(bin.join(name));
+        c.args(["-h", "127.0.0.1", "-p", &port.to_string(), "-U", "rasterized", "-w"]).env("PGCONNECT_TIMEOUT", "30");
+        c
+    };
+    let custom = cleanup.0.join("parallel.custom");
+    let mut c = tool("pg_dump");
+    c.args(["-Fc", "--no-owner", "-d", "postgres", "-f"]).arg(&custom);
+    run(c, Duration::from_secs(300)).unwrap_or_else(|e| panic!("pg_dump: {e}"));
+    let keys = "SELECT conrelid::regclass::text, conname, pg_get_constraintdef(oid) FROM pg_constraint \
+                WHERE contype IN ('p', 'f') ORDER BY 1, 2, 3";
+    let want = pg.rows(keys);
+    assert_eq!(want.len(), 7 + 12 + 12, "{want:?}");
+    for round in 0..3 {
+        pg.rows(&format!("CREATE DATABASE parallel{round}"));
+        let mut c = tool("pg_restore");
+        c.args(["--no-owner", "--exit-on-error", "-j", "4", "-d", &format!("parallel{round}")]).arg(&custom);
+        run(c, Duration::from_secs(300)).unwrap_or_else(|e| panic!("restore {round}: {e}"));
+        let mut r = Pg::connect(port, &format!("parallel{round}"));
+        assert_eq!(r.rows(keys), want, "{round}");
+        assert_eq!(cell(&r.rows("SELECT count(*) FROM pr"), 0, 0), "600");
+        assert_eq!(cell(&r.rows("SELECT count(*) FROM down3"), 0, 0), "600");
     }
 }

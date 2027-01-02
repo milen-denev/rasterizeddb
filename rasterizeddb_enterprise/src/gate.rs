@@ -30,7 +30,6 @@
 
 use std::borrow::Cow;
 
-use rasterizeddb_core::core::rql::lexer_s1::strip_sql_comments;
 use rasterizeddb_core::core::sql_scan;
 
 /// A feature a plan can switch: its name, its bit, and what it covers.
@@ -268,11 +267,10 @@ fn kv_words(stmt: &str) -> Option<Vec<String>> {
 
 /// What the engine may make of `stmt`: its text with strings in their standard
 /// form and without comments, by the engine's own functions. More than one
-/// text where a nested comment is not closed: the parser ends it at its first
-/// `*/` (`lexer_s1::strip_sql_comments`, as pgwire's splitter does:
-/// `sql_scan::CommentEnds`), and to `sql_scan::block_comment_end` it goes to
-/// the end of the text, so `/* /* */ CREATE DATABASE x` is a statement to one
-/// and nothing to the other. Strings are made standard past
+/// text where a nested comment is left open: the engine refuses it, and until
+/// then one reader may end a comment at the first `*/` and another count them
+/// (`sql_scan::block_comment_end`), so `/* /* */ CREATE DATABASE x` is a
+/// statement to one and nothing to the other. Strings are made standard past
 /// nested comments too, so what only the parser takes for code is without
 /// that until the engine reads its own text again, which pgwire does and
 /// the native protocol does not: both are here. A statement is refused when
@@ -295,7 +293,7 @@ pub fn readings(stmt: &str) -> Vec<Cow<'_, str>> {
     if !text.contains("--") && !text.contains("/*") {
         return vec![text];
     }
-    let readers: [fn(&str) -> String; 2] = [strip_sql_comments, without_nested_comments];
+    let readers: [fn(&str) -> String; 2] = [to_the_first_end, without_nested_comments];
     let mut out: Vec<Cow<'_, str>> = Vec::new();
     for without_comments in readers {
         let mut read = without_comments(&text);
@@ -314,6 +312,36 @@ pub fn readings(stmt: &str) -> Vec<Cow<'_, str>> {
             read = again;
         }
     }
+    out
+}
+
+/// `text` without its comments, a block comment read to the first `*/`.
+fn to_the_first_end(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let (mut i, mut copied) = (0, 0);
+    while i < bytes.len() {
+        let end = match (bytes[i], bytes.get(i + 1)) {
+            (b'-', Some(b'-')) => sql_scan::line_comment_end(bytes, i),
+            (b'/', Some(b'*')) => bytes[i + 2..].windows(2).position(|w| w == b"*/").map_or(bytes.len(), |p| i + p + 4),
+            // A standard string: `readings` has rewritten the others.
+            (q @ (b'\'' | b'"'), _) => {
+                i = bytes[i + 1..].iter().position(|b| *b == q).map_or(bytes.len(), |p| i + p + 2);
+                continue;
+            }
+            _ => {
+                i += 1;
+                continue;
+            }
+        };
+        out.push_str(&text[copied..i]);
+        if bytes[i] == b'/' {
+            out.push(' ');
+        }
+        i = end;
+        copied = end;
+    }
+    out.push_str(&text[copied..]);
     out
 }
 
@@ -403,7 +431,7 @@ impl<'a> Iterator for Words<'a> {
             let c = s[self.i];
             match c {
                 b'-' if s.get(self.i + 1) == Some(&b'-') => {
-                    while self.i < s.len() && s[self.i] != b'\n' {
+                    while self.i < s.len() && !matches!(s[self.i], b'\n' | b'\r') {
                         self.i += 1;
                     }
                 }
@@ -678,9 +706,9 @@ mod tests {
     /// engine finds in a statement is hidden from the gate.
     #[test]
     fn gate_readings_hold_what_the_parser_reads() {
-        for stmt in ["SELECT 1", "/* /* */ SELECT 1 */ + 2", "SELECT 'a--b', \"/*\" -- c", "KV SET a E'\\'/*' /* x */", "/* open"] {
+        for stmt in ["SELECT 1", "/* /* */ SELECT 1 */ + 2", "SELECT 'a--b', \"/*\" -- c", "KV SET a E'\\'/*' /* x */"] {
             let text = sql_scan::normalize_string_literals(stmt).unwrap();
-            assert_eq!(readings(stmt)[0], strip_sql_comments(&text), "{stmt}");
+            assert_eq!(readings(stmt)[0], rasterizeddb_core::core::rql::lexer_s1::strip_sql_comments(&text), "{stmt}");
         }
         assert_eq!(readings("/* a */ SELECT 1").len(), 1, "one text where both readers agree");
     }

@@ -8,10 +8,13 @@
 //!
 //! - `GET /livez`: `200 ok` while the process can answer at all. A liveness
 //!   probe that restarts the process on failure should use this one only.
-//! - `GET /readyz`: `200` when this node can take writes: every database's
-//!   log is unpoisoned and, under strict replication, enough peers are
-//!   streaming. Otherwise `503` with one line per reason. A load balancer
-//!   sending writes here should use this one.
+//! - `GET /readyz`: `200` when this node can take writes: it has started and
+//!   was not told to stop, every database's log is unpoisoned and, under
+//!   strict replication, enough peers are streaming. Otherwise `503` with one
+//!   line per reason. A load balancer sending writes here should use this one.
+//!   The port opens before the databases do, so a start is seen from outside
+//!   (`starting: ...`), and answers to the end of a stop (`stopping: ...`);
+//!   in a handover it is left to the new process, whose socket it then is.
 //! - `GET /metrics`: Prometheus text format. Counts and states only: never a
 //!   statement, a value or a name a client chose other than a database's.
 //!
@@ -22,24 +25,94 @@
 use std::fmt::Write as _;
 use std::net::SocketAddr;
 use rclite::Arc;
+use std::sync::{Arc as StdArc, OnceLock};
 use std::time::Instant;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::core::database::catalog::DatabaseCatalog;
 
-/// Starts the listener. An error only when the address cannot be bound, which
+/// The endpoints of a server that may still be starting ([`open`]).
+#[derive(Clone)]
+pub struct Ops(StdArc<OnceLock<Served>>);
+
+struct Served {
+    catalog: Arc<DatabaseCatalog>,
+    /// Not ready before the SQL listeners accept
+    /// (`crate::handover::listener_ready`).
+    with_listeners: bool,
+}
+
+impl Ops {
+    /// The databases are open: from here on the answers are about them, and
+    /// `/readyz` is 200 once every SQL listener accepts.
+    pub fn serves(&self, catalog: Arc<DatabaseCatalog>) {
+        let _ = self.0.set(Served { catalog, with_listeners: true });
+    }
+
+    /// Why `/readyz` is not 200; empty when it is.
+    fn problems(&self, started: Instant) -> Vec<String> {
+        // From the stop signal on, `--stop-delay-secs` included.
+        if crate::shutdown::leaving() {
+            return vec!["stopping: this server was told to stop".to_string()];
+        }
+        let secs = started.elapsed().as_secs();
+        match self.0.get() {
+            None => {
+                let begun = crate::core::database::OPENS_BEGUN.load(std::sync::atomic::Ordering::Relaxed);
+                vec![format!("starting: opening the databases, {begun} begun so far, {secs} s")]
+            }
+            Some(served) if served.with_listeners && !crate::handover::serves() => {
+                vec![format!("starting: the databases are open, the listeners are not yet, {secs} s")]
+            }
+            Some(served) => readiness(&served.catalog),
+        }
+    }
+
+    fn metrics(&self, started: Instant) -> String {
+        match self.0.get() {
+            Some(served) => metrics(&served.catalog, started),
+            None => "# HELP rdb_up 1 while the server answers\n# TYPE rdb_up gauge\nrdb_up 0\n".to_string(),
+        }
+    }
+}
+
+/// Starts the listener for databases that are open.
+pub async fn spawn(addr: SocketAddr, catalog: Arc<DatabaseCatalog>) -> std::io::Result<()> {
+    let ops = open(addr).await?;
+    let _ = ops.0.set(Served { catalog, with_listeners: false });
+    Ok(())
+}
+
+/// Resolves when a new process takes this one's place and its socket: a
+/// probe made from then on waits for that one.
+async fn left_to_the_next() {
+    crate::shutdown::stopping().await;
+    if !crate::handover::handing_over() {
+        std::future::pending::<()>().await;
+    }
+}
+
+/// Starts the listener before there is anything to serve: not ready until
+/// [`Ops::serves`]. An error only when the address cannot be bound, which
 /// the caller reports at start-up rather than running without the probes it
 /// was asked for.
-pub async fn spawn(addr: SocketAddr, catalog: Arc<DatabaseCatalog>) -> std::io::Result<()> {
-    let listener = tokio::net::TcpListener::bind(addr).await?;
+pub async fn open(addr: SocketAddr) -> std::io::Result<Ops> {
+    let listener = rastcp::bind::tcp(&addr.to_string()).await?;
     let started = Instant::now();
+    let ops = Ops(StdArc::new(OnceLock::new()));
+    let answers = ops.clone();
     tokio::spawn(async move {
         loop {
-            let Ok((mut socket, _)) = listener.accept().await else {
+            let accepted = tokio::select! {
+                biased;
+                _ = left_to_the_next() => return,
+                a = listener.accept() => a,
+            };
+            let Ok((mut socket, _)) = accepted else {
                 continue;
             };
-            let catalog = catalog.clone();
+            let answers = answers.clone();
             tokio::spawn(async move {
                 // One request per connection, bounded in size and time: a
                 // probe never needs more, and a slow client cannot hold a task.
@@ -60,14 +133,14 @@ pub async fn spawn(addr: SocketAddr, catalog: Arc<DatabaseCatalog>) -> std::io::
                 let (status, content_type, body) = match path.split('?').next().unwrap_or("") {
                     "/livez" | "/healthz" => ("200 OK", "text/plain", "ok\n".to_string()),
                     "/readyz" => {
-                        let problems = readiness(&catalog);
+                        let problems = answers.problems(started);
                         if problems.is_empty() {
                             ("200 OK", "text/plain", "ready\n".to_string())
                         } else {
                             ("503 Service Unavailable", "text/plain", problems.join("\n") + "\n")
                         }
                     }
-                    "/metrics" => ("200 OK", "text/plain; version=0.0.4", metrics(&catalog, started)),
+                    "/metrics" => ("200 OK", "text/plain; version=0.0.4", answers.metrics(started)),
                     _ => ("404 Not Found", "text/plain", "not found\n".to_string()),
                 };
                 let head = format!(
@@ -81,12 +154,15 @@ pub async fn spawn(addr: SocketAddr, catalog: Arc<DatabaseCatalog>) -> std::io::
             });
         }
     });
-    Ok(())
+    Ok(ops)
 }
 
 /// Why this node should not be sent writes; empty when it should.
 pub fn readiness(catalog: &DatabaseCatalog) -> Vec<String> {
     let mut problems = Vec::new();
+    if crate::shutdown::leaving() {
+        problems.push("stopping: this server was told to stop".to_string());
+    }
     if crate::core::write_floor::disk_is_low() {
         let refusal = crate::core::write_floor::refusal();
         problems.push(refusal.trim_start_matches("53100: ").to_string());
@@ -315,6 +391,13 @@ fn metrics(catalog: &DatabaseCatalog, started: Instant) -> String {
         let _ = writeln!(out, "rdb_raft_snapshot_index {}", st.snapshot_index);
         family(&mut out, "rdb_raft_halted", "gauge", "1 when this node's replica halted");
         let _ = writeln!(out, "rdb_raft_halted {}", st.halted.is_some() as u8);
+        family(&mut out, "rdb_raft_lease_ms", "gauge", "what is left of this leader's read lease (0: none, reads ask a quorum)");
+        let _ = writeln!(out, "rdb_raft_lease_ms {}", st.lease_ms.unwrap_or(0));
+        let relaxed = std::sync::atomic::Ordering::Relaxed;
+        family(&mut out, "rdb_raft_lease_reads_total", "counter", "reads served under the lease, asking nobody");
+        let _ = writeln!(out, "rdb_raft_lease_reads_total {}", crate::core::shard::raft_apply::LEASE_READS.load(relaxed));
+        family(&mut out, "rdb_raft_quorum_reads_total", "counter", "reads that asked the group for a read point (ReadIndex)");
+        let _ = writeln!(out, "rdb_raft_quorum_reads_total {}", crate::core::shard::raft_apply::QUORUM_READS.load(relaxed));
     }
     if !crate::profiles::active().is_empty() {
         advisory_samples(&mut out, crate::profiles::advisories());
@@ -326,6 +409,37 @@ fn metrics(catalog: &DatabaseCatalog, started: Instant) -> String {
         let _ = writeln!(out, "rdb_memory_resident_bytes {rss}");
         family(&mut out, "rdb_memory_guard_cancels_total", "counter", "statements the memory guard ended");
         let _ = writeln!(out, "rdb_memory_guard_cancels_total {ended}");
+    }
+    if crate::core::js::built() {
+        let js = crate::core::js::worker_stats();
+        family(&mut out, "rdb_js_workers", "gauge", "worker processes of JavaScript functions there are now");
+        let _ = writeln!(out, "rdb_js_workers {}", js.workers);
+        family(&mut out, "rdb_js_calls_total", "counter", "calls of JavaScript functions");
+        let _ = writeln!(out, "rdb_js_calls_total {}", crate::core::js::CALLS.load(std::sync::atomic::Ordering::Relaxed));
+        family(&mut out, "rdb_js_workers_ended_total", "counter", "JavaScript worker processes ended during a call, by why");
+        for (why, ended) in [
+            ("time", js.ended_time),
+            ("statement", js.ended_statement),
+            ("memory", js.ended_memory),
+            ("crash", js.ended_crash),
+        ] {
+            let _ = writeln!(out, "rdb_js_workers_ended_total{{why=\"{why}\"}} {ended}");
+        }
+    }
+    let quotas = crate::core::tenant_quota::usage();
+    if !quotas.is_empty() {
+        family(&mut out, "rdb_database_quota_bytes", "gauge", "the database's storage limit");
+        for q in &quotas {
+            let _ = writeln!(out, "rdb_database_quota_bytes{{database=\"{}\"}} {}", label(&q.database), q.limit);
+        }
+        family(&mut out, "rdb_database_quota_used_bytes", "gauge", "what the limited database holds, less what VACUUM freed for new rows");
+        for q in &quotas {
+            let _ = writeln!(out, "rdb_database_quota_used_bytes{{database=\"{}\"}} {}", label(&q.database), q.used);
+        }
+        family(&mut out, "rdb_database_quota_refusals_total", "counter", "writes refused because the database is over its limit");
+        for q in &quotas {
+            let _ = writeln!(out, "rdb_database_quota_refusals_total{{database=\"{}\"}} {}", label(&q.database), q.refusals);
+        }
     }
     if let Some((floor, free, refused)) = crate::core::write_floor::stats() {
         family(&mut out, "rdb_write_floor_bytes", "gauge", "--write-min-free: writes stop below this much free space");
@@ -445,6 +559,37 @@ mod tests {
         let m = get("/metrics").await;
         assert!(m.starts_with("HTTP/1.1 200") && m.contains("rdb_up 1"), "{m}");
         assert!(get("/nope").await.starts_with("HTTP/1.1 404"));
+    }
+
+    /// The port answers before the databases are open: alive, not ready, and
+    /// why; still not ready once they are, until the listeners accept, which
+    /// no listener of a test process ever says.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_starting_server_is_alive_and_not_ready() {
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = probe.local_addr().unwrap();
+        drop(probe);
+        let ops = open(addr).await.unwrap();
+        let get = |path: &'static str| async move {
+            let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+            s.write_all(format!("GET {path} HTTP/1.1\r\nHost: x\r\n\r\n").as_bytes()).await.unwrap();
+            let mut out = String::new();
+            s.read_to_string(&mut out).await.unwrap();
+            out
+        };
+        assert!(get("/livez").await.starts_with("HTTP/1.1 200"));
+        let ready = get("/readyz").await;
+        assert!(ready.starts_with("HTTP/1.1 503") && ready.contains("starting: opening the databases"), "{ready}");
+        assert_eq!(ready.split("\r\n\r\n").nth(1).unwrap().lines().count(), 1, "{ready}");
+        let m = get("/metrics").await;
+        assert!(m.starts_with("HTTP/1.1 200") && m.contains("\nrdb_up 0\n"), "{m}");
+
+        let dir = tempfile::tempdir().unwrap();
+        let catalog = DatabaseCatalog::open(Some(&dir.path().to_string_lossy()), "postgres").await.unwrap();
+        ops.serves(catalog);
+        let ready = get("/readyz").await;
+        assert!(ready.starts_with("HTTP/1.1 503") && ready.contains("listeners are not yet"), "{ready}");
+        assert!(get("/metrics").await.contains("\nrdb_up 1\n"));
     }
 
     #[test]

@@ -20,6 +20,9 @@ pub(crate) struct Session {
 
 pub(crate) fn session(db: &Arc<Database>) -> Session {
     let catalog = DatabaseCatalog::single(db.clone());
+    // Its superuser administers the server, as of a catalogue that was
+    // opened: refused otherwise once another test has opened one.
+    crate::core::policy_hooks::set_operator_database(&db.name);
     let auth = AuthConfig {
         method: crate::auth::AuthMethod::Trust,
         ..AuthConfig::default()
@@ -45,32 +48,34 @@ pub(crate) fn session(db: &Arc<Database>) -> Session {
 }
 
 /// Runs one statement and reads its reply up to `CommandComplete` or an
-/// error: `Ok(rows)` or `Err(message)`.
+/// error: `Ok(rows)` or `Err(message)`. Read while the statement runs, as a
+/// client does: an answer longer than the pipe holds waited for ever for
+/// someone to read it.
 pub(crate) async fn send(db: &Arc<Database>, s: &mut Session, sql: &str) -> Result<usize, String> {
-    Box::pin(execute_recorded(
-        db,
-        &mut s.state,
-        &mut s.server,
-        sql,
-        &[],
-        false,
-        None,
-    ))
-    .await
-    .unwrap_or_else(|e| panic!("{sql}: {e}"));
-    let mut rows = 0;
-    loop {
-        let kind = s.client.read_u8().await.unwrap();
-        let len = s.client.read_i32().await.unwrap() as usize;
-        let mut body = vec![0u8; len - 4];
-        s.client.read_exact(&mut body).await.unwrap();
-        match kind {
-            b'D' => rows += 1,
-            b'C' => return Ok(rows),
-            b'E' => return Err(String::from_utf8_lossy(&body).to_string()),
-            _ => {}
+    let Session { state, server, client } = s;
+    // Its `now()`, as the message loop stamps each statement.
+    state.message_us = crate::core::statement_clock::wall_us();
+    let run = async {
+        Box::pin(execute_recorded(db, state, server, sql, &[], false, None))
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+    };
+    let read = async {
+        let mut rows = 0;
+        loop {
+            let kind = client.read_u8().await.unwrap();
+            let len = client.read_i32().await.unwrap() as usize;
+            let mut body = vec![0u8; len - 4];
+            client.read_exact(&mut body).await.unwrap();
+            match kind {
+                b'D' => rows += 1,
+                b'C' => return Ok(rows),
+                b'E' => return Err(String::from_utf8_lossy(&body).to_string()),
+                _ => {}
+            }
         }
-    }
+    };
+    tokio::join!(run, read).1
 }
 
 pub(crate) async fn ok(db: &Arc<Database>, s: &mut Session, sql: &str) -> usize {

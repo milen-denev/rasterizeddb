@@ -1,8 +1,9 @@
 //! A partitioned table's `SERIAL` high-water marks (docs/partitioning.md
 //! §10, §3.5): reserved durably in `__pt_<uid>_seq.db`, in steps, as row ids
 //! are, so the first `SERIAL` insert after a restart resumes from the file
-//! and opens or scans no partition. A plain table still seeds its counter
-//! from the column's maximum, once per process (`rql::sequence`).
+//! and opens or scans no partition. A plain table seeds its counter once per
+//! process from the column's maximum and a record of its own, written ahead
+//! in the same way (`row::table::serials`).
 //!
 //! The counters themselves stay `rql::sequence`'s, in memory, keyed by
 //! database and sequence name; this keeps, per sequence the table's defaults
@@ -41,6 +42,15 @@
 //! ([`SerialSource::resume`]); it used to leave it, and drew values it
 //! already held.
 //!
+//! A member of a Raft group that follows takes no value and scans nothing. The
+//! ids that come to it raise its counters, and are reserved ahead as its own
+//! would be, under an entry that is only of what it has *seen*
+//! ([`SerialSource::see`]): the first value taken here is past it, and past
+//! the partitions' maximum too, which is still read once. Without the entry,
+//! the ids of rows deleted before a restart were given again by a member that
+//! had never led. In the file its name has [`SEEN`] before it, which no
+//! sequence's has: 1.2.9 forgets it at its open, as one nothing reads.
+//!
 //! An explicit value written into a `SERIAL` column does not move the
 //! counter, as in PostgreSQL: a later default can repeat it.
 //!
@@ -58,6 +68,7 @@ use std::io;
 use std::sync::Arc as StdArc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use crate::core::mvcc::TxId;
 use crate::core::storage_providers::backend::DbStorageProvider;
 use crate::core::storage_providers::traits::StorageIO;
 
@@ -65,6 +76,9 @@ use crate::core::storage_providers::traits::StorageIO;
 pub const STEP: i64 = 1024;
 
 const MAGIC: &[u8; 4] = b"RSQ1";
+
+/// Before the name of an entry in the file: [`Entry::seen_only`].
+const SEEN: char = '\u{1}';
 
 /// One sequence's reservation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,6 +94,35 @@ struct Entry {
     /// hand-written `nextval` default, seeded from its own rows) can sit below
     /// this table's values.
     seeded_here: bool,
+    /// A `TRUNCATE … RESTART IDENTITY` or a `RESTART WITH` began the counter
+    /// again, in this transaction, and what is `reserved` is of before.
+    restarted_by: Option<TxId>,
+    /// One has ended: the counter in memory is what to go on from, and the
+    /// reservation above it is no floor. Until the process ends; after a
+    /// crash the next value is past the reservation, a gap.
+    restarted: bool,
+    /// It is of the ids that came from other nodes since it was made, not of
+    /// every value the table holds ([`SerialSource::see`]).
+    seen_only: bool,
+}
+
+impl Entry {
+    fn at(reserved: i64) -> Entry {
+        Entry { reserved, seeded_here: false, restarted_by: None, restarted: false, seen_only: false }
+    }
+
+    /// The entry the file has under `name`, and the sequence it is of.
+    fn stored(name: String, reserved: i64) -> (String, Entry) {
+        match name.strip_prefix(SEEN) {
+            Some(seen) => (seen.to_string(), Entry { seen_only: true, ..Entry::at(reserved) }),
+            None => (name, Entry::at(reserved)),
+        }
+    }
+
+    /// The name it has in the file.
+    fn stored_name(&self, name: &str) -> String {
+        if self.seen_only { format!("{SEEN}{name}") } else { name.to_string() }
+    }
 }
 
 /// The durable `SERIAL` reservations of one partitioned table.
@@ -93,6 +136,8 @@ pub struct SerialSource {
     /// seeded first still hands this table values, and one past its
     /// reservation must raise it before the row is written ([`Self::cover`]).
     tracked: AtomicBool,
+    /// Every sequence the table reads has an entry, for [`Self::see`].
+    seen: AtomicBool,
     raising: tokio::sync::Mutex<()>,
     /// Sequences seeded from the partitions' maximum, ever, by this
     /// instance: what a test asserts stays 0 after a restart.
@@ -166,7 +211,7 @@ impl SerialSource {
             BTreeMap::new()
             })
             .into_iter()
-            .map(|(name, reserved)| (name, Entry { reserved, seeded_here: false }))
+            .map(|(name, reserved)| Entry::stored(name, reserved))
             .collect();
         let tracked = !entries.is_empty();
         Ok(SerialSource {
@@ -174,6 +219,7 @@ impl SerialSource {
             io: Some(io),
             entries: parking_lot::Mutex::new(entries),
             tracked: AtomicBool::new(tracked),
+            seen: AtomicBool::new(false),
             raising: tokio::sync::Mutex::new(()),
             max_scans: AtomicU64::new(0),
         })
@@ -197,15 +243,84 @@ impl SerialSource {
     /// left, this table drew values it already held. Either way the counter
     /// is at or above every value this table holds afterwards, so the entry
     /// is seeded here.
-    pub(crate) fn resume(&self, name: &str) -> bool {
+    ///
+    /// An entry of what was only seen raises the counter too, but is `false`:
+    /// the table may hold more, from before it was made.
+    ///
+    /// `committed`: whether a transaction that has ended did.
+    pub(crate) fn resume(&self, name: &str, committed: impl FnOnce(TxId) -> bool) -> bool {
         let mut entries = self.entries.lock();
         let Some(entry) = entries.get_mut(name) else {
             return false;
         };
-        crate::core::rql::sequence::seed(self.db_id, name, entry.reserved);
+        if let Some(tx) = entry.restarted_by.take() {
+            // Rolled back, the counter this process had is there again.
+            entry.restarted |= entry.seeded_here || committed(tx);
+        }
+        if !entry.restarted {
+            crate::core::rql::sequence::seed(self.db_id, name, entry.reserved);
+        }
+        if entry.seen_only {
+            return false;
+        }
         entry.seeded_here = true;
         self.tracked.store(true, Ordering::Release);
         true
+    }
+
+    /// Before a row that came from another node is written: each of the
+    /// sequences `read` has an entry, so that the write reserves the ids that
+    /// came ([`Self::cover`]). One load once they have.
+    #[cfg(feature = "sharding_raft")]
+    pub(crate) fn see(&self, read: impl FnOnce() -> std::collections::HashSet<String>) {
+        if self.seen.load(Ordering::Acquire) || self.io.is_none() {
+            return;
+        }
+        let mut entries = self.entries.lock();
+        for name in read() {
+            entries.entry(name).or_insert(Entry { seen_only: true, ..Entry::at(0) });
+        }
+        self.tracked.store(!entries.is_empty(), Ordering::Release);
+        self.seen.store(true, Ordering::Release);
+    }
+
+    /// Notes that `tx` is about to begin `name`'s counter again. What was
+    /// drawn is reserved first: a statement that has yet to write its rows
+    /// finds the new count covered ([`Self::cover`]), and after a rollback and
+    /// a crash its ids were given again.
+    pub(crate) async fn restart(&self, name: &str, tx: TxId) -> io::Result<()> {
+        use crate::core::rql::sequence;
+        let _one = self.raising.lock().await;
+        // (But for a count that `tx`'s own block put there.)
+        let drawn = match sequence::placed_since(self.db_id, name) {
+            Some(_) => None,
+            None => sequence::current(self.db_id, name),
+        };
+        let next = {
+            let mut entries = self.entries.lock().clone();
+            let Some(entry) = entries.get_mut(name) else {
+                return Ok(());
+            };
+            match drawn {
+                Some(drawn) if drawn > entry.reserved => {
+                    entry.reserved = drawn;
+                    Some((drawn, entries))
+                }
+                _ => None,
+            }
+        };
+        if let Some(io) = &self.io
+            && let Some((_, next)) = &next
+        {
+            Self::write(io, next, "raised").await?;
+        }
+        if let Some(entry) = self.entries.lock().get_mut(name) {
+            if let Some((drawn, _)) = next {
+                entry.reserved = entry.reserved.max(drawn);
+            }
+            entry.restarted_by = Some(tx);
+        }
+        Ok(())
     }
 
     /// Tracks `name`, whose counter the caller seeded from the maximum `last`
@@ -219,9 +334,34 @@ impl SerialSource {
             return;
         }
         let mut entries = self.entries.lock();
-        let entry = entries.entry(name.to_string()).or_insert(Entry { reserved: last, seeded_here: false });
+        let entry = entries.entry(name.to_string()).or_insert(Entry::at(last));
         entry.seeded_here |= seeded;
+        entry.seen_only = false;
         self.tracked.store(true, Ordering::Release);
+    }
+
+    /// Reserves each of `highs`, durably: the counters of the plain table
+    /// this one is made from, which no partition's rows say.
+    pub(crate) async fn carry(&self, highs: Vec<(String, i64)>) -> io::Result<()> {
+        let _one = self.raising.lock().await;
+        let Some(io) = self.io.as_ref().filter(|_| !highs.is_empty()) else {
+            return Ok(());
+        };
+        let next = {
+            let mut entries = self.entries.lock().clone();
+            for (name, high) in highs {
+                let live = crate::core::rql::sequence::current(self.db_id, &name).is_some_and(|c| c >= high);
+                let entry = entries.entry(name).or_insert(Entry::at(high));
+                entry.reserved = entry.reserved.max(high);
+                entry.seeded_here |= live;
+                entry.seen_only = false;
+            }
+            entries
+        };
+        Self::write(io, &next, "carried over").await?;
+        *self.entries.lock() = next;
+        self.tracked.store(true, Ordering::Release);
+        Ok(())
     }
 
     /// The counters past their reservations, with the value each must reach.
@@ -282,7 +422,7 @@ impl SerialSource {
 
     /// Rewrites the file as `entries`, as one logged write from byte 0.
     async fn write(io: &StdArc<DbStorageProvider>, entries: &BTreeMap<String, Entry>, what: &str) -> io::Result<()> {
-        let buf = encode(&entries.iter().map(|(n, e)| (n.clone(), e.reserved)).collect());
+        let buf = encode(&entries.iter().map(|(n, e)| (e.stored_name(n), e.reserved)).collect());
         let txn = io.begin_txn();
         let token = io.write_data_txn(txn, 0, &buf).await;
         io.commit_durable(token).await.map_err(|e| {
@@ -300,6 +440,7 @@ impl SerialSource {
     /// Run at every open and every schema change's reopen.
     pub(crate) async fn retain_read(&self, read: &std::collections::HashSet<String>) -> io::Result<()> {
         let _one = self.raising.lock().await;
+        self.seen.store(false, Ordering::Release);
         let Some(io) = &self.io else {
             return Ok(());
         };
@@ -314,7 +455,7 @@ impl SerialSource {
     }
 
     /// The clean-shutdown write (§10): every entry whose counter this
-    /// table seeded in this process (`Entry::seeded_here`) lowered to the
+    /// table seeded in this process (`Entry::seeded_here`) put at the
     /// exact last value handed out, then
     /// synced, so a clean restart resumes with no gap, as PostgreSQL's
     /// sequences do. Sound at any moment, not only after the sessions end
@@ -342,11 +483,15 @@ impl SerialSource {
             for (name, entry) in entries.iter_mut() {
                 // Seeded elsewhere, the counter may be below values this table
                 // holds: lowered to it, a restart would hand them out again.
-                if !entry.seeded_here {
+                // Nor is one that an open transaction has started again: it is
+                // where it was after a rollback.
+                if !entry.seeded_here || crate::core::rql::sequence::changed_by(self.db_id, name).is_some() {
                     continue;
                 }
+                // (Past it, a `RESTART WITH` or a `setval` put it there and no
+                // row has come since.)
                 if let Some(last) = crate::core::rql::sequence::current(self.db_id, name)
-                    && last < entry.reserved
+                    && last != entry.reserved
                 {
                     entry.reserved = last;
                     changed = true;
@@ -439,5 +584,17 @@ mod tests {
         let mut grown = encode(&e);
         grown.extend_from_slice(&[0xAB; 20]);
         assert_eq!(decode(&grown).unwrap(), e);
+    }
+
+    /// An entry of what was only seen keeps to that through the file, and
+    /// under a name no default reads: 1.2.9 prunes it.
+    #[test]
+    fn an_entry_of_what_was_seen_is_told_apart_in_the_file() {
+        for seen_only in [false, true] {
+            let entry = Entry { seen_only, ..Entry::at(1024) };
+            let stored = entry.stored_name("t_id_seq");
+            assert_eq!(stored == "t_id_seq", !seen_only);
+            assert_eq!(Entry::stored(stored, 1024), ("t_id_seq".to_string(), entry));
+        }
     }
 }

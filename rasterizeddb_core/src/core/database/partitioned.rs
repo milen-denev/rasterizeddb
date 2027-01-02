@@ -24,7 +24,6 @@ use super::{
 };
 use crate::core::partition::files;
 use crate::core::partition::key::KeySpec;
-use crate::core::partition::route::Route;
 use crate::core::partition::table::{
     MAX_DECLARED_PER_DATABASE, MirrorsConfigured, OpenCtx, PartitionedTable, Placement, check_declared_cap,
     declared_in,
@@ -163,18 +162,47 @@ pub(crate) fn unique_key_refusal<K: AsRef<str>>(key: &[K], columns: &[String]) -
     ))
 }
 
+/// [`unique_key_refusal`] for `unique`, a key or an exclusion constraint of
+/// `table`: rows are compared inside one partition, so every partition key
+/// column is among those compared with `=`.
+pub(crate) fn declared_key_refusal<K: AsRef<str>>(
+    key: &[K],
+    unique: &crate::core::rql::unique_key::UniqueKey,
+    table: &str,
+) -> Option<String> {
+    use crate::core::rql::exclusion::Operator;
+    let Some(exclusion) = &unique.exclusion else { return unique_key_refusal(key, &unique.columns) };
+    key.iter().map(AsRef::as_ref).find_map(|k| {
+        let operators: Vec<Operator> =
+            unique.columns.iter().zip(&exclusion.operators).filter(|(c, _)| c.eq_ignore_ascii_case(k)).map(|(_, op)| *op).collect();
+        if operators.contains(&Operator::Equal) {
+            return None;
+        }
+        match operators.first() {
+            None => Some(format!(
+                "unique constraint on partitioned table must include all partitioning columns (DETAIL: EXCLUDE constraint \
+                 on table \"{table}\" lacks column \"{k}\" which is part of the partition key.)"
+            )),
+            Some(other) => Some(format!(
+                "cannot match partition key to index on column \"{k}\" using non-equal operator \"{}\"",
+                other.text()
+            )),
+        }
+    })
+}
+
 /// `VACUUM` of a partitioned table: [`Table::vacuum_now`] on every
-/// materialized partition, summed into one report. An unmaterialized one
-/// holds no row. A partition's failure fails the whole call, as a broken
-/// table does: a sum that skipped one would read as the table vacuumed.
+/// materialized partition (on a shard, of those it holds), summed into one
+/// report. An unmaterialized one holds no row. A partition's failure fails
+/// the whole call, as a broken table does: a sum that skipped one would read
+/// as the table vacuumed.
 pub(super) async fn vacuum_partitions(table: &PartitionedTable) -> io::Result<VacuumReport> {
     use crate::core::mvcc::transaction::NO_TX;
-    let epoch = table.epoch()?;
     let mut sum = VacuumReport {
         held_min_xmax: NO_TX,
         ..VacuumReport::default()
     };
-    for (pid, partition) in table.materialized(&epoch, &Route::All).await? {
+    for (pid, partition) in table.all_partitions().await? {
         let r = partition
             .vacuum_now()
             .await
@@ -603,6 +631,7 @@ impl Database {
             )),
             Entry::Vacant(slot) => {
                 slot.insert(());
+                self.views.taken_by_a_table(name);
                 Ok(NameClaim {
                     claims: &self.name_claims,
                     name: name.to_string(),
@@ -649,25 +678,50 @@ impl Database {
         }
     }
 
-    /// A clean shutdown's record of every partitioned table's `SERIAL`
-    /// high-water marks, exactly (§10): after the sessions have ended, so a
-    /// clean restart resumes with no gap. Called by `seal_for_shutdown`;
-    /// errors are logged, never fatal: a table left as it was resumes past
-    /// its reservation, a gap.
+    /// A clean shutdown's record of every table's `SERIAL` counters, exactly
+    /// (§10; a plain table's, `row::table::serials`): after the sessions have
+    /// ended, so a clean restart resumes with no gap. Called by
+    /// `seal_for_shutdown`, and before a branch is copied, which statements
+    /// may run beside; errors are logged, never fatal: a table left as it
+    /// was resumes past its reservation, a gap.
     pub async fn record_clean_shutdown(&self) {
-        let tables: Vec<Arc<PartitionedTable>> = self
-            .relation_names()
-            .into_iter()
-            .filter_map(|name| match self.relation(&name) {
-                Some(super::Relation::Partitioned(t)) => Some(t),
-                _ => None,
+        use futures::StreamExt;
+        // A rolled back RESTART IDENTITY no insert has come after: its
+        // counter goes back first, or its low value would be recorded.
+        crate::core::rql::executor::settle_restarts(self);
+        // Several at a time: each that has something to write waits for a
+        // sync, and one sync serves them all.
+        futures::stream::iter(self.relation_names())
+            .for_each_concurrent(16, |name| async move {
+                let recorded = match self.relation(&name) {
+                    Some(super::Relation::Partitioned(t)) => t.record_serial_exact().await,
+                    Some(super::Relation::Plain(t)) => t.record_serials_exact().await,
+                    None => Ok(()),
+                };
+                if let Err(e) = recorded {
+                    warn!("the exact SERIAL high-water of \"{name}\" was not recorded: {e}");
+                }
             })
-            .collect();
-        for t in tables {
-            if let Err(e) = t.record_serial_exact().await {
-                warn!("shutdown: the SERIAL high-water of \"{}\" was not recorded: {e}", t.name());
+            .await;
+    }
+
+    /// What of [`Database::record_clean_shutdown`] can be done without
+    /// waiting, for a catalogue dropped with no clean stop: the plain tables.
+    /// A partitioned one resumes past its reservation, as after a crash.
+    /// `false` once `until` has passed.
+    pub(super) fn record_at_drop(&self, until: std::time::Instant) -> bool {
+        crate::core::rql::executor::settle_restarts(self);
+        for name in self.relation_names() {
+            if std::time::Instant::now() >= until {
+                return false;
+            }
+            if let Some(super::Relation::Plain(t)) = self.relation(&name)
+                && let Err(e) = t.record_serials_at_drop()
+            {
+                warn!("the exact SERIAL high-water of \"{name}\" was not recorded: {e}");
             }
         }
+        true
     }
 
     /// The scheduler this database's partitions are maintained by (§7.3).
@@ -706,7 +760,7 @@ impl Database {
             return Err(io::Error::new(io::ErrorKind::AlreadyExists, reason));
         }
         if self.has_table(name) || self.is_partitioned(name) {
-            return Err(io::Error::new(io::ErrorKind::AlreadyExists, "Table already exists"));
+            return Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("relation \"{name}\" already exists")));
         }
         // A reload, MOVE or plain DROP takes the table out of `tables` and
         // may put it (or its row) back, without a claim. On disk its files
@@ -790,10 +844,14 @@ impl Database {
             .unique_columns
             .iter()
             .map(|c| std::slice::from_ref(c))
-            .chain(ct.unique_keys.iter().filter(|k| !k.is_deleted).map(|k| k.columns.as_slice()))
             .chain(ct.primary_key.iter().map(std::slice::from_ref));
         for columns in constraints {
             if let Some(why) = unique_key_refusal(key, columns) {
+                return Err(unsupported(why));
+            }
+        }
+        for unique in ct.unique_keys.iter().filter(|k| !k.is_deleted) {
+            if let Some(why) = declared_key_refusal(key, unique, &ct.table_name) {
                 return Err(unsupported(why));
             }
         }
@@ -905,7 +963,7 @@ impl Database {
         uid: u64,
     ) -> io::Result<(Arc<DbStorageProvider>, TableSchema)> {
         files::create_parent_files(root, uid)?;
-        let io_schema = Arc::new(self.db_io_pointers.create_new(format!("{}.db", files::schema_stem(uid))).await);
+        let io_schema = Arc::new(self.db_io_pointers.try_create_new(format!("{}.db", files::schema_stem(uid))).await?);
         // `ct.columns` was taken for `columns`: asked of the columns given.
         let own_scale: Vec<String> = columns
             .iter()
@@ -915,7 +973,7 @@ impl Database {
                     ct.type_modifiers
                         .iter()
                         .find(|m| !m.is_deleted && m.column.eq_ignore_ascii_case(&c.name))
-                        .map(|m| m.precision),
+                        .map(|m| (m.precision, m.scale)),
                 )
             })
             .map(|c| c.name.clone())
@@ -935,6 +993,15 @@ impl Database {
         }
         if ct.foreign_keys.iter().any(|fk| fk.is_composite()) {
             self.require_composite_foreign_keys()?;
+        }
+        if ct.unique_keys.iter().any(|k| k.nulls_equal) {
+            self.may_have_equal_nulls(&ct.table_name)?;
+        }
+        if ct.unique_keys.iter().any(|k| k.exclusion.is_some()) {
+            self.may_exclude(&ct.table_name)?;
+        }
+        if ct.unique_keys.iter().any(|k| k.deferral.deferrable()) {
+            self.may_defer_keys(&ct.table_name, ct.special, true)?;
         }
         let mut schema =
             Table::create_schema_files_with(io_schema.clone(), &ct.table_name, columns, &ct.unique_columns, &own_scale)
@@ -1200,7 +1267,12 @@ impl Database {
             return Err("partitioned tables in a storage pool with backup mirrors are not supported yet".to_string());
         }
         files::require_existing(&root, std::slice::from_ref(&schema_file)).map_err(|e| e.to_string())?;
-        let io_schema = Arc::new(self.db_io_pointers.create_new(schema_file.clone()).await);
+        let io_schema = Arc::new(
+            self.db_io_pointers
+                .try_create_new(schema_file.clone())
+                .await
+                .map_err(|e| format!("its schema {schema_file} could not be opened: {e}"))?,
+        );
         let mut schema = TableSchema::load(io_schema.clone())
             .await
             .map_err(|e| format!("its schema {schema_file} could not be read: {e}"))?;
@@ -1210,6 +1282,8 @@ impl Database {
             super::incompat::fence_numeric_own_scale(Path::new(location), &schema.fields).map_err(|e| {
                 format!("the directory could not be marked for its NUMERIC columns ({}): {e}", super::incompat::NUMERIC_OWN_SCALE_V1)
             })?;
+            super::incompat::fence_unique_keys(Path::new(location), &schema)
+                .map_err(|e| format!("the directory could not be marked for its unique keys: {e}"))?;
             super::incompat::fence_compressed_values(Path::new(location), &schema).map_err(|e| {
                 format!(
                     "the directory could not be marked for its compressed columns ({}): {e}",
@@ -1563,9 +1637,9 @@ impl Database {
         };
         old.check().map_err(|e| e.to_string())?;
         let key = old.key_columns().map_err(|e| e.to_string())?;
-        let partitions = old.declared().ok_or("the partition count is unknown")?;
+        let partitions = old.declared_for_rewrite().ok_or("the partition count is unknown")?;
         let root = self.partition_root().map_err(|e| e.to_string())?;
-        let _snapshot_gate = self.uid_deletion_permit().await;
+        let snapshot_gate = self.uid_deletion_permit().await;
         let _forget_pause = self.transactions.forget_pause();
         let changed = super::SchemaChanged(&self.schema_generation);
         self.schema_generation.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
@@ -1707,6 +1781,8 @@ impl Database {
         info!("Rewrote partitioned table {name}: uid {old_uid:016x} -> {new_uid:016x}");
         // The old uid's files are gone: a block's copies of them can no
         // longer go back (`block_ddl_table_moved`), and its client is told.
+        // (Their deletion takes the gate: not asked for with it held.)
+        drop(snapshot_gate);
         Box::pin(self.block_ddl_table_moved(name)).await;
         Ok(wrote_family)
     }

@@ -118,7 +118,7 @@ async fn merge_answers_as_postgresql_does() {
 /// every row, and the `DELETE` took them all without an error. It is refused;
 /// named, it is read.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_bare_column_in_a_subquery_of_merge_is_refused() {
+async fn a_bare_column_in_a_subquery_of_merge_is_the_subquerys() {
     let server = TestServer::start().await.expect("server should start");
     let pool = server.connect_sqlx().await.expect("sqlx");
     for sql in [
@@ -138,10 +138,13 @@ async fn a_bare_column_in_a_subquery_of_merge_is_refused() {
         ("AND EXISTS (SELECT 1 FROM held h WHERE h.id = a.id AND h.v = a.v) THEN DELETE", Some("1:0,3:0")),
         ("AND (a.v = 0 AND (a.id > 3)) AND s.w IN (SELECT h.id FROM held h) THEN DELETE", Some("1:0,2:0,3:0")),
         ("AND id > 2 AND w < 4 THEN UPDATE SET v = (v + 1) * 2", Some("1:0,2:0,3:2,4:0")),
-        // The target's names, the source's, and in an action.
-        ("AND EXISTS (SELECT 1 FROM held WHERE id = a.id AND v = a.v) THEN DELETE", None),
-        ("AND (EXISTS ((SELECT 1 FROM held WHERE held.id = a.id AND w = s.w))) THEN DELETE", None),
-        ("THEN UPDATE SET v = (SELECT max(v) FROM held WHERE held.id = a.id)", None),
+        // The target's names, the source's, and in an action: `held` has them.
+        ("AND EXISTS (SELECT 1 FROM held WHERE id = a.id AND v = a.v) THEN DELETE", Some("1:0,3:0")),
+        ("AND (EXISTS ((SELECT 1 FROM held WHERE held.id = a.id AND w = s.w))) THEN DELETE", Some("3:0,4:0")),
+        ("THEN UPDATE SET v = (SELECT max(v) FROM held WHERE held.id = a.id)", Some("1:5,2:0,4:0")),
+        // What a query in brackets gives is not known here: refused, not
+        // taken for the row's.
+        ("AND EXISTS (SELECT 1 FROM (SELECT id, v FROM held) h WHERE id = a.id AND v = a.v) THEN DELETE", None),
     ] {
         let sql = format!("{start} {rest}");
         let mut tx = pool.begin().await.expect("begin");

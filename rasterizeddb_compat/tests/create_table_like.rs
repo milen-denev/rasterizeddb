@@ -122,3 +122,28 @@ async fn a_like_that_names_nothing_is_refused() {
     run(&c, "CREATE TEMP TABLE t2 (LIKE t1)").await;
     assert_eq!(rows(&c, "SELECT count(*) FROM t2").await, "0");
 }
+
+/// A copied enum column was a plain text: it took `bogus`, and `m > 'zeta'`
+/// went by the letters, so a DELETE took other rows than PostgreSQL's.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copied_column_keeps_its_enum_or_domain() {
+    let server = TestServer::start().await.expect("server");
+    let c = client(&server).await;
+    run(&c, "CREATE TYPE md AS ENUM ('zeta', 'alpha', 'mid'); CREATE TYPE \"Odd Type\" AS ENUM ('b', 'a')").await;
+    run(&c, "CREATE DOMAIN pos AS int CHECK (VALUE > 0)").await;
+    run(&c, "CREATE TABLE e1 (id int, m md DEFAULT 'mid', many md[], o \"Odd Type\", p pos, plain text)").await;
+    for (table, like) in [("e2", "LIKE e1"), ("e3", "LIKE e1 INCLUDING ALL"), ("e4", "LIKE e2")] {
+        run(&c, &format!("CREATE TABLE {table} ({like})")).await;
+        run(
+            &c,
+            &format!("INSERT INTO {table} VALUES (1, 'zeta', '{{mid,zeta}}', 'a', 1, 'x'), (2, 'alpha', NULL, 'b', 2, 'y'), (3, 'mid', '{{}}', NULL, 3, 'z')"),
+        )
+        .await;
+        assert_eq!(refused(&c, &format!("INSERT INTO {table} (m) VALUES ('bogus')")).await.0, "22P02", "{table}");
+        assert_eq!(refused(&c, &format!("INSERT INTO {table} (many) VALUES ('{{bogus}}')")).await.0, "22P02", "{table}");
+        assert_eq!(refused(&c, &format!("INSERT INTO {table} (p) VALUES (0)")).await.0, "23514", "{table}");
+        assert_eq!(rows(&c, &format!("SELECT id FROM {table} ORDER BY m DESC")).await, "3 2 1", "{table}");
+        run(&c, &format!("DELETE FROM {table} WHERE m > 'zeta'")).await;
+        assert_eq!(rows(&c, &format!("SELECT id, m, o FROM {table}")).await, "1|zeta|a", "{table}");
+    }
+}

@@ -162,7 +162,10 @@ pub struct WireError {
 impl WireError {
     /// A refusal of something not built yet: 0A000 and "not supported".
     pub fn is_unsupported(&self) -> bool {
-        self.code == "0A000" && self.message.to_ascii_lowercase().contains("not supported")
+        // The second is PostgreSQL's own refusal of an upsert that would move
+        // the row to another partition.
+        self.code == "0A000"
+            && (self.message.to_ascii_lowercase().contains("not supported") || self.message == "invalid ON UPDATE specification")
     }
 }
 

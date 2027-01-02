@@ -159,7 +159,7 @@ pub fn shape(sql: &str) -> Option<Shape> {
         let c = b[i];
         match c {
             b'-' if b.get(i + 1) == Some(&b'-') => {
-                while i < b.len() && b[i] != b'\n' {
+                while i < b.len() && !matches!(b[i], b'\n' | b'\r') {
                     i += 1;
                 }
                 word_adjacent = false;
@@ -225,14 +225,14 @@ pub fn shape(sql: &str) -> Option<Shape> {
                     }
                     &text[p..start]
                 });
-                let escape = prefix.is_some_and(|p| p.eq_ignore_ascii_case("E"));
+                let escape = prefix.is_some_and(|p| p.eq_ignore_ascii_case("E")) && !(start > 1 && b[start - 2] == b'$');
                 let (value, end) = read_string(text, start + 1, escape)?;
                 i = end;
                 // `'a'` newline `'b'` is one literal to PostgreSQL.
                 let mut j = i;
                 let mut newline = false;
                 while j < b.len() && b[j].is_ascii_whitespace() {
-                    newline |= b[j] == b'\n';
+                    newline |= matches!(b[j], b'\n' | b'\r');
                     j += 1;
                 }
                 if newline && b.get(j) == Some(&b'\'') {
@@ -253,7 +253,7 @@ pub fn shape(sql: &str) -> Option<Shape> {
                     return None;
                 }
                 let mut t = i + 1;
-                while t < b.len() && (b[t].is_ascii_alphanumeric() || b[t] == b'_') {
+                while t < b.len() && ident(b[t]) {
                     t += 1;
                 }
                 if b.get(t) != Some(&b'$') || (i > 0 && ident(b[i - 1])) {
@@ -416,6 +416,30 @@ fn escape_at(text: &str, i: usize) -> Option<(String, usize)> {
             // Any other character stands for itself, multibyte included.
             let ch = text[i..].chars().next()?;
             Some((ch.to_string(), i + ch.len_utf8()))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Where a comment, a string and a dollar quote end is what the shards
+    /// read: a key is taken from no other place.
+    #[test]
+    fn a_text_is_cut_where_a_shard_cuts_it() {
+        let str = |v: &str| Literal::Str(v.to_string());
+        let five = Literal::Num("5".to_string());
+        for (sql, slots) in [
+            ("SELECT * FROM t WHERE a = 'x' -- it's 4\r AND k = 5", vec![str("x"), five.clone()]),
+            ("SELECT * FROM t WHERE a = 'x' /* 3 /* ' */ 4 */ AND k = 5", vec![str("x"), five.clone()]),
+            ("SELECT * FROM t WHERE a = $\u{e9}$it's$\u{e9}$ AND k = 5", vec![str("it's"), five.clone()]),
+            ("SELECT * FROM t WHERE a = E'it\\'s' AND k = 5", vec![str("it's"), five.clone()]),
+        ] {
+            assert_eq!(shape(sql).map(|s| s.slots), Some(slots), "{sql:?}");
+        }
+        for sql in ["SELECT 'a'\r'b'", "SELECT 'a'\n'b'", "SELECT 1 /* 2", "SELECT 'a"] {
+            assert!(shape(sql).is_none(), "{sql:?}");
         }
     }
 }

@@ -53,6 +53,8 @@ pub mod js;
 pub mod cdc;
 #[cfg(feature = "logical_replication")]
 pub mod cdc_spool;
+#[cfg(feature = "logical_replication")]
+pub mod cdc_large;
 pub mod json_text;
 pub mod log_writer;
 /// One-way import of a live PostgreSQL database, behind the `pg_import`
@@ -94,8 +96,11 @@ pub mod row;
 pub(crate) mod rights;
 pub mod rql;
 pub mod similar_to;
+/// Dates and timestamps in PostgreSQL's spellings besides ISO.
+pub mod date_input;
 /// The transaction's and the statement's start, which `now()` and
 /// `statement_timestamp()` read.
+pub mod session_zone;
 pub mod statement_clock;
 /// A counter many threads add to without sharing a cache line.
 pub mod striped;
@@ -129,7 +134,12 @@ pub mod vacuum;
 pub mod scrub;
 /// `--storage-check`: what the data directories are mounted on, at start.
 pub mod storage_check;
+/// What a clean stop hands to the next start, in a file used once.
+#[cfg(any(feature = "kv_cache", feature = "query_stats"))]
+pub mod warm_file;
 /// `--write-min-free`: refuse writes before the data disk fills.
+pub mod tenant_quota;
+pub mod temp_files;
 pub mod write_floor;
 /// `rdb_verify_table` / `rdb_verify_database`: read back and cross-check.
 pub mod verify;

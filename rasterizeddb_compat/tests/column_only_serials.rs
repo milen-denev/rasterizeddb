@@ -39,6 +39,8 @@ impl Site {
         pool.close().await;
         if self.clean {
             let _ = server.database().seal_for_shutdown(Duration::from_secs(10)).await;
+        } else {
+            server.catalog().leave_as_killed();
         }
     }
 
@@ -64,6 +66,18 @@ impl Site {
         assert_eq!(self.number(&format!("SELECT count(*) FROM {table}")).await, rows, "rows of {table}, clean {}", self.clean);
         let ids = self.number(&format!("SELECT count(DISTINCT id) FROM {table}")).await;
         assert_eq!(ids, rows, "ids repeated in {table}, clean {}", self.clean);
+    }
+
+    /// The highest number handed out is `exact` after clean stops. A kill
+    /// may skip the numbers recorded ahead of use (at most 8192 at a time),
+    /// and repeats none.
+    async fn highest(&self, sql: &str, exact: i64, restarts: i64) {
+        let highest = self.number(sql).await;
+        if self.clean {
+            assert_eq!(highest, exact, "{sql}");
+        } else {
+            assert!((exact..=exact + restarts * 8192).contains(&highest), "{sql}: {highest}, not from {exact} on");
+        }
     }
 
     async fn end(mut self) {
@@ -159,9 +173,9 @@ async fn goes_on(clean: bool) {
         }
     }
     // Upwards from the highest id there, not from somewhere far above it.
-    assert_eq!(site.number("SELECT max(id)::bigint FROM grouped").await, 5006);
-    assert_eq!(site.number("SELECT max(id) FROM waiting").await, 26);
-    assert_eq!(site.number("SELECT max(id) FROM turned").await, 26);
+    site.highest("SELECT max(id)::bigint FROM grouped", 5006, 2).await;
+    site.highest("SELECT max(id) FROM waiting", 26, 2).await;
+    site.highest("SELECT max(id) FROM turned", 26, 2).await;
     site.end().await;
 }
 
@@ -252,7 +266,7 @@ async fn partitions_count_on(clean: bool) {
     // Partitioned by the counter itself.
     site.run("CREATE TABLE own (id BIGSERIAL PRIMARY KEY, v INT) PARTITION BY RANGE (id)").await;
     site.run("CREATE TABLE own1 PARTITION OF own FOR VALUES FROM (0) TO (30)").await;
-    site.run("CREATE TABLE own2 PARTITION OF own FOR VALUES FROM (30) TO (1000)").await;
+    site.run("CREATE TABLE own2 PARTITION OF own FOR VALUES FROM (30) TO (100000)").await;
     site.run("INSERT INTO own (v) SELECT g::int FROM generate_series(1, 50) AS g").await;
     site.run("CREATE TABLE plain (id BIGSERIAL PRIMARY KEY, v INT)").await;
     site.run("INSERT INTO plain (v) SELECT g::int FROM generate_series(1, 50) AS g").await;
@@ -261,13 +275,13 @@ async fn partitions_count_on(clean: bool) {
         for i in 0..kinds.len() {
             site.run(&format!("INSERT INTO p{i} (k, v) VALUES (1, 1), (50, 1)")).await;
             site.distinct(&format!("p{i}"), 50 + 2 * round).await;
-            assert_eq!(site.number(&format!("SELECT max(id)::bigint FROM p{i}")).await, 50 + 2 * round, "p{i}");
+            site.highest(&format!("SELECT max(id)::bigint FROM p{i}"), 50 + 2 * round, round).await;
         }
         site.run("INSERT INTO own (v) VALUES (1)").await;
-        assert_eq!(site.number("SELECT max(id) FROM own").await, 50 + round);
-        assert_eq!(site.number("SELECT nextval('plain_id_seq')").await, 50 + 2 * round - 1);
+        site.highest("SELECT max(id) FROM own", 50 + round, round).await;
+        site.highest("SELECT nextval('plain_id_seq')", 50 + 2 * round - 1, round).await;
         site.run("INSERT INTO plain (v) VALUES (1)").await;
-        assert_eq!(site.number("SELECT max(id) FROM plain").await, 50 + 2 * round);
+        site.highest("SELECT max(id) FROM plain", 50 + 2 * round, round).await;
     }
     // Two sessions that each refill a partition they emptied wait for neither
     // of the other's, and what follows them counts on.

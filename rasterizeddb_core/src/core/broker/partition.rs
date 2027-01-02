@@ -147,6 +147,13 @@ pub struct Partition {
     pub(super) hook: Arc<std::sync::OnceLock<Arc<crate::replication::Replication>>>,
 }
 
+/// Whether a batch's producer id is an idempotent producer's, rather than
+/// none or a SQL transaction's message id.
+#[inline]
+fn is_producer(id: u64) -> bool {
+    id != 0 && id & batch::TRANSACTION_PRODUCER == 0
+}
+
 impl Partition {
     /// A new, empty partition. Its directory is created by the caller.
     pub fn create(
@@ -238,7 +245,7 @@ impl Partition {
             let opened = segment::open(&dir, base, newest)?;
             if newest {
                 for b in opened.scanned {
-                    if b.producer_id != 0 {
+                    if is_producer(b.producer_id) {
                         let st = producers.entry(b.producer_id).or_insert(ProducerState {
                             epoch: b.epoch,
                             history: VecDeque::new(),
@@ -301,7 +308,7 @@ impl Partition {
         let base = self.next.load(Ordering::Relaxed);
         let view = BatchView::trusted(batch);
         let producer = view.producer_id();
-        if producer != 0 {
+        if is_producer(producer) {
             if let Some(dup) = check_producer(&mut st.producers, producer, view.epoch(), view.base_sequence(), view.count())? {
                 return Ok(Appended { base_offset: dup, next_offset: base, duplicate: true });
             }
@@ -386,7 +393,7 @@ impl Partition {
             // segment, and other producers' records in it, for ever.
             seg.note_append(base, count, len as u64, base_time, stamped.max_time.min(now_us()));
         }
-        if producer != 0 {
+        if is_producer(producer) {
             let p = st.producers.entry(producer).or_insert(ProducerState { epoch: stamped.epoch, history: VecDeque::new() });
             p.history.push_back((stamped.base_sequence, count, base));
             if p.history.len() > PRODUCER_HISTORY {
@@ -404,6 +411,11 @@ impl Partition {
         }
         self.next.store(next, Ordering::Release);
         self.trim_chunks(&mut st);
+        // Counted before the flusher can see the bytes: it takes them off
+        // once written, and what it took off too early stayed counted.
+        if !memory {
+            self.pending.fetch_add(len, Ordering::Relaxed);
+        }
         drop(st);
 
         self.appends.fetch_add(1, Ordering::Relaxed);
@@ -413,7 +425,6 @@ impl Partition {
             self.durable_tx.send_replace(next);
         } else {
             self.bytes.fetch_add(len as u64, Ordering::Relaxed);
-            self.pending.fetch_add(len, Ordering::Relaxed);
             if !self.dirty.swap(true, Ordering::AcqRel) {
                 if let Some(f) = &self.flusher {
                     f.mark_dirty(self);
@@ -547,9 +558,9 @@ impl Partition {
         Ok((next, start))
     }
 
-    /// The first offset whose batch is at or after `time_us`, or `next` when
-    /// none is.
-    pub fn offset_for_time(&self, time_us: i64) -> Result<u64, BrokerError> {
+    /// The first record at or after `time_us`: its offset and its own time.
+    /// `None` when no record is that late.
+    pub fn offset_for_time(&self, time_us: i64) -> Result<Option<(u64, i64)>, BrokerError> {
         let start = self.log_start();
         // Find a segment whose max time reaches it, then read forward.
         let from = {
@@ -559,7 +570,7 @@ impl Partition {
             } else {
                 let i = st.segments.iter().position(|s| s.max_time >= time_us);
                 match i {
-                    None => return Ok(self.next_offset()),
+                    None => return Ok(None),
                     Some(i) => {
                         let s = &st.segments[i];
                         let pos = s.position_for_time(time_us);
@@ -572,18 +583,20 @@ impl Partition {
         loop {
             let r = self.read(at, 1 << 20)?;
             if r.bytes.is_empty() {
-                return Ok(r.next_offset);
+                return Ok(None);
             }
             for b in batch::Batches::trusted(&r.bytes) {
                 let Ok(v) = b else { break };
                 if v.max_time() >= time_us {
                     for rec in v.records() {
                         if rec.time_us >= time_us && rec.offset >= at {
-                            return Ok(rec.offset);
+                            return Ok(Some((rec.offset, rec.time_us)));
                         }
                     }
+                    // The records of a compressed batch are not read here:
+                    // the batch answers as one, with its latest time.
                     if v.codec() != batch::CODEC_NONE {
-                        return Ok(v.base_offset().max(at));
+                        return Ok(Some((v.base_offset().max(at), v.max_time())));
                     }
                 }
                 at = v.next_offset();
@@ -679,6 +692,26 @@ impl Partition {
             self.mark_durable(upto);
         }
         Ok(Some(WriteRound { files, upto, dir: new_files.then(|| self.dir.clone()).flatten() }))
+    }
+
+    /// Waits until everything below `upto` is as durable as the topic
+    /// promises. `false`: the partition stopped after a write error.
+    pub async fn wait_durable(&self, upto: u64) -> bool {
+        let mut rx = self.subscribe_durable();
+        loop {
+            if self.durable_offset() >= upto {
+                return true;
+            }
+            if self.is_poisoned() {
+                return false;
+            }
+            // Woken by each sync; the timeout sees a partition poisoned
+            // meanwhile.
+            match tokio::time::timeout(std::time::Duration::from_millis(200), rx.changed()).await {
+                Ok(Err(_)) => return false,
+                _ => {}
+            }
+        }
     }
 
     /// Notes that everything below `upto` is durable, and wakes its waiters.

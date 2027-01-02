@@ -305,7 +305,7 @@ struct Registry {
 
 /// Runs blocking file I/O from async code without stalling a runtime worker
 /// where the runtime can spare one.
-pub(super) fn blocking<T>(f: impl FnOnce() -> T) -> T {
+pub(crate) fn blocking<T>(f: impl FnOnce() -> T) -> T {
     match tokio::runtime::Handle::try_current().map(|h| h.runtime_flavor()) {
         Ok(tokio::runtime::RuntimeFlavor::MultiThread) => tokio::task::block_in_place(f),
         _ => f(),
@@ -1096,7 +1096,7 @@ static EPOCH_APPEND: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 async fn bump_in_epoch_log<S: StorageIO>(seed: &S, files: &GateFiles, in_memory: u64) -> io::Result<u64> {
     let _serial = EPOCH_APPEND.lock().await;
-    let io = seed.create_new(EPOCH_LOG_FILE.to_string()).await;
+    let io = seed.try_create_new(EPOCH_LOG_FILE.to_string()).await?;
     let len = io.get_len().await;
     let mut bytes = vec![0u8; len as usize];
     if len > 0 {

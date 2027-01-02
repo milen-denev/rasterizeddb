@@ -53,8 +53,14 @@ struct State {
     sinks: Vec<String>,
     /// The newest appended head not yet anchored everywhere: seq, hash, when.
     pending: Option<(u64, Hash, Instant)>,
+    /// The head the store was opened with, until the worker has asked the
+    /// sinks for it ([`anchor_opened`]).
+    opened: Option<(u64, Hash)>,
     /// The newest anchored seq per sink.
     anchored: HashMap<String, u64>,
+    /// Held by the one that writes anchors: the worker, or a commit in sync
+    /// mode ([`anchor_now`]).
+    writing: Arc<Mutex<()>>,
     last_error: Option<String>,
 }
 
@@ -96,6 +102,19 @@ pub fn add_sinks(store_key: &str, sinks: &[String]) {
             st.sinks.push(sink.clone());
         }
     }
+}
+
+/// Forgets every store's sinks and marks, as a new process would not have
+/// them: for tests that reopen a database in the same process.
+#[doc(hidden)]
+pub fn forget_process_state() {
+    states().lock().clear();
+}
+
+/// Forgets what `store_key`'s sinks were found or made to hold: another
+/// database is opened there now ([`store::forget`]).
+pub fn forget(store_key: &str) {
+    states().lock().remove(store_key);
 }
 
 fn sinks_of(store_key: &str) -> Vec<String> {
@@ -162,8 +181,14 @@ pub fn admit_writes(store_key: &str) -> Result<(), String> {
 }
 
 /// Notes a new head of `store_key`'s chain, anchoring it now in sync mode.
-pub fn note_append(store_key: &str, chain: &Arc<Mutex<Chain>>, hash: Hash) {
-    let seq = chain.lock().seq;
+///
+/// The head as it is now: another commit's entry may be past the caller's
+/// already, and anchoring it covers both.
+pub fn note_append(store_key: &str, chain: &Arc<Mutex<Chain>>) {
+    let (seq, hash) = {
+        let c = chain.lock();
+        (c.seq, c.head)
+    };
     {
         let mut s = states().lock();
         let st = s.entry(store_key.to_string()).or_default();
@@ -177,46 +202,53 @@ pub fn note_append(store_key: &str, chain: &Arc<Mutex<Chain>>, hash: Hash) {
     }
 }
 
-/// At open: the chain's head anchored to every sink not holding it yet. A
-/// sink set after the last entry was written (`RDB_LEDGER_ANCHORS` added to
-/// a running service) otherwise anchors nothing until the next entry. What
-/// each sink holds already is read first, so a restart writes nothing new.
+/// At open: the chain's head is to be anchored to every sink not holding it
+/// yet ([`anchor_opened`]). A head the last run did not anchor (it stopped,
+/// or its sink was away), or a sink named after the last entry was written
+/// (`RDB_LEDGER_ANCHORS` added to a running service), was otherwise anchored
+/// only with the next entry. By the worker, in sync mode too: a sink may be
+/// slow to answer, and the start does not wait for it.
 pub fn note_open(store_key: &str, chain: &Arc<Mutex<Chain>>) {
     let (seq, head) = {
         let c = chain.lock();
         (c.seq, c.head)
     };
-    let sinks = sinks_of(store_key);
-    if seq == 0 || sinks.is_empty() {
-        return;
-    }
-    let mut behind = false;
-    for sink in &sinks {
-        // What the sink holds is the truth at open; what this process
-        // remembers only where the sink cannot be read.
-        let held = read_sink(sink, store_key).map(|v| v.iter().map(|(n, _, _)| *n).max().unwrap_or(0));
-        let mut s = states().lock();
-        let st = s.entry(store_key.to_string()).or_default();
-        let mark = st.anchored.entry(sink.clone()).or_insert(0);
-        if let Ok(held) = held {
-            *mark = held;
-        }
-        behind |= *mark < seq;
-    }
-    if !behind {
+    if seq == 0 || sinks_of(store_key).is_empty() {
         return;
     }
     {
         let mut s = states().lock();
         let st = s.entry(store_key.to_string()).or_default();
+        // What the sink holds is the truth at open, not what this process
+        // remembers: the directory may be a restored one.
+        st.anchored.clear();
+        st.opened = Some((seq, head));
+    }
+    start_worker();
+}
+
+/// Anchors the head `store_key` was opened with ([`note_open`]), where a
+/// sink does not hold it. What each sink holds already is read first, so a
+/// restart writes nothing new.
+fn anchor_opened(store_key: &str) {
+    let Some((seq, head)) = states().lock().get_mut(store_key).and_then(|st| st.opened.take()) else { return };
+    let mut behind = false;
+    for sink in sinks_of(store_key) {
+        // Asked with no lock held. One that cannot be read counts as behind:
+        // writing it says why, or gives it the head.
+        let held = read_sink(&sink, store_key).map(|v| v.iter().map(|(n, _, _)| *n).max().unwrap_or(0));
+        let mut s = states().lock();
+        let mark = s.entry(store_key.to_string()).or_default().anchored.entry(sink).or_insert(0);
+        // (An entry written meanwhile may be anchored by now.)
+        *mark = held.unwrap_or(0).max(*mark);
+        behind |= *mark < seq;
+    }
+    if behind {
+        let mut s = states().lock();
+        let st = s.entry(store_key.to_string()).or_default();
         if st.pending.is_none_or(|(p, _, _)| p < seq) {
             st.pending = Some((seq, head, Instant::now()));
         }
-    }
-    if sync_mode() {
-        anchor_now(store_key);
-    } else {
-        start_worker();
     }
 }
 
@@ -226,6 +258,7 @@ fn start_worker() {
             std::thread::sleep(Duration::from_secs(1));
             let keys: Vec<String> = states().lock().keys().cloned().collect();
             for k in keys {
+                anchor_opened(&k);
                 anchor_now(&k);
             }
         });
@@ -260,7 +293,13 @@ fn signature_holds(store_key: &str, text: &str) -> Option<bool> {
 }
 
 /// Anchors `store_key`'s pending head to every sink that does not have it.
+/// One at a time for each store: a commit in sync mode must not take a file
+/// the worker has only begun for its anchor. What is pending is read after
+/// the wait, which may have been for this very entry.
 fn anchor_now(store_key: &str) {
+    let writing = states().lock().get(store_key).filter(|s| s.pending.is_some()).map(|s| s.writing.clone());
+    let Some(writing) = writing else { return };
+    let _writing = writing.lock();
     let Some((seq, head, _)) = states().lock().get(store_key).and_then(|s| s.pending) else { return };
     let sinks = sinks_of(store_key);
     if sinks.is_empty() {
@@ -305,25 +344,60 @@ fn store_dir_name(store_key: &str) -> String {
         .to_string()
 }
 
+/// An anchor's name in its sink.
+fn anchor_name(seq: u64, head: &Hash) -> String {
+    format!("anchor-{seq:020}-{}", &store::hex(head)[..16])
+}
+
+/// The files of a `dir:` sink an entry's anchor may be in, in the order they
+/// are tried: after the first, one more for each that was cut short (a full
+/// disk, a power cut), since none is written over.
+fn anchor_files(dir: PathBuf, name: String) -> impl Iterator<Item = PathBuf> {
+    (1..=100).map(move |n| dir.join(if n == 1 { name.clone() } else { format!("{name}-{n}") }))
+}
+
+/// Whether `text` is the whole anchor of exactly this entry.
+fn is_anchor_of(store_key: &str, text: &str, seq: u64, head: &Hash) -> bool {
+    text.ends_with('\n')
+        && signature_holds(store_key, text) != Some(false)
+        && parse(text).is_some_and(|(n, h, _)| n == seq && h == store::hex(head))
+}
+
 fn write(sink: &str, store_key: &str, seq: u64, head: &Hash, text: &str) -> Result<(), String> {
-    let name = format!("anchor-{seq:020}-{}", &store::hex(head)[..16]);
+    let name = anchor_name(seq, head);
     if let Some(path) = sink.strip_prefix("dir:") {
         use std::io::Write;
         let dir = PathBuf::from(path).join(store_dir_name(store_key));
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        let file = dir.join(&name);
-        // Never over an existing anchor. One of this name is this entry's
-        // (its seq and head are the name), written by an earlier run.
-        let mut f = match std::fs::OpenOptions::new().write(true).create_new(true).open(&file) {
-            Ok(f) => f,
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(()),
-            Err(e) => return Err(e.to_string()),
-        };
-        f.write_all(text.as_bytes()).and_then(|()| f.sync_all()).map_err(|e| e.to_string())?;
-        if let Ok(d) = std::fs::File::open(&dir) {
-            let _ = d.sync_all();
+        for file in anchor_files(dir.clone(), name) {
+            // Never over an existing file. One of this name is this entry's
+            // (its seq and head are the name), written by an earlier run,
+            // which may have stopped before it was whole or synced.
+            match std::fs::OpenOptions::new().write(true).create_new(true).open(&file) {
+                Ok(mut f) => {
+                    if let Err(e) = f.write_all(text.as_bytes()).and_then(|()| f.sync_all()) {
+                        drop(f);
+                        let _ = std::fs::remove_file(&file);
+                        return Err(e.to_string());
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let there = std::fs::read(&file).map_err(|e| e.to_string())?;
+                    if !is_anchor_of(store_key, &String::from_utf8_lossy(&there), seq, head) {
+                        continue;
+                    }
+                    // (Windows syncs no file opened to be read.)
+                    #[cfg(unix)]
+                    std::fs::File::open(&file).and_then(|f| f.sync_all()).map_err(|e| e.to_string())?;
+                }
+                Err(e) => return Err(e.to_string()),
+            }
+            if let Ok(d) = std::fs::File::open(&dir) {
+                let _ = d.sync_all();
+            }
+            return Ok(());
         }
-        return Ok(());
+        return Err(format!("no file of entry {seq} there is whole"));
     }
     if sink.starts_with("s3://") {
         return s3::put(sink, &format!("{}/{name}", store_dir_name(store_key)), text.as_bytes());
@@ -352,13 +426,22 @@ fn read_sink(sink: &str, store_key: &str) -> Result<Vec<(u64, String, i64)>, Str
     // An anchor whose signature does not verify is not an anchor this
     // database wrote: it is reported as such rather than read.
     let mut out = Vec::new();
-    for t in &texts {
+    for t in texts.iter().filter(|t| !is_of_another(store_key, t)) {
         if signature_holds(store_key, t) == Some(false) {
             return Err("an anchor's ML-DSA signature does not verify: it was not written by this database's key".to_string());
         }
         out.extend(parse(t));
     }
     Ok(out)
+}
+
+/// Whether an anchor names another store than `store_key`. Two may share a
+/// directory in the sink, whose name keeps letters and digits of the path
+/// alone (databases `a` and `a_`), and each read the other's anchors as
+/// entries gone from its own chain.
+fn is_of_another(store_key: &str, text: &str) -> bool {
+    let named = text.lines().find_map(|l| l.strip_prefix("store "));
+    named.is_some_and(|named| named.trim_matches('/') != store_key.trim_matches('/'))
 }
 
 fn parse(text: &str) -> Option<(u64, String, i64)> {
@@ -378,11 +461,28 @@ fn parse(text: &str) -> Option<(u64, String, i64)> {
     Some((seq?, head?, time?))
 }
 
+/// What one sink holds: its name, and every anchor as [`read_sink`] gives them.
+pub type SinkRead = (String, Result<Vec<(u64, String, i64)>, String>);
+
+/// Every sink of `store_key` read, for [`verify_lines`]. Before the chain is:
+/// an entry is anchored only once it is in the chain, so a chain read after
+/// the anchors has every entry they name. Read before them, an entry written
+/// and anchored in between read as gone from the chain.
+pub fn read_sinks(store_key: &str) -> Vec<SinkRead> {
+    sinks_of(store_key)
+        .into_iter()
+        .map(|sink| {
+            let found = read_sink(&sink, store_key);
+            (sink, found)
+        })
+        .collect()
+}
+
 /// What `VERIFY LEDGER` says about each sink: the newest anchor it holds,
-/// and whether the chain still has that entry with that hash.
-pub fn verify_lines(store_key: &str, read: &store::ChainRead) -> Vec<String> {
+/// and whether the chain, read after them, still has that entry with that
+/// hash.
+pub fn verify_lines(sinks: Vec<SinkRead>, read: &store::ChainRead) -> Vec<String> {
     let mut lines = Vec::new();
-    let sinks = sinks_of(store_key);
     if sinks.is_empty() {
         lines.push(
             "WARNING   no anchors: the chain proves entries were not edited one by one, not that the whole \
@@ -395,8 +495,7 @@ pub fn verify_lines(store_key: &str, read: &store::ChainRead) -> Vec<String> {
     // A sink is a path or a bucket of the operator's: a tenant sees which
     // one by its number.
     let held = crate::server_names::held();
-    for (n, sink) in sinks.into_iter().enumerate() {
-        let found = read_sink(&sink, store_key);
+    for (n, (sink, found)) in sinks.into_iter().enumerate() {
         let sink = if held { (n + 1).to_string() } else { sink };
         match found {
             Err(_) if held => lines.push(format!("UNKNOWN   anchor {sink}: could not be read")),
@@ -421,7 +520,8 @@ pub fn verify_lines(store_key: &str, read: &store::ChainRead) -> Vec<String> {
                     bad.sort_unstable();
                     lines.push(format!(
                         "TAMPERED  anchor {sink}: entries {:?} were anchored with other hashes or are gone from the \
-                         chain: it was rewritten or rolled back (ACKNOWLEDGE LEDGER ROLLBACK records a restore)",
+                         chain: it was rewritten or rolled back (ACKNOWLEDGE LEDGER ROLLBACK records a restore, or a \
+                         database made again where another one was)",
                         &bad[..bad.len().min(10)]
                     ));
                 }
@@ -485,11 +585,12 @@ const UNREAD: &str = "an anchor of this ledger could not be read, so nothing was
 /// the chain, and is itself anchored, for good.
 pub fn acknowledge_rollback(store_key: &str, reason: &str, role: &str) -> Result<Vec<String>, String> {
     let chain = store::chain(store_key)?;
+    let sinks = read_sinks(store_key);
     let read = chain.lock().reread()?;
     let mut orphaned = Vec::new();
-    for sink in sinks_of(store_key) {
+    for (sink, found) in sinks {
         // A customer is not told which path, bucket or host was asked.
-        let anchors = read_sink(&sink, store_key).map_err(|e| {
+        let anchors = found.map_err(|e| {
             if !crate::server_names::held() {
                 return e;
             }
@@ -519,14 +620,67 @@ pub fn acknowledge_rollback(store_key: &str, reason: &str, role: &str) -> Result
     }
     ACKS.get_or_init(|| Mutex::new(HashMap::new())).lock().insert(leaf, orphaned.clone());
     let item = Item { op: OP_EVENT, ledger: 0, row_ts: super::clock::now_micros(), width: 0, leaf };
-    let hash = chain.lock().append(0, &[item])?;
-    note_append(store_key, &chain, hash);
+    chain.lock().append(0, &[item])?;
+    note_append(store_key, &chain);
     log::warn!("ledger {store_key}: {text}");
     Ok(vec![text])
 }
 
+/// Whether `sink` holds the anchor of exactly this entry, asked for by its
+/// name: one file or one key, not everything the sink holds.
+fn holds(sink: &str, store_key: &str, seq: u64, head: &Hash) -> Result<bool, String> {
+    let name = anchor_name(seq, head);
+    if let Some(path) = sink.strip_prefix("dir:") {
+        for file in anchor_files(PathBuf::from(path).join(store_dir_name(store_key)), name) {
+            match std::fs::read(file) {
+                Ok(text) if is_anchor_of(store_key, &String::from_utf8_lossy(&text), seq, head) => return Ok(true),
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        return Ok(false);
+    }
+    if sink.starts_with("s3://") {
+        return s3::has(sink, &format!("{}/{name}", store_dir_name(store_key)));
+    }
+    Err(format!("unknown anchor sink {sink}"))
+}
+
+/// Learns which sinks hold the chain's head already, of those this process
+/// has written nothing to and read nothing from yet: after a restart it
+/// knows only the anchors it wrote itself. Returned: how many hold another
+/// head or none, and how many could not be asked.
+pub fn note_held(store_key: &str, seq: u64, head: &Hash) -> (usize, usize) {
+    let (mut behind, mut unread) = (0, 0);
+    if seq == 0 {
+        return (behind, unread);
+    }
+    for sink in sinks_of(store_key) {
+        let mark = states().lock().get(store_key).and_then(|st| st.anchored.get(&sink).copied());
+        if let Some(mark) = mark {
+            behind += usize::from(mark < seq);
+            continue;
+        }
+        // Asked with no lock held: a sink may be slow to answer.
+        match holds(&sink, store_key, seq, head) {
+            Ok(true) => {
+                let mut s = states().lock();
+                let mark = s.entry(store_key.to_string()).or_default().anchored.entry(sink).or_insert(seq);
+                *mark = seq.max(*mark);
+            }
+            Ok(false) => behind += 1,
+            Err(e) => {
+                log::warn!("ledger {store_key}: anchor {sink}: {e}");
+                unread += 1;
+            }
+        }
+    }
+    (behind, unread)
+}
+
 /// The newest seq every sink of `store_key` has anchored, as this process
-/// wrote them (`None` before the first, or with no sinks).
+/// wrote or read them (`None` before the first, or with no sinks).
 pub fn anchored_seq(store_key: &str) -> Option<u64> {
     let sinks = sinks_of(store_key);
     if sinks.is_empty() {
@@ -537,12 +691,14 @@ pub fn anchored_seq(store_key: &str) -> Option<u64> {
     sinks.iter().map(|k| st.anchored.get(k).copied().unwrap_or(0)).min()
 }
 
-/// What `SHOW LEDGER` says about anchoring.
-pub fn show_lines(store_key: &str) -> Vec<String> {
+/// What `SHOW LEDGER` says about anchoring, for a chain whose head is
+/// entry `seq`.
+pub fn show_lines(store_key: &str, seq: u64, head: &Hash) -> Vec<String> {
     let sinks = sinks_of(store_key);
     if sinks.is_empty() {
         return vec!["anchors: none".to_string()];
     }
+    let (behind, unread) = note_held(store_key, seq, head);
     let held = crate::server_names::held();
     let s = states().lock();
     let st = s.get(store_key);
@@ -557,7 +713,12 @@ pub fn show_lines(store_key: &str) -> Vec<String> {
         if held { sinks.len().to_string() } else { sinks.join(" ") },
         if sync_mode() { "sync" } else { "async" },
         st.and_then(|st| st.pending).map_or_else(
-            || "none".to_string(),
+            || match (behind, unread) {
+                (0, 0) => "none".to_string(),
+                _ if st.is_some_and(|st| st.opened.is_some()) => format!("entry {seq}, being anchored since the start"),
+                (0, _) => format!("not known, {unread} anchor(s) could not be read"),
+                _ => format!("entry {seq}, until the next entry is written"),
+            },
             |(seq, _, since)| format!("entry {seq} for {} s", since.elapsed().as_secs())
         )
     )];
@@ -620,6 +781,16 @@ mod s3 {
         })
     }
 
+    /// Whether the object `key` is there.
+    pub fn has(sink: &str, key: &str) -> Result<bool, String> {
+        off_runtime(|| {
+            let (client, prefix) = client(sink)?;
+            let full = if prefix.is_empty() { key.to_string() } else { format!("{prefix}/{key}") };
+            let keys = runtime()?.block_on(client.list_prefix(&full)).map_err(|e| e.to_string())?;
+            Ok(!keys.is_empty())
+        })
+    }
+
     pub fn read_all(sink: &str, dir: &str) -> Result<Vec<String>, String> {
         off_runtime(|| {
             let (client, prefix) = client(sink)?;
@@ -639,6 +810,10 @@ mod s3 {
 #[cfg(not(feature = "ledger_s3"))]
 mod s3 {
     pub fn put(sink: &str, _key: &str, _body: &[u8]) -> Result<(), String> {
+        Err(format!("{sink}: this build has no S3 anchors (feature `ledger_s3`)"))
+    }
+
+    pub fn has(sink: &str, _key: &str) -> Result<bool, String> {
         Err(format!("{sink}: this build has no S3 anchors (feature `ledger_s3`)"))
     }
 
@@ -666,10 +841,131 @@ mod tests {
         }
         anchor_now(key);
         let read = chain.lock().reread().unwrap();
-        assert!(verify_lines(key, &read).iter().any(|l| l.starts_with("OK        anchor")));
+        assert!(verify_lines(read_sinks(key), &read).iter().any(|l| l.starts_with("OK        anchor")));
         // A different chain under the same store: the anchor no longer matches.
         let other = store::read(&[]);
-        assert!(verify_lines(key, &other).iter().any(|l| l.starts_with("TAMPERED")));
+        assert!(verify_lines(read_sinks(key), &other).iter().any(|l| l.starts_with("TAMPERED")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_sink_learned_after_a_restart_is_asked_what_it_holds() {
+        let dir = std::env::temp_dir().join(format!("rdb-anchor-held-test-{}", std::process::id()));
+        let sink = format!("dir:{}", dir.display());
+        let key = "memory:anchor-held-test";
+        let (one, two) = ([1u8; 32], [2u8; 32]);
+        let said = |seq, head: &Hash| show_lines(key, seq, head).remove(0);
+        // As a restart leaves it: the sink named, nothing known of it.
+        let restart = || {
+            states().lock().remove(key);
+            add_sinks(key, &[sink.clone()]);
+        };
+        restart();
+        assert!(said(1, &one).contains("unanchored: entry 1"), "{}", said(1, &one));
+        write(&sink, key, 1, &one, &anchor_text(key, 1, &one, 5)).unwrap();
+        assert!(said(1, &one).ends_with("unanchored: none"), "{}", said(1, &one));
+        assert_eq!(anchored_seq(key), Some(1));
+        // Another head of the same entry, and a later one, are not held.
+        restart();
+        assert!(said(1, &two).contains("unanchored: entry 1"), "{}", said(1, &two));
+        assert!(said(2, &two).contains("unanchored: entry 2"), "{}", said(2, &two));
+        assert_eq!(anchored_seq(key), Some(0));
+        // One that cannot be asked is neither.
+        states().lock().remove(key);
+        add_sinks(key, &["nowhere:/x".to_string()]);
+        assert!(said(1, &one).contains("unanchored: not known"), "{}", said(1, &one));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_head_the_last_run_left_is_anchored_after_the_start() {
+        let dir = std::env::temp_dir().join(format!("rdb-anchor-open-test-{}", std::process::id()));
+        let sink = format!("dir:{}", dir.display());
+        let key = "memory:anchor-open-test";
+        let chain = store::chain(key).unwrap();
+        let item = Item { op: super::super::store::OP_INSERT, ledger: 1, row_ts: 1, width: 1, leaf: [7; 32] };
+        let head = chain.lock().append(1, &[item]).unwrap();
+        let opened = || {
+            states().lock().remove(key);
+            add_sinks(key, &[sink.clone()]);
+            note_open(key, &chain);
+            // The worker's, which may be some seconds behind other tests' sinks.
+            for _ in 0..600 {
+                if anchored_seq(key) == Some(1) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            panic!("not anchored: {}", show_lines(key, 1, &head).remove(0));
+        };
+        opened();
+        assert_eq!(holds(&sink, key, 1, &head), Ok(true));
+        // The next start finds it there, and writes nothing.
+        opened();
+        assert!(states().lock().get(key).unwrap().pending.is_none());
+        assert_eq!(read_sink(&sink, key).unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_anchor_cut_short_is_written_again_beside_it() {
+        let dir = std::env::temp_dir().join(format!("rdb-anchor-cut-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sink = format!("dir:{}", dir.display());
+        let (key, head) = ("memory:anchor-cut-test", [3u8; 32]);
+        let text = anchor_text(key, 1, &head, 5);
+        let there = dir.join(store_dir_name(key));
+        let files = || std::fs::read_dir(&there).unwrap().count();
+        std::fs::create_dir_all(&there).unwrap();
+        // As power cuts leave them: nothing of it, and a part.
+        let mut names = anchor_files(there.clone(), anchor_name(1, &head));
+        std::fs::write(names.next().unwrap(), "").unwrap();
+        std::fs::write(names.next().unwrap(), &text[..text.len() - 1]).unwrap();
+        assert_eq!(holds(&sink, key, 1, &head), Ok(false));
+        write(&sink, key, 1, &head, &text).unwrap();
+        assert_eq!(holds(&sink, key, 1, &head), Ok(true));
+        assert_eq!(files(), 3);
+        // The whole one is found from now on.
+        write(&sink, key, 1, &head, &text).unwrap();
+        assert_eq!(files(), 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn two_stores_in_one_directory_of_a_sink_read_their_own_anchors() {
+        let dir = std::env::temp_dir().join(format!("rdb-anchor-two-test-{}", std::process::id()));
+        let sink = format!("dir:{}", dir.display());
+        assert_eq!(store_dir_name("/d/a"), store_dir_name("/d/a_"));
+        for (key, head) in [("/d/a", [1u8; 32]), ("/d/a_", [2u8; 32])] {
+            write(&sink, key, 1, &head, &anchor_text(key, 1, &head, 5)).unwrap();
+        }
+        for (key, head) in [("/d/a", [1u8; 32]), ("/d/a/", [1u8; 32]), ("/d/a_", [2u8; 32])] {
+            assert_eq!(read_sink(&sink, key).unwrap(), [(1, store::hex(&head), 5)], "{key}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn one_writes_a_stores_anchors_at_a_time() {
+        let dir = std::env::temp_dir().join(format!("rdb-anchor-turn-test-{}", std::process::id()));
+        let sink = format!("dir:{}", dir.display());
+        let (key, head) = ("memory:anchor-turn-test", [4u8; 32]);
+        add_sinks(key, &[sink.clone()]);
+        let writing = {
+            let mut s = states().lock();
+            let st = s.get_mut(key).unwrap();
+            st.pending = Some((1, head, Instant::now()));
+            st.writing.clone()
+        };
+        // As the worker, in the middle of this entry.
+        let turn = writing.lock();
+        let commit = std::thread::spawn(move || anchor_now(key));
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!commit.is_finished(), "a commit waits for the one that writes");
+        assert_eq!(holds(&sink, key, 1, &head), Ok(false));
+        drop(turn);
+        commit.join().unwrap();
+        assert_eq!(holds(&sink, key, 1, &head), Ok(true));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

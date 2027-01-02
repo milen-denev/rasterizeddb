@@ -81,11 +81,10 @@ impl<'k> Runs<'k> {
             }
         };
         let Some((rows, held)) = full else { return Ok(()) };
-        let written = self.write(rows);
-        super::room::take(-(held as i64));
-        *self.writing.0.lock().unwrap_or_else(PoisonError::into_inner) -= held;
-        self.writing.1.notify_all();
-        written
+        // (Counted off however the write ends: a worker that waits for it
+        // would wait for ever.)
+        let _off = Writing { of: &self.writing, bytes: held };
+        self.write(rows)
     }
 
     /// `rows` put in order and written as a run.
@@ -101,7 +100,7 @@ impl<'k> Runs<'k> {
     /// `rows` in order, the computed keys after their columns.
     fn sorted(&self, rows: Vec<Batch>) -> Result<Batch, String> {
         let all = Batch::concat(rows, &self.shape);
-        let mut sorted = super::sort::sort(&all, self.keys)?;
+        let mut sorted = super::sort::sort_some(&all, self.keys)?;
         drop(all);
         for k in self.keys {
             if !matches!(k.e.k, K::Col(_)) {
@@ -226,6 +225,20 @@ impl<'k> Runs<'k> {
             sink(Batch::new(out.into_iter().map(ColBuilder::finish).collect(), rows))?;
         }
         Ok(())
+    }
+}
+
+/// Bytes being written, off the count when done or failed.
+struct Writing<'a> {
+    of: &'a (Mutex<usize>, Condvar),
+    bytes: usize,
+}
+
+impl Drop for Writing<'_> {
+    fn drop(&mut self) {
+        super::room::take(-(self.bytes as i64));
+        *self.of.0.lock().unwrap_or_else(PoisonError::into_inner) -= self.bytes;
+        self.of.1.notify_all();
     }
 }
 

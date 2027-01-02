@@ -13,6 +13,11 @@
 //! unchanged row agree. A table no statement reads `xmin` of has no such
 //! column and pays nothing.
 //!
+//! PostgreSQL's `xmin` is an `xid`, of 32 bits, and a client keeps it in as
+//! many. So one that is shown goes out as the lower half of the value
+//! (`wire_types`), and one that is compared with something else than another
+//! `xmin`, or cast, is that half too ([`read_as`]).
+//!
 //! What it is not: the id of the transaction that wrote the row. Nothing
 //! compares it with `txid_current()` here (the engine has none), and a client
 //! that does would need the real one.
@@ -26,6 +31,9 @@ use crate::core::database::Database;
 
 /// The hidden column a table's `xmin` is read from.
 pub const COLUMN: &str = "__row_version";
+
+/// How many of [`rewrite_updates`]'s assignments a session remembers.
+pub(crate) const KEPT: usize = 64;
 
 /// A value no earlier `UPDATE` of the database whose id is `database`
 /// (`Database::id`) wrote: a counter that starts at the clock's microseconds,
@@ -206,6 +214,10 @@ pub async fn ensure(database: &Arc<Database>, sql: &str, except: &[String]) -> R
         missing.retain(|table| !parents.contains(table));
     }
     for table in missing {
+        // Its rows are deleted, never updated: there is no version to keep.
+        if database.schema_view(&table).is_some_and(|view| view.schema().special.is_column_only()) {
+            return Err(format!("0A000: xmin is not supported on column-only table \"{table}\""));
+        }
         let ddl = format!(
             "ALTER TABLE {} ADD COLUMN {COLUMN} bigint NOT NULL DEFAULT 0",
             crate::core::rql::ctas::quote_ident(&table)
@@ -243,15 +255,50 @@ pub fn rewrite_reads(database: &Database, sql: &str) -> Option<String> {
     }) {
         return None;
     }
+    Some(read_as(sql, &spans))
+}
+
+/// `sql` with the `xmin` at each of `spans` read as [`COLUMN`]: the lower half
+/// of it where a client's value, or a cast, meets it.
+fn read_as(sql: &str, spans: &[(usize, usize)]) -> String {
+    use crate::core::sql_scan::starts_with_keyword;
+    // The name before a `.`, back from `at`.
+    let qualified = |at: usize| -> usize {
+        let Some(before) = sql[..at].strip_suffix('.') else { return at };
+        match before.strip_suffix('"') {
+            Some(quoted) => quoted.rfind('"').unwrap_or(at),
+            None => before.bytes().rposition(|b| !crate::core::sql_scan::is_identifier_byte(b)).map_or(0, |p| p + 1),
+        }
+    };
+    let operator = |text: &str| ["<>", "!=", "="].iter().find(|op| text.starts_with(**op)).map(|op| op.len());
     let mut out = String::with_capacity(sql.len() + 32);
     let mut copied = 0;
-    for (a, b) in spans {
-        out.push_str(&sql[copied..a]);
-        out.push_str(COLUMN);
+    for (k, (a, b)) in spans.iter().copied().enumerate() {
+        let start = qualified(a);
+        let (before, after) = (sql[..start].trim_end(), sql[b..].trim_start());
+        let compared = if let Some(length) = operator(after) {
+            // With the next one, `g.xmin = j.xmin`?
+            let other = after[length..].trim_start();
+            let other = sql.len() - other.len();
+            !spans.get(k + 1).is_some_and(|(next, _)| qualified(*next) == other)
+        } else if before.ends_with('=') || before.ends_with("<>") {
+            let left = before.trim_end_matches(['=', '<', '>', '!']).trim_end().len();
+            !(k > 0 && spans[k - 1].1 == left)
+        } else {
+            let mut words = before.rsplit(|c: char| !(c.is_alphanumeric() || c == '_'));
+            let call = before.ends_with('(') && words.nth(1).is_some_and(|w| !w.is_empty() && !["IN", "SELECT", "BY", "AND", "OR", "WHERE", "ON", "NOT"].iter().any(|k| w.eq_ignore_ascii_case(k)));
+            call || after.starts_with("::") || ["AS", "IN", "NOT", "IS"].iter().any(|word| starts_with_keyword(after, word))
+        };
+        out.push_str(&sql[copied..if compared { start } else { a }]);
+        if compared {
+            out.push_str(&format!("({}{COLUMN} % 4294967296)", &sql[start..a]));
+        } else {
+            out.push_str(COLUMN);
+        }
         copied = b;
     }
     out.push_str(&sql[copied..]);
-    Some(out)
+    out
 }
 
 /// `sql` with each `UPDATE` of a table that has [`COLUMN`] (and each `ON
@@ -259,8 +306,9 @@ pub fn rewrite_reads(database: &Database, sql: &str) -> Option<String> {
 /// when there is none. With it, each text put in: no role is asked for a
 /// right to what the engine sets ([`without_added`]). Not one of `parents`,
 /// the partitioned parents: one has the column when an earlier release gave
-/// it one, its partitions do not.
-pub fn rewrite_updates(database: &Database, sql: &str, parents: &[String]) -> Option<(String, Vec<String>)> {
+/// it one, its partitions do not. `earlier`: what was put into this session's
+/// statements lately, which one that is run in parts still has.
+pub fn rewrite_updates(database: &Database, sql: &str, parents: &[String], earlier: &std::collections::VecDeque<String>) -> Option<(String, Vec<String>)> {
     if !crate::core::sql_scan::contains_ignore_ascii_case(sql, b"UPDATE") {
         return None;
     }
@@ -271,6 +319,9 @@ pub fn rewrite_updates(database: &Database, sql: &str, parents: &[String]) -> Op
             && !bytes.get(at + w.len()).is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
     };
     let mut inserts: Vec<(usize, String)> = Vec::new();
+    // What an earlier pass over this text put in: a statement whose parts are
+    // run one by one comes here again. One the client wrote is its own.
+    let mut there: Vec<String> = Vec::new();
     let mut i = 0usize;
     let mut last_insert_target: Option<String> = None;
     while i < bytes.len() {
@@ -318,7 +369,10 @@ pub fn rewrite_updates(database: &Database, sql: &str, parents: &[String]) -> Op
                     j += 1;
                 }
                 if j < bytes.len() {
-                    inserts.push((j + 3, table));
+                    match set_already(&sql[j + 3..]).filter(|set| earlier.iter().any(|e| e == set)) {
+                        Some(set) => there.push(set.to_string()),
+                        None => inserts.push((j + 3, table)),
+                    }
                 }
             }
             i += 6;
@@ -326,12 +380,12 @@ pub fn rewrite_updates(database: &Database, sql: &str, parents: &[String]) -> Op
         }
         i += 1;
     }
-    if inserts.is_empty() {
+    if inserts.is_empty() && there.is_empty() {
         return None;
     }
     let mut out = String::with_capacity(sql.len() + 48 * inserts.len());
     let mut copied = 0;
-    let mut added = Vec::with_capacity(inserts.len());
+    let mut added = there;
     for (at, _) in inserts {
         out.push_str(&sql[copied..at]);
         let set = format!(" {COLUMN} = {},", next_value(database.id));
@@ -341,6 +395,14 @@ pub fn rewrite_updates(database: &Database, sql: &str, parents: &[String]) -> Op
     }
     out.push_str(&sql[copied..]);
     Some((out, added))
+}
+
+/// The assignment [`rewrite_updates`] puts first in a `SET`, if `list`, what
+/// follows the word, begins with one.
+fn set_already(list: &str) -> Option<&str> {
+    let rest = list.strip_prefix(' ')?.strip_prefix(COLUMN)?.strip_prefix(" = ")?;
+    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+    (digits > 0 && rest[digits..].starts_with(',')).then(|| &list[..list.len() - rest.len() + digits + 1])
 }
 
 /// `sql` as it was before [`rewrite_updates`] put `added` in, each once: one
@@ -372,11 +434,33 @@ mod tests {
     }
 
     #[test]
+    fn what_was_put_in_is_known_again() {
+        assert_eq!(set_already(" __row_version = 12, v = 1"), Some(" __row_version = 12,"));
+        for other in [" v = 1", " __row_version = v, v = 1", " __row_version = 12", ""] {
+            assert_eq!(set_already(other), None, "{other}");
+        }
+    }
+
+    #[test]
     fn what_was_added_is_taken_out_once() {
         let added = [format!(" {COLUMN} = 7,"), format!(" {COLUMN} = 8,")];
         let sql = format!("UPDATE t SET {COLUMN} = 7, v = 1; UPDATE u SET {COLUMN} = 8, {COLUMN} = 8, v = 1");
         assert_eq!(without_added(&sql, &added), format!("UPDATE t SET v = 1; UPDATE u SET {COLUMN} = 8, v = 1"));
         assert_eq!(without_added("UPDATE t SET v = 1", &added), "UPDATE t SET v = 1");
+    }
+
+    #[test]
+    fn a_version_a_client_s_value_meets_is_its_lower_half() {
+        let read = |sql: &str| read_as(sql, &word_spans(sql, "xmin"));
+        for (sql, expected) in [
+            ("SELECT t.xmin, id FROM t WHERE g.xmin = j.\"xmin\"", "SELECT t.__row_version, id FROM t WHERE g.__row_version = j.__row_version"),
+            ("UPDATE t SET v = 1 WHERE id = 1 AND t.xmin = 5 RETURNING xmin", "UPDATE t SET v = 1 WHERE id = 1 AND (t.__row_version % 4294967296) = 5 RETURNING __row_version"),
+            ("SELECT xmin::text, \"T a\".xmin AS v FROM t", "SELECT (__row_version % 4294967296)::text, (\"T a\".__row_version % 4294967296) AS v FROM t"),
+            ("SELECT 1 FROM t WHERE '7' = xmin OR xmin IN (1, 2)", "SELECT 1 FROM t WHERE '7' = (__row_version % 4294967296) OR (__row_version % 4294967296) IN (1, 2)"),
+            ("SELECT CAST(xmin AS text), id FROM t WHERE (xmin = 5)", "SELECT CAST((__row_version % 4294967296) AS text), id FROM t WHERE ((__row_version % 4294967296) = 5)"),
+        ] {
+            assert_eq!(read(sql), expected, "{sql}");
+        }
     }
 
     #[test]

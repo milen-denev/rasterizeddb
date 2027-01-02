@@ -1,6 +1,6 @@
 [package]
 name = "rasterizeddb_mq"
-version = "1.0.2"
+version = "2.0.0"
 edition = "2024"
 description = "RasterizedDB's message broker batch format and native wire protocol, shared by the engine and the client"
 repository = "https://github.com/milen-denev/rasterizeddb"

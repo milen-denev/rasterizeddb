@@ -38,7 +38,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 use rasterizeddb_gateway::hooks::{ClientInfo, GATEWAY_TRAFFIC, Observer, StatementStats};
 use rasterizeddb_gateway::meter::Traffic;
@@ -143,7 +143,9 @@ pub struct Ledger {
     /// under `(gateway)` at each flush: off in tests, which share the
     /// process with others.
     take_unmetered: bool,
-    store: OnceLock<Arc<rasterizeddb_client::Client>>,
+    /// The store, once open: another connection when it was closed and
+    /// opened again (a handover that failed).
+    store: RwLock<Option<Arc<rasterizeddb_client::Client>>>,
     pub flush_every: std::time::Duration,
 }
 
@@ -161,7 +163,7 @@ impl Ledger {
             flushing: tokio::sync::Mutex::new(()),
             evict: tokio::sync::Notify::new(),
             take_unmetered,
-            store: OnceLock::new(),
+            store: RwLock::new(None),
             flush_every,
         }
     }
@@ -272,7 +274,13 @@ impl Ledger {
         Ok(written)
     }
 
-    /// What is in memory, as bytes for the process that takes over from
+    /// The store is another process's: nothing is written to it any more, and
+    /// what is counted waits for [`Ledger::export`].
+    pub fn handed_over(&self) {
+        *self.store.write().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// Takes what is in memory, as bytes for the process that takes over from
     /// this one at a handover (`rasterizeddb_gateway::handover`): the store
     /// is that process's by then, so this one cannot write it. One line a
     /// row: the hour, the five counts, then the database (which may hold
@@ -282,7 +290,7 @@ impl Ledger {
             let t = rasterizeddb_gateway::meter::take_unmetered();
             self.add(now_secs(), GATEWAY_TRAFFIC, &Counts::of(&t));
         }
-        let mut rows: Vec<(Key, Counts)> = self.pending().into_iter().collect();
+        let mut rows: Vec<(Key, Counts)> = std::mem::take(&mut *self.drain()).into_iter().collect();
         rows.sort_by(|a, b| a.0.cmp(&b.0));
         let mut out = String::new();
         for ((hour, database), c) in rows {
@@ -319,7 +327,8 @@ impl Ledger {
 
     /// [`Ledger::flush_with`] on the store, once it is open.
     pub async fn flush(&self) -> Result<usize, String> {
-        let Some(store) = self.store.get().cloned() else { return Ok(0) };
+        let store = self.store.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let Some(store) = store else { return Ok(0) };
         self.flush_with(|sql| {
             let store = store.clone();
             async move { store.run(&sql).await.map(|_| ()).map_err(|e| e.to_string()) }
@@ -330,12 +339,12 @@ impl Ledger {
     /// The store is open: its table made, and the flush task started on
     /// `rt` (every `flush_every`, and at once past the bound).
     pub fn start(self: &Arc<Self>, store: Arc<rasterizeddb_client::Client>, rt: &tokio::runtime::Handle) {
-        if self.store.set(store).is_err() {
+        if self.store.write().unwrap_or_else(|e| e.into_inner()).replace(store.clone()).is_some() {
+            // The flush task runs, and writes to this one from now on.
             return;
         }
         let me = self.clone();
         rt.spawn(async move {
-            let store = me.store.get().expect("set above").clone();
             if let Err(e) = store.run(TRAFFIC_TABLE).await {
                 log::error!("the traffic ledger's table could not be made ({e}): traffic is counted in memory only until it can");
             }
@@ -575,6 +584,7 @@ mod tests {
         old.add(7200 + 5, "acme", &Counts { in_wire: 1, in_plain: 2, out_wire: 3, out_plain: 4, statements: 5 });
         old.add(3600, "two words", &Counts { in_wire: 9, ..Counts::default() });
         let state = old.export();
+        assert!(old.export().is_empty(), "given once");
         let new = Ledger::with_bound(std::time::Duration::from_secs(60), 100, false);
         new.add(7200, "acme", &Counts { statements: 1, ..Counts::default() });
         assert_eq!(new.import(&state), 2);

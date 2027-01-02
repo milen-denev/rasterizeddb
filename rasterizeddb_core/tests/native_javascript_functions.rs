@@ -31,6 +31,12 @@ struct Harness {
 
 impl Harness {
     async fn start() -> Harness {
+        // This binary is no server: its JavaScript runs in workers of the one
+        // Cargo built beside it.
+        rasterizeddb_core::core::js::use_program(
+            env!("CARGO_BIN_EXE_rasterizeddb_core").into(),
+            vec![rasterizeddb_core::core::js::WORKER_ARGUMENT.into()],
+        );
         let dir = tempfile::Builder::new().prefix("rdb_njs").tempdir().expect("a temp dir");
         let socket_path = dir.path().join("n.sock");
         let data = dir.path().join("data");

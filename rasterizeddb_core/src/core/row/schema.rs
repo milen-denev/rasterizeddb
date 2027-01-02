@@ -234,6 +234,17 @@ impl SchemaField {
         }
     }
 
+    /// [`Self::literal_type`], and an array column with its element type.
+    pub fn declared_type(&self) -> DbType {
+        use crate::core::rql::type_modifier::{described_element, TextTypmod};
+        match (&self.db_type, self.text_typmod()) {
+            (DbType::ARRAY, Some(TextTypmod::Element(code))) => {
+                described_element(code).map_or(DbType::ARRAY, DbType::ARRAYOF)
+            }
+            _ => self.literal_type(),
+        }
+    }
+
     pub fn set_unique(&mut self) {
         self.is_unique = true;
     }
@@ -765,11 +776,15 @@ impl TableSchema {
         let keys: Vec<String> = self
             .unique_keys
             .iter()
-            .filter(|k| !k.is_deleted && k.predicate.is_none() && k.columns.len() == 1)
+            // (Two rows may have a deferrable one's value for a while.)
+            .filter(|k| !k.is_deleted && k.is_whole() && k.columns.len() == 1 && !k.deferral.deferrable())
             .map(|k| k.columns[0].clone())
             .collect();
         for field in self.fields.iter_mut() {
             field.determines_row = keys.iter().any(|c| c.eq_ignore_ascii_case(&field.name));
+        }
+        if self.unique_keys.iter().any(|k| !k.is_deleted && k.deferral.deferrable()) {
+            crate::core::rql::deferred_constraints::note_deferrable_key();
         }
     }
 
@@ -809,7 +824,8 @@ impl TableSchema {
         let mut buffer = MEMORY_POOL.acquire(TABLE_SIZE);
         schema_io
             .read_data_into_buffer(&mut 0, &mut buffer.into_slice_mut())
-            .await?;
+            .await
+            .map_err(|e| crate::core::torn_tail::unread(&schema_io.get_name(), &e))?;
 
         let mut table_schema = match TableSchema::from_vec(&buffer.into_slice()) {
             Ok(s) => s,
@@ -828,22 +844,22 @@ impl TableSchema {
                 table_schema.incarnation = parse_incarnation(&record).unwrap_or(0);
             }
         }
-        let mut field_io = schema_io
-            .create_new(format!(
-                "{}_{}",
-                schema_io.get_name().replace(".db", ""),
-                "FIELDS.db"
-            ))
-            .await;
-        let mut field_iterator = SchemaFieldIterator::new(&mut field_io).await?;
+        let fields_file = format!("{}_{}", schema_io.get_name().replace(".db", ""), "FIELDS.db");
+        let mut field_io = crate::core::torn_tail::open_sidecar(&*schema_io, fields_file.clone()).await?;
+        let mut field_iterator =
+            SchemaFieldIterator::new(&mut field_io).await.map_err(|e| crate::core::torn_tail::unread(&fields_file, &e))?;
 
         let mut all_fields: SmallVec<[SchemaField; 20]> = SmallVec::new();
 
-        while let Ok(mut fields) = field_iterator.next_schema_fields().await {
-            if fields.is_empty() {
-                break;
+        loop {
+            match field_iterator.next_schema_fields().await {
+                Ok(mut fields) if !fields.is_empty() => all_fields.append(&mut fields),
+                Ok(_) => break,
+                // A record that is no field ends them.
+                Err(e) if e.kind() == io::ErrorKind::InvalidData => break,
+                // One that did not read is not a column the table lacks.
+                Err(e) => return Err(crate::core::torn_tail::unread(&fields_file, &e)),
             }
-            all_fields.append(&mut fields);
         }
 
         // Deduplicate by field name. The tie-break is load-bearing, and it used
@@ -889,15 +905,15 @@ impl TableSchema {
         deduped.sort_by_key(|f| f.write_order);
 
         table_schema.fields = deduped;
-        table_schema.foreign_keys = crate::core::rql::foreign_key::load(schema_io.clone()).await;
-        table_schema.defaults = crate::core::rql::column_default::load(schema_io.clone()).await;
-        table_schema.json_columns = crate::core::rql::json_map::load(schema_io.clone()).await;
-        table_schema.path_indexes = crate::core::rql::path_index::load(schema_io.clone()).await;
-        table_schema.secondary_indexes = crate::core::index::decl::load(schema_io.clone()).await;
-        table_schema.unique_keys = crate::core::rql::unique_key::load(schema_io.clone()).await;
+        table_schema.foreign_keys = crate::core::rql::foreign_key::load(schema_io.clone()).await?;
+        table_schema.defaults = crate::core::rql::column_default::load(schema_io.clone()).await?;
+        table_schema.json_columns = crate::core::rql::json_map::load(schema_io.clone()).await?;
+        table_schema.path_indexes = crate::core::rql::path_index::load(schema_io.clone()).await?;
+        table_schema.secondary_indexes = crate::core::index::decl::load(schema_io.clone()).await?;
+        table_schema.unique_keys = crate::core::rql::unique_key::load(schema_io.clone()).await?;
         table_schema.refresh_key_marks();
         table_schema.type_modifiers =
-            crate::core::rql::type_modifier::load(schema_io.clone()).await;
+            crate::core::rql::type_modifier::load(schema_io.clone()).await?;
         // Copied onto the fields, because the planner is handed the schema and
         // never sees the sidecar. See `SchemaField::scale`.
         for field in table_schema.fields.iter_mut() {
@@ -920,11 +936,11 @@ impl TableSchema {
             .iter()
             .any(|m| !m.is_deleted && m.column.starts_with(crate::core::rql::type_modifier::DICTIONARY_MARKER))
         {
-            crate::core::compression::sidecar::load(&schema_io).await;
+            crate::core::compression::sidecar::load(&schema_io).await?;
         }
         table_schema.refresh_compression();
-        table_schema.generated = crate::core::rql::generated::load(schema_io.clone()).await;
-        table_schema.checks = crate::core::rql::check::load(schema_io.clone()).await;
+        table_schema.generated = crate::core::rql::generated::load(schema_io.clone()).await?;
+        table_schema.checks = crate::core::rql::check::load(schema_io.clone()).await?;
         // A ledger table's or vault's policy records. A read that fails is
         // the table's open failing: run with no policy, it would be run
         // unguarded or refused for the wrong reason.
@@ -934,7 +950,10 @@ impl TableSchema {
         // A check this binary keeps unenforced, or cannot compile (stored by
         // an older one), is said in the log when the table opens: it was said
         // only to the session that declared it.
-        for check in table_schema.checks.iter().filter(|c| !c.is_deleted) {
+        // One that calls a function is judged by the write, which refuses the
+        // row it cannot be asked for: its text may stand here without the
+        // function (`stored_calls::encode`).
+        for check in table_schema.checks.iter().filter(|c| !c.is_deleted && c.written.is_none()) {
             match crate::core::rql::executor::check_status(&check.expression, &table_schema.fields) {
                 Ok(None) => {}
                 Ok(Some(why)) => crate::core::rql::executor::report_unenforced_once(&table_schema.name, &check.name, &why, true),
@@ -1131,12 +1150,12 @@ impl TableSchema {
         is_unique: bool,
     ) -> io::Result<()> {
         let mut field_io = schema_io
-            .create_new(format!(
+            .try_create_new(format!(
                 "{}_{}",
                 schema_io.get_name().replace(".db", ""),
                 "FIELDS.db"
             ))
-            .await;
+            .await?;
 
         // `self.fields` is the authority for what this schema already holds:
         // `load` populates it from storage, and each `add_field` appends to it.
@@ -1180,7 +1199,7 @@ impl TableSchema {
     ) -> Result<(), String> {
         let filtered: String = to
             .chars()
-            .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .filter(|c| c.is_alphanumeric() || *c == '_')
             .collect();
         if filtered != to {
             return Err(format!(
@@ -1193,12 +1212,13 @@ impl TableSchema {
         }
 
         let mut field_io = schema_io
-            .create_new(format!(
+            .try_create_new(format!(
                 "{}_{}",
                 schema_io.get_name().replace(".db", ""),
                 "FIELDS.db"
             ))
-            .await;
+            .await
+            .map_err(|e| e.to_string())?;
 
         let mut position = 0u64;
         let mut found = false;

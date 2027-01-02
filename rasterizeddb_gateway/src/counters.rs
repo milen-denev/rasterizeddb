@@ -24,6 +24,8 @@ pub struct Counters {
     pub template_hits: u64,
     pub template_misses: u64,
     pub template_refuted: u64,
+    /// Statements routed again because a shard's schema had moved.
+    pub schema_moves: u64,
     pub classify_errors: u64,
     pub retries: u64,
     pub lost_08007: u64,
@@ -34,6 +36,12 @@ pub struct Counters {
     pub shard_waits: u64,
     pub shard_waits_ended: u64,
     pub shard_wait_micros: u64,
+    /// Sessions that came to hold what no other shard session can be given
+    /// (a temporary table, an advisory lock, a cursor), those that no longer
+    /// do, and those ended because it was gone (`session_state_lost`).
+    pub state_sessions: u64,
+    pub state_sessions_ended: u64,
+    pub state_lost: u64,
     pub refused_no_key: u64,
     pub refused_cross_shard: u64,
     pub refusals_other: u64,
@@ -66,8 +74,8 @@ impl Counters {
             ($($f:ident),*) => {$( self.$f += o.$f; )*};
         }
         sum!(
-            statements, routed, fan_outs, broadcasts, broadcasts_too_large, role_statements, template_hits, template_misses, template_refuted, classify_errors, retries,
-            lost_08007, down_08006, shard_waits, shard_waits_ended, shard_wait_micros, refused_no_key, refused_cross_shard, refusals_other, bytes_in, bytes_out,
+            statements, routed, fan_outs, broadcasts, broadcasts_too_large, role_statements, template_hits, template_misses, template_refuted, schema_moves, classify_errors, retries,
+            lost_08007, down_08006, shard_waits, shard_waits_ended, shard_wait_micros, state_sessions, state_sessions_ended, state_lost, refused_no_key, refused_cross_shard, refusals_other, bytes_in, bytes_out,
             sessions_opened, sessions_closed, virtual_sessions, virtual_sessions_reused, auth_failures, panics, map_refreshes, compressed_out,
             compressed_in, compression_saved_bytes
         );
@@ -106,6 +114,7 @@ impl Counters {
             ("template_hits", self.template_hits.to_string()),
             ("template_misses", self.template_misses.to_string()),
             ("route_template_refuted", self.template_refuted.to_string()),
+            ("schema_moves", self.schema_moves.to_string()),
             ("classify_errors", self.classify_errors.to_string()),
             ("retries", self.retries.to_string()),
             ("lost_08007", self.lost_08007.to_string()),
@@ -113,6 +122,8 @@ impl Counters {
             ("shard_down_waits", self.shard_waits.to_string()),
             ("shard_down_waiting", self.shard_waits.saturating_sub(self.shard_waits_ended).to_string()),
             ("shard_down_wait_ms", (self.shard_wait_micros / 1000).to_string()),
+            ("sessions_with_state", self.state_sessions.saturating_sub(self.state_sessions_ended).to_string()),
+            ("sessions_state_lost", self.state_lost.to_string()),
             ("refused_no_route_key", self.refused_no_key.to_string()),
             ("refused_cross_shard", self.refused_cross_shard.to_string()),
             ("refusals_other", self.refusals_other.to_string()),

@@ -55,7 +55,13 @@ use serde::{Deserialize, Serialize};
 /// ([`SEALED_NAMES_PREFIX`]) and its bundles and snapshot entries are
 /// envelopes under its key (docs/customer-keys.md §4). A version-5 reader
 /// would create files named after the sealed lists and replay ciphertext.
-pub const MANIFEST_VERSION: u32 = 7;
+///
+/// 7: a file may be stored in pieces ([`FileObject::pieces`]).
+///
+/// 8: the catalogue itself is sealed ([`Manifest::sealed`], `backup::crypt`).
+/// What is readable of it lists no snapshot, so a version-7 reader has to
+/// refuse it by number rather than find the prefix empty.
+pub const MANIFEST_VERSION: u32 = 8;
 
 /// A `files` entry of a snapshot or a bundle that stands for a customer-
 /// controlled database's file names: `~sealed-names/<db>/<base64>`, the
@@ -209,6 +215,29 @@ pub struct Manifest {
     /// the list and restores without them, as it always did.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sidecars: Vec<SidecarShipment>,
+    /// Named points a restore can stop at ([`super::marks`]). An older build
+    /// ignores the list, and drops it when it next writes the catalogue.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub marks: Vec<super::marks::BackupMark>,
+    /// Where this catalogue was copied from, in a second bucket or prefix
+    /// (`backup::copy`), and when. `None` for one its own server writes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copied_from: Option<CopiedFrom>,
+    /// The wrapped keys of an encrypted backup (`backup::crypt`), beside
+    /// [`Self::sealed`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encryption: Option<super::crypt::EncryptionHeader>,
+    /// The catalogue of an encrypted backup, compressed, sealed, base64. Every
+    /// other field but the instance and the time is then empty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sealed: Option<String>,
+}
+
+/// The origin of a copied catalogue.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CopiedFrom {
+    pub source: String,
+    pub copied_at: u64,
 }
 
 /// One shipment of a database's sidecar directory: the ledger chain, the
@@ -318,6 +347,10 @@ impl Manifest {
             cuts: Vec::new(),
             fences: Vec::new(),
             sidecars: Vec::new(),
+            copied_from: None,
+            encryption: None,
+            sealed: None,
+            marks: Vec::new(),
         }
     }
 
@@ -338,6 +371,19 @@ impl Manifest {
     /// `decode` as a build that understands versions up to `understood` would
     /// run it. Separate so a test can play the part of an older reader.
     pub fn decode_understanding(bytes: &[u8], understood: u32) -> std::io::Result<Self> {
+        let manifest = Self::decode_outer(bytes, understood)?;
+        if manifest.sealed.is_some() || manifest.encryption.is_some() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "the backup catalogue is encrypted: give its key provider with --s3-encryption-key",
+            ));
+        }
+        Ok(manifest)
+    }
+
+    /// The catalogue as it is stored, which for an encrypted one is only its
+    /// envelope: `backup::crypt` opens it.
+    pub(super) fn decode_outer(bytes: &[u8], understood: u32) -> std::io::Result<Self> {
         let manifest: Manifest = serde_json::from_slice(bytes)
             .map_err(|e| std::io::Error::other(format!("backup manifest is unreadable: {e}")))?;
         if manifest.version > understood {
@@ -355,7 +401,9 @@ impl Manifest {
     /// build can still restore from.
     pub fn required_version(&self) -> u32 {
         let sealed = |files: &[String]| files.iter().any(|f| f.starts_with(SEALED_NAMES_PREFIX));
-        if self.snapshots.iter().any(|s| s.objects.iter().any(|o| !o.pieces.is_empty())) {
+        if self.sealed.is_some() {
+            8
+        } else if self.snapshots.iter().any(|s| s.objects.iter().any(|o| !o.pieces.is_empty())) {
             7
         } else if self.snapshots.iter().any(|s| sealed(&s.files)) || self.segments.iter().any(|s| sealed(&s.files)) {
             6
@@ -437,6 +485,36 @@ impl Manifest {
         out
     }
 
+    /// Every object this catalogue names. One reused by several snapshots
+    /// comes once for each.
+    pub fn object_keys(&self) -> impl Iterator<Item = &str> {
+        self.snapshots
+            .iter()
+            .flat_map(|s| s.keys())
+            .chain(self.segments.iter().map(|s| s.key.as_str()))
+            .chain(self.sidecars.iter().map(|s| s.key.as_str()))
+    }
+
+    /// This catalogue for its objects under another prefix.
+    pub fn rebased(&self, from: &str, to: &str) -> Self {
+        let mut out = self.clone();
+        let rebase = |key: &mut String| {
+            if let Some(rest) = key.strip_prefix(from).filter(|_| !key.is_empty()) {
+                *key = format!("{to}{rest}");
+            }
+        };
+        for snapshot in &mut out.snapshots {
+            rebase(&mut snapshot.key);
+            for object in &mut snapshot.objects {
+                rebase(&mut object.key);
+                object.pieces.iter_mut().for_each(|p| rebase(&mut p.key));
+            }
+        }
+        out.segments.iter_mut().for_each(|s| rebase(&mut s.key));
+        out.sidecars.iter_mut().for_each(|s| rebase(&mut s.key));
+        out
+    }
+
     /// Snapshots newest first.
     ///
     /// Ordered by `sequence`, which is monotonic; the timestamp and commit
@@ -501,6 +579,7 @@ impl Manifest {
             RecoveryTarget::Lsn(lsn) => s.end_lsn <= *lsn,
             RecoveryTarget::Time(unix) => s.finished_at <= *unix,
             RecoveryTarget::Snapshot(id) => &s.id == id,
+            RecoveryTarget::Mark(name) => self.mark(name).is_some_and(|m| m.cut().serves(s)),
         };
         self.snapshots_newest_first()
             .into_iter()
@@ -668,6 +747,37 @@ pub struct SnapshotEntry {
     /// Empty for a snapshot taken before generations.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub generations: Vec<DbGeneration>,
+    /// How many snapshots in a row, this one included, could reuse what an
+    /// earlier one stored: 0 for a full snapshot, which reuses nothing. What
+    /// `--s3-full-every` counts.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub incremental_depth: u32,
+    /// When the full snapshot this one builds on finished; 0 for a full one,
+    /// and for one taken before this was recorded.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub full_at: u64,
+}
+
+fn is_zero<T: Default + PartialEq>(n: &T) -> bool {
+    *n == T::default()
+}
+
+impl SnapshotEntry {
+    /// Every object a restore of this snapshot reads, but the log's.
+    pub fn keys(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.key.as_str()).chain(self.objects.iter().flat_map(FileObject::keys))
+    }
+
+    /// The snapshots before this one whose objects it reuses: none for a full
+    /// one. Told by the object names, `snapshots/<id>/…`.
+    pub fn reuses(&self) -> std::collections::BTreeSet<&str> {
+        self.objects
+            .iter()
+            .flat_map(FileObject::keys)
+            .filter_map(|key| key.rsplit('/').nth(1))
+            .filter(|id| *id != self.id)
+            .collect()
+    }
 }
 
 /// A table on a key/value store, copied into a snapshot.
@@ -1023,6 +1133,24 @@ impl Manifest {
     }
 }
 
+/// What a retention pass took out of the catalogue ([`Manifest::retire`]).
+pub(super) struct Retired {
+    pub(super) snapshots: Vec<SnapshotEntry>,
+    segments: Vec<SegmentEntry>,
+    fences: Vec<ArchivedFence>,
+    marks: Vec<super::marks::BackupMark>,
+    sidecars: Vec<SidecarShipment>,
+    /// Object keys to delete.
+    pub(super) doomed: Vec<String>,
+}
+
+/// Removes what `keep` declines from `list`, and returns it.
+fn take_out<T>(list: &mut Vec<T>, keep: impl Fn(&T) -> bool) -> Vec<T> {
+    let (kept, out) = std::mem::take(list).into_iter().partition(keep);
+    *list = kept;
+    out
+}
+
 /// What a retention pass decided.
 pub struct RetentionPlan {
     /// Snapshots to keep, newest first.
@@ -1036,6 +1164,56 @@ pub struct RetentionPlan {
 }
 
 impl Manifest {
+    /// Applies [`Self::plan_retention_with`] to this catalogue. `None` when
+    /// it removes nothing.
+    pub(super) fn retire(
+        &mut self,
+        keep: usize,
+        changes: usize,
+        pinned: &std::collections::HashSet<String>,
+    ) -> Option<Retired> {
+        let plan = self.plan_retention_with(keep, changes, pinned);
+        if plan.doomed.is_empty() {
+            return None;
+        }
+        let survives = |s: &SnapshotEntry| plan.snapshots.iter().any(|kept| kept.id == s.id);
+        let snapshots = take_out(&mut self.snapshots, survives);
+        self.snapshots = plan.snapshots;
+        let needed: std::collections::HashSet<String> = plan.segments.iter().map(|s| s.key.clone()).collect();
+        let segments = take_out(&mut self.segments, |s| needed.contains(&s.key));
+        self.segments = plan.segments;
+        // A fence goes with the bundle it is in: one whose bundle no
+        // survivor replays is behind every snapshot kept.
+        let kept: std::collections::HashSet<u64> = self.segments.iter().map(|s| s.sequence).collect();
+        let fences = take_out(&mut self.fences, |f| kept.contains(&f.segment_sequence));
+        // A mark no snapshot kept can be restored to goes with them.
+        let served: Vec<String> =
+            self.marks.iter().filter(|m| self.snapshot_for_mark(m).is_some()).map(|m| m.name.clone()).collect();
+        let marks = take_out(&mut self.marks, |m| served.contains(&m.name));
+        // A sidecar shipment below every kept snapshot's first sequence
+        // is applied by no restore: each starts from its snapshot's
+        // full shipment, which is at or above it.
+        let floors: Option<Vec<u64>> = self.snapshots.iter().map(|s| s.first_segment_sequence).collect();
+        let sidecars = match floors.and_then(|f| f.into_iter().min()) {
+            Some(floor) => take_out(&mut self.sidecars, |s| s.sequence >= floor),
+            None => Vec::new(),
+        };
+        let mut doomed = plan.doomed;
+        doomed.extend(sidecars.iter().map(|s| s.key.clone()));
+        Some(Retired { snapshots, segments, fences, marks, sidecars, doomed })
+    }
+
+    /// Undoes [`Self::retire`], whatever was added since.
+    pub(super) fn put_back(&mut self, retired: Retired) {
+        self.snapshots.extend(retired.snapshots);
+        self.snapshots = self.snapshots_newest_first().into_iter().cloned().collect();
+        self.segments.extend(retired.segments);
+        self.segments = self.segments_ordered().into_iter().cloned().collect();
+        self.fences.splice(0..0, retired.fences);
+        self.marks.splice(0..0, retired.marks);
+        self.sidecars.splice(0..0, retired.sidecars);
+    }
+
     /// Decides what retention would remove, without removing it.
     ///
     /// Separated from the deletion so the rule can be tested without a network:
@@ -1273,6 +1451,8 @@ pub enum RecoveryTarget {
     Time(u64),
     /// This snapshot exactly, with no log replay beyond making it consistent.
     Snapshot(String),
+    /// Through a named mark, every log at its own sequence there. Exact.
+    Mark(String),
 }
 
 impl RecoveryTarget {
@@ -1308,6 +1488,8 @@ impl RecoveryTarget {
         match self {
             RecoveryTarget::Latest => None,
             RecoveryTarget::Snapshot(_) => Some(window_end),
+            // A restore at a mark takes its cut (`resolve_cut`) instead.
+            RecoveryTarget::Mark(name) => manifest.mark(name).and_then(|m| m.cut().ceiling_for(database)),
             RecoveryTarget::Time(unix) => {
                 let ceiling = manifest
                     .segments_for(database)
@@ -1358,13 +1540,16 @@ impl RecoveryTarget {
         manifest: &Manifest,
         snapshot: &SnapshotEntry,
     ) -> std::io::Result<Option<LogCut>> {
+        if let RecoveryTarget::Mark(name) = self {
+            return Ok(manifest.mark(name).map(|m| m.cut()));
+        }
         if snapshot.locations.is_empty() {
             return Ok(None);
         }
         let own = LogCut::from_windows(snapshot);
         let serving = manifest.cuts.iter().filter(|cut| cut.serves(snapshot));
         let chosen = match self {
-            RecoveryTarget::Snapshot(_) => own,
+            RecoveryTarget::Snapshot(_) | RecoveryTarget::Mark(_) => own,
             RecoveryTarget::Latest => serving.last().cloned().unwrap_or(own),
             RecoveryTarget::Time(unix) => serving
                 .filter(|cut| cut.archived_at <= *unix)
@@ -1396,6 +1581,8 @@ mod tests {
         // Sequence derived from the LSN so the fixtures stay in the order the
         // tests read them as being in.
         SnapshotEntry {
+            incremental_depth: 0,
+            full_at: 0,
             id: id.to_string(),
             sequence: end_lsn / 100,
             key: format!("snapshots/{id}.rdba.zst"),

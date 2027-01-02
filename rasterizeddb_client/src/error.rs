@@ -6,10 +6,23 @@ use rastcp::error::RastcpError;
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum Error {
-    /// The connection failed: it could not be opened, it closed, or the answer
-    /// did not come within the timeout. The statement may or may not have
-    /// run; nothing is sent again.
+    /// The connection failed: it closed, or the answer did not come within the
+    /// timeout, or the login was refused. The statement may or may not have
+    /// run; nothing is sent again. A statement that was certainly not sent is
+    /// [`Error::NotSent`].
     Transport(RastcpError),
+    /// The connection failed before the statement was sent: none could be
+    /// opened, or it closed while the statement waited to be written.
+    /// Nothing ran ([`Error::is_safe_to_retry`]). [`Error::is_transport`]
+    /// and the questions about how a connection failed answer for it as for
+    /// [`Error::Transport`].
+    NotSent(RastcpError),
+    /// A gateway answered "not now" (SQLSTATE `57P03`: the shard is being
+    /// replaced, or is away) before anything of the statement ran, or, in a
+    /// [`Transaction`](crate::Transaction), before its COMMIT. The text is
+    /// the gateway's own message. A `57P03` that does not promise this is
+    /// [`Error::Server`].
+    Refused(String),
     /// The server ran the statement, or tried to, and refused it. The text is
     /// the server's own message.
     Server(String),
@@ -98,7 +111,48 @@ pub enum Error {
     File(String),
 }
 
+/// The SQLSTATE an error message carries: at its end, as a server writes it
+/// (`… (SQLSTATE xxxxx)`), or at its start, as a gateway writes its own
+/// (`57P03: …`). Every code has a digit, which a word before a colon has not.
+fn code_of(message: &str) -> Option<&str> {
+    if let Some(rest) = message.strip_suffix(')') {
+        if let Some(at) = rest.rfind("(SQLSTATE ") {
+            let code = &rest[at + "(SQLSTATE ".len()..];
+            if code.len() == 5 && code.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                return Some(code);
+            }
+        }
+    }
+    let (code, _) = message.split_once(": ")?;
+    (code.len() == 5
+        && code.bytes().all(|b| b.is_ascii_digit() || b.is_ascii_uppercase())
+        && code.bytes().any(|b| b.is_ascii_digit()))
+    .then_some(code)
+}
+
 impl Error {
+    /// A connection that could not be opened, or closed before the statement
+    /// was sent. A login refused for who asks stays [`Error::Transport`]:
+    /// asking again is refused again, while "not now" may pass.
+    pub(crate) fn not_sent(e: RastcpError) -> Self {
+        let lasting = match &e {
+            RastcpError::AuthenticationError(message) => !code_of(message)
+                .is_some_and(|code| ["08", "53", "57"].iter().any(|class| code.starts_with(class))),
+            RastcpError::Tls(_) | RastcpError::CertificateLoading(_) => true,
+            _ => false,
+        };
+        if lasting { Error::Transport(e) } else { Error::NotSent(e) }
+    }
+
+    /// A server error with `57P03` as [`Error::Refused`]: for a caller who
+    /// knows that nothing ran.
+    pub(crate) fn refused(self) -> Self {
+        match self {
+            Error::Server(message) if code_of(&message) == Some("57P03") => Error::Refused(message),
+            other => other,
+        }
+    }
+
     pub(crate) fn column(index: usize, message: impl Into<String>) -> Self {
         Error::Column {
             index,
@@ -111,7 +165,27 @@ impl Error {
     /// transaction whose connection failed ([`Error::TransactionLost`]) is
     /// one too.
     pub fn is_transport(&self) -> bool {
-        matches!(self, Error::Transport(_) | Error::TransactionLost { .. })
+        matches!(self, Error::Transport(_) | Error::NotSent(_) | Error::TransactionLost { .. })
+    }
+
+    /// Whether it is certain that nothing of the work took effect, so that
+    /// running it again cannot do it twice. Outside a transaction the work is
+    /// the statement; inside one it is the whole transaction, from its start.
+    ///
+    /// True for a serialization failure or a deadlock
+    /// ([`Error::is_retryable`]), for a statement that was not sent
+    /// ([`Error::NotSent`]), for a gateway's "not now" that promises it
+    /// ([`Error::Refused`]), and for a transaction whose connection was lost
+    /// before its COMMIT ([`Error::TransactionLost`], unless
+    /// [`Error::is_commit_outcome_unknown`]). False for every failure after a
+    /// statement was sent outside a transaction, SQLSTATE `57P01` among them:
+    /// it may have run.
+    pub fn is_safe_to_retry(&self) -> bool {
+        match self {
+            Error::NotSent(_) | Error::Refused(_) => true,
+            Error::TransactionLost { commit_outcome_unknown, .. } => !commit_outcome_unknown,
+            _ => self.is_retryable(),
+        }
     }
 
     /// Whether a transaction's connection was lost ([`Error::TransactionLost`]).
@@ -158,7 +232,10 @@ impl Error {
     /// still be running on the server: a timeout here does not stop it. See
     /// [`Error::is_server_timeout`] for the server's own timeout.
     pub fn is_timeout(&self) -> bool {
-        matches!(self, Error::Transport(RastcpError::ConnectionTimeout))
+        matches!(
+            self,
+            Error::Transport(RastcpError::ConnectionTimeout) | Error::NotSent(RastcpError::ConnectionTimeout)
+        )
     }
 
     /// Whether an answer was longer than
@@ -167,7 +244,11 @@ impl Error {
     /// was closed (the next statement opens another). Select fewer rows or
     /// columns at once, page with `LIMIT`, or raise the limit.
     pub fn is_message_too_large(&self) -> bool {
-        matches!(self, Error::Transport(RastcpError::MessageTooLarge { .. }))
+        matches!(
+            self,
+            Error::Transport(RastcpError::MessageTooLarge { .. })
+                | Error::NotSent(RastcpError::MessageTooLarge { .. })
+        )
     }
 
     /// Whether a ledger table or vault refused the statement because a
@@ -193,6 +274,7 @@ impl Error {
         matches!(
             self,
             Error::Transport(RastcpError::ConnectionClosed | RastcpError::Io(_))
+                | Error::NotSent(RastcpError::ConnectionClosed | RastcpError::Io(_))
                 | Error::TransactionLost { .. }
         )
     }
@@ -217,14 +299,15 @@ impl Error {
     /// The server ends each error message with `(SQLSTATE xxxxx)`, the
     /// code PostgreSQL's protocol would carry for it (`23505` for a unique
     /// violation, `42P01` for a missing table); that code is returned. A
+    /// gateway begins its own errors with the code instead (`57P03: …`). A
     /// server older than 1.3 coded only errors inside a transaction and a
     /// few others, and this is `None` for the rest.
     pub fn sqlstate(&self) -> Option<&str> {
-        let message = self.server_message()?;
-        let rest = message.strip_suffix(')')?;
-        let at = rest.rfind("(SQLSTATE ")?;
-        let code = &rest[at + "(SQLSTATE ".len()..];
-        (code.len() == 5 && code.bytes().all(|b| b.is_ascii_alphanumeric())).then_some(code)
+        match self {
+            // Kept where a router has put a shard's name in front.
+            Error::Refused(_) => Some("57P03"),
+            _ => code_of(self.server_message()?),
+        }
     }
 
     /// Whether the server refused a statement for a conflict with a
@@ -250,7 +333,7 @@ impl Error {
     /// The server's message, when the server refused the statement.
     pub fn server_message(&self) -> Option<&str> {
         match self {
-            Error::Server(message) => Some(message),
+            Error::Server(message) | Error::Refused(message) => Some(message),
             _ => None,
         }
     }
@@ -285,7 +368,8 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Error::Transport(e) => write!(f, "transport: {e}"),
-            Error::Server(message) => write!(f, "server: {message}"),
+            Error::NotSent(e) => write!(f, "transport: {e} (the statement was not sent)"),
+            Error::Server(message) | Error::Refused(message) => write!(f, "server: {message}"),
             Error::Protocol(message) => write!(f, "protocol: {message}"),
             Error::Param(message) => write!(f, "parameter: {message}"),
             Error::Column { index, message } => write!(f, "column {index}: {message}"),
@@ -331,7 +415,7 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Error::Transport(e) => Some(e),
+            Error::Transport(e) | Error::NotSent(e) => Some(e),
             _ => None,
         }
     }
@@ -363,5 +447,42 @@ mod tests {
         assert!(closed.is_connection_lost() && !closed.is_timeout());
         assert!(lost.is_connection_lost());
         assert!(!server.is_timeout() && !server.is_message_too_large() && !server.is_connection_lost());
+    }
+
+    #[test]
+    fn only_what_certainly_did_not_run_is_safe_to_retry() {
+        let server = |text: &str| Error::Server(text.to_string());
+        for safe in [
+            server("could not serialize (SQLSTATE 40001)"),
+            server("deadlock (SQLSTATE 40P01)"),
+            server("57P03: the shard is being replaced").refused(),
+            Error::not_sent(RastcpError::ConnectionClosed),
+            Error::not_sent(RastcpError::AuthenticationError("57P03: not now".into())),
+            Error::TransactionLost { commit_outcome_unknown: false, message: String::new() },
+        ] {
+            assert!(safe.is_safe_to_retry(), "{safe}");
+        }
+        for unsafe_ in [
+            server("57P03: the shard is being replaced"),
+            server("57P01: the gateway is stopping").refused(),
+            server("terminating connection (SQLSTATE 57P01)").refused(),
+            server("08007: the outcome is unknown").refused(),
+            Error::Transport(RastcpError::ConnectionClosed),
+            Error::Transport(RastcpError::ConnectionTimeout),
+            Error::not_sent(RastcpError::AuthenticationError("password authentication failed".into())),
+            Error::TransactionLost { commit_outcome_unknown: true, message: String::new() },
+        ] {
+            assert!(!unsafe_.is_safe_to_retry(), "{unsafe_}");
+        }
+    }
+
+    #[test]
+    fn a_code_is_read_at_either_end() {
+        let code = |text: &str| Error::Server(text.to_string()).sqlstate().map(str::to_string);
+        assert_eq!(code("no such table (SQLSTATE 42P01)").as_deref(), Some("42P01"));
+        assert_eq!(code("08006: shard 0: refused").as_deref(), Some("08006"));
+        assert_eq!(code("57P03: x (SQLSTATE 40001)").as_deref(), Some("40001"));
+        assert_eq!(code("ERROR: not a code"), None);
+        assert_eq!(code("no code"), None);
     }
 }

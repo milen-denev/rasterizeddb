@@ -18,9 +18,3 @@ tempfile = "3"
 # (`index_store::gate::test_mint`). Only the tests: the library takes them as
 # parameters, so it builds without the feature.
 rasterizeddb_core = { path = "../rasterizeddb_core", features = ["test_tokens"] }
-
-[features]
-# Mirrors the core flag so the whole suite can be run against the long-row
-# pointer layout, which changes ROW_POINTER_RECORD_LEN and therefore the
-# slot arithmetic every test depends on.
-enable_long_row = ["rasterizeddb_core/enable_long_row"]

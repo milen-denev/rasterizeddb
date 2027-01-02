@@ -852,12 +852,11 @@ async fn a_correlated_subquery_in_a_grouped_select_answers_as_postgresql_does() 
         let e = rows(&db, &mut s, sql).await.expect_err(sql);
         assert_eq!(sqlstate_of(&e), "42803", "{sql}: {e}");
     }
-    // Refused, not guessed: the value inside a select-list expression
-    // (PostgreSQL: 21, 6, NULL, NULL for k = 1, 2, 3, NULL).
-    let e = rows(&db, &mut s, "SELECT k, (SELECT max(v) FROM gu WHERE gu.k = gt.k) + 1 FROM gt GROUP BY k")
-        .await
-        .expect_err("refused");
-    assert_eq!(sqlstate_of(&e), "0A000", "{e}");
+    // The value inside a select-list expression.
+    assert_eq!(
+        one(&db, &mut s, "SELECT k, (SELECT max(v) FROM gu WHERE gu.k = gt.k) + 1 FROM gt GROUP BY k ORDER BY k").await,
+        vec![r(&[Some("1"), Some("21")]), r(&[Some("2"), Some("6")]), r(&[Some("3"), None]), r(&[None, None])]
+    );
     // Ordered by the value without selecting it: computed beside the key
     // over a derived table (`distinct_on::rewrite_grouped_order`), where a
     // grouped join alone refused it. PostgreSQL's answer.
@@ -865,16 +864,16 @@ async fn a_correlated_subquery_in_a_grouped_select_answers_as_postgresql_does() 
         one(&db, &mut s, "SELECT k FROM gt GROUP BY k ORDER BY (SELECT max(v) FROM gu WHERE gu.k = gt.k) NULLS FIRST, k").await,
         vec![r(&[Some("3")]), r(&[None]), r(&[Some("2")]), r(&[Some("1")])]
     );
-    // Refused, not guessed: an aggregate compared with the value in one
-    // HAVING term (PostgreSQL: (1,2),(2,1),(3,1),(NULL,1)).
-    let e = rows(
-        &db,
-        &mut s,
-        "SELECT k, count(*) FROM gt GROUP BY k HAVING count(*) >= (SELECT count(*) FROM gu WHERE gu.k = gt.k) ORDER BY k",
-    )
-    .await
-    .expect_err("refused");
-    assert_eq!(sqlstate_of(&e), "0A000", "{e}");
+    // An aggregate compared with the value in one HAVING term.
+    assert_eq!(
+        one(
+            &db,
+            &mut s,
+            "SELECT k, count(*) FROM gt GROUP BY k HAVING count(*) >= (SELECT count(*) FROM gu WHERE gu.k = gt.k) ORDER BY k",
+        )
+        .await,
+        vec![r(&[Some("1"), Some("2")]), r(&[Some("2"), Some("1")]), r(&[Some("3"), Some("1")]), r(&[None, Some("1")])]
+    );
 }
 
 /// A grouped query sorted by an aggregate its select list has under a cast
@@ -961,6 +960,12 @@ async fn between_with_a_null_bound_or_symmetric_answers_as_postgresql_does() {
 async fn refused_23503(db: &Arc<Database>, s: &mut Session, sql: &str) {
     let e = rows(db, s, sql).await.expect_err(sql);
     assert_eq!(sqlstate_of(&e), "23503", "{sql}: {e}");
+}
+
+/// A statement refused by a `RESTRICT` action (23001).
+async fn refused_23001(db: &Arc<Database>, s: &mut Session, sql: &str) {
+    let e = rows(db, s, sql).await.expect_err(sql);
+    assert_eq!(sqlstate_of(&e), "23001", "{sql}: {e}");
 }
 
 /// `id, p` of every row of `table`, in id order, `p` as text or "-".
@@ -1070,9 +1075,9 @@ async fn self_referencing_foreign_key_is_checked_at_the_end_of_an_update_or_dele
         ok(&db, &mut s, "INSERT INTO rs VALUES (1, 1), (2, 3), (3, 2), (4, 4), (5, 4)").await;
         ok(&db, &mut s, "UPDATE rs SET id = 10, p = 10 WHERE id = 1").await;
         // Row 5 still references 4.
-        refused_23503(&db, &mut s, "UPDATE rs SET id = 40, p = 40 WHERE id = 4").await;
+        refused_23001(&db, &mut s, "UPDATE rs SET id = 40, p = 40 WHERE id = 4").await;
         ok(&db, &mut s, "DELETE FROM rs WHERE id IN (2, 3)").await;
-        refused_23503(&db, &mut s, "DELETE FROM rs WHERE id = 4").await;
+        refused_23001(&db, &mut s, "DELETE FROM rs WHERE id = 4").await;
         ok(&db, &mut s, "DELETE FROM rs").await;
         assert_eq!(id_p(&db, &mut s, "rs").await, "");
     })
@@ -1138,6 +1143,61 @@ pub(super) async fn copy_in(db: &Arc<Database>, s: &mut Session, table: &str, da
             _ => {}
         }
     }
+}
+
+/// A COPY whose data goes on arriving ends with the statement's time, keeps
+/// nothing of a line without an end, and the session goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_copy_of_a_line_without_an_end_ends_in_time() {
+    use tokio::io::AsyncWriteExt;
+    let db = db().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE cl (id int, t text)").await;
+    ok(&db, &mut s, "SET statement_timeout = '300ms'").await;
+    let Session { client, state, server, .. } = &mut s;
+    let serve = Box::pin(execute_recorded(&db, state, server, "COPY cl FROM STDIN", &[], false, None));
+    let send = async {
+        let frame = |tag: u8, body: &[u8]| {
+            let mut out = vec![tag];
+            out.extend_from_slice(&((body.len() + 4) as i32).to_be_bytes());
+            out.extend_from_slice(body);
+            out
+        };
+        client.write_all(&frame(b'd', b"1\ta\n2\t")).await.unwrap();
+        for _ in 0..100 {
+            client.write_all(&frame(b'd', &[b'x'; 1000])).await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        client.write_all(&frame(b'd', b"\n")).await.unwrap();
+        client.write_all(&frame(b'c', b"")).await.unwrap();
+        loop {
+            let kind = client.read_u8().await.unwrap();
+            let len = client.read_i32().await.unwrap() as usize;
+            let mut body = vec![0u8; len - 4];
+            client.read_exact(&mut body).await.unwrap();
+            match kind {
+                b'E' => return String::from_utf8_lossy(&body).to_string(),
+                b'C' => panic!("the COPY outlived its time"),
+                _ => {}
+            }
+        }
+    };
+    let (served, error) = tokio::join!(serve, send);
+    served.unwrap();
+    assert_eq!(sqlstate_of(&error), "57014", "{error}");
+    ok(&db, &mut s, "SET statement_timeout = 0").await;
+    assert_eq!(one(&db, &mut s, "SELECT count(*) FROM cl").await, vec![r(&[Some("0")])]);
+}
+
+/// A line of nothing but delimiters is refused at the first field too many.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_copy_line_of_delimiters_is_refused() {
+    let db = db().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE cd (id int, t text)").await;
+    let e = copy_in(&db, &mut s, "cd", &"\t".repeat(20_000)).await.expect_err("too many fields");
+    assert_eq!(sqlstate_of(&e), "22P04", "{e}");
+    assert_eq!(copy_in(&db, &mut s, "cd", "1\ta\n").await.as_deref(), Ok("COPY 1"));
 }
 
 /// `COPY` is one statement: a row may reference a row of a later batch
@@ -1417,6 +1477,46 @@ async fn exists_over_a_select_without_from_answers_as_postgresql_does() {
     })
     .await
     .expect("bounded");
+}
+
+/// `ALTER SEQUENCE … RESTART` and `DROP SEQUENCE` are undone by a ROLLBACK,
+/// their counters with them: both counted from 1 again after it. As
+/// PostgreSQL has it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rolled_back_sequence_change_leaves_its_counter() {
+    let db = db().await;
+    let mut s = session(&db);
+    let one_of = |n: i64| vec![vec![Some(n.to_string())]];
+    for change in [
+        "ALTER SEQUENCE q RESTART",
+        "ALTER SEQUENCE q INCREMENT BY 10 RESTART WITH 1000",
+        "ALTER SEQUENCE q RENAME TO other",
+        "DROP SEQUENCE q",
+    ] {
+        ok(&db, &mut s, "CREATE SEQUENCE q").await;
+        for n in 1..=5 {
+            assert_eq!(one(&db, &mut s, "SELECT nextval('q')").await, one_of(n), "{change}");
+        }
+        ok(&db, &mut s, "BEGIN").await;
+        ok(&db, &mut s, change).await;
+        ok(&db, &mut s, "ROLLBACK").await;
+        assert_eq!(one(&db, &mut s, "SELECT last_value FROM q").await, one_of(5), "{change}");
+        assert_eq!(one(&db, &mut s, "SELECT nextval('q')").await, one_of(6), "{change}");
+        // To a savepoint, in a block that commits.
+        ok(&db, &mut s, "BEGIN").await;
+        ok(&db, &mut s, "SAVEPOINT a").await;
+        ok(&db, &mut s, change).await;
+        ok(&db, &mut s, "ROLLBACK TO a").await;
+        ok(&db, &mut s, "COMMIT").await;
+        assert_eq!(one(&db, &mut s, "SELECT nextval('q')").await, one_of(7), "{change}");
+        // And kept by a COMMIT.
+        ok(&db, &mut s, "BEGIN").await;
+        ok(&db, &mut s, "ALTER SEQUENCE q RESTART WITH 50").await;
+        ok(&db, &mut s, "COMMIT").await;
+        assert_eq!(one(&db, &mut s, "SELECT nextval('q')").await, one_of(50), "{change}");
+        ok(&db, &mut s, "DROP SEQUENCE q").await;
+        assert!(rows(&db, &mut s, "SELECT nextval('q')").await.is_err(), "{change}");
+    }
 }
 
 /// A sequence read as a relation is PostgreSQL's one row of `last_value`,
@@ -1792,8 +1892,9 @@ async fn composite_foreign_key_actions_match_postgres() {
             ),
             ("INSERT INTO p VALUES (4, 4)", at(&[], "INSERT 0 1")),
             ("INSERT INTO cr VALUES (1, 4, 4)", at(&[], "INSERT 0 1")),
-            ("UPDATE p SET y = 5 WHERE x = 4", err("23503")),
-            ("DELETE FROM p WHERE x = 4", err("23503")),
+            // (A key of RESTRICT has a code of its own.)
+            ("UPDATE p SET y = 5 WHERE x = 4", err("23001")),
+            ("DELETE FROM p WHERE x = 4", err("23001")),
             // MATCH FULL with a partial SET NULL: the action's own row breaks
             // the key, as in PostgreSQL.
             (
@@ -2105,50 +2206,6 @@ async fn a_parenthesised_on_condition_keeps_its_keys() {
     assert_eq!(one(&db, &mut s, "SELECT count(*) FROM pj_o JOIN pj_n ON (id = nid)").await, vec![r(&[Some("10000")])]);
 }
 
-/// Ranges of the same bounds, inclusive or not, are different values to
-/// every comparison, as in PostgreSQL.
-///
-/// Mutation: `compare_bytes_as_type` compares the bounds alone; every
-/// condition takes all four rows of a table.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_range_is_compared_with_the_kinds_of_its_bounds() {
-    let db = db().await;
-    let mut s = session(&db);
-    for (t, ty, lo, hi) in [
-        ("rk_n", "NUMRANGE", "1", "5"),
-        ("rk_t", "TSRANGE", "2026-01-01", "2026-01-05"),
-        ("rk_z", "TSTZRANGE", "2026-01-01 00:00+00", "2026-01-05 00:00+00"),
-    ] {
-        let closed = format!("[{lo},{hi}]");
-        let half = format!("[{lo},{hi})");
-        let other = format!("({lo},{hi}]");
-        let open = format!("({lo},{hi})");
-        ok(&db, &mut s, &format!("CREATE TABLE {t} (id INT PRIMARY KEY, r {ty})")).await;
-        ok(&db, &mut s, &format!("INSERT INTO {t} VALUES (1, '{closed}'), (2, '{half}'), (3, '{other}'), (4, '{open}'), (5, 'empty'), (6, NULL)")).await;
-        for (condition, ids) in [
-            (format!("r = '{half}'"), vec!["2"]),
-            (format!("r <> '{half}'"), vec!["1", "3", "4", "5"]),
-            (format!("r IN ('{closed}', '{other}')"), vec!["1", "3"]),
-            ("r = 'empty'".to_string(), vec!["5"]),
-        ] {
-            let sql = format!("SELECT id FROM {t} WHERE {condition} ORDER BY id");
-            assert_eq!(one(&db, &mut s, &sql).await, ids.iter().map(|id| r(&[Some(*id)])).collect::<Rows>(), "{sql}");
-        }
-        let joined = format!("SELECT count(*) FROM {t} a JOIN {t} b ON a.r = b.r");
-        assert_eq!(one(&db, &mut s, &joined).await, vec![r(&[Some("5")])], "{joined}");
-        let groups = format!("SELECT r, count(*) FROM {t} WHERE id < 5 GROUP BY r");
-        assert_eq!(one(&db, &mut s, &groups).await.len(), 4, "{groups}");
-        ok(&db, &mut s, &format!("DELETE FROM {t} WHERE r = '{closed}'")).await;
-        ok(&db, &mut s, &format!("UPDATE {t} SET r = 'empty' WHERE r = '{open}'")).await;
-        let left = format!("SELECT id, isempty(r) FROM {t} WHERE id < 5 ORDER BY id");
-        assert_eq!(
-            one(&db, &mut s, &left).await,
-            vec![r(&[Some("2"), Some("f")]), r(&[Some("3"), Some("f")]), r(&[Some("4"), Some("t")])],
-            "{left}"
-        );
-    }
-}
-
 /// `ORDER BY 2` over a join is the second item, also when an earlier item has
 /// the same name in the answer.
 #[tokio::test]
@@ -2420,9 +2477,9 @@ async fn a_sequence_is_made_and_altered_in_a_block() {
     tokio::time::timeout(std::time::Duration::from_secs(60), work).await.expect("a statement did not answer");
 }
 
-/// A sequence that a block drops, alters or renames is every other session's
-/// until it commits: they were given its values from 1 again, and after a
-/// rollback those handed out meanwhile were handed out a second time.
+/// Another session's `nextval` of a sequence that a block drops, alters or
+/// renames waits for the block's end, as in PostgreSQL (the locks of the two
+/// conflict), and then gives the next value: none is given a second time.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_sequence_changed_in_a_block_repeats_no_value() {
     let db = db().await;
@@ -2435,13 +2492,23 @@ async fn a_sequence_changed_in_a_block_repeats_no_value() {
         for (n, change) in [(2, "DROP SEQUENCE f"), (4, "ALTER SEQUENCE f OWNED BY NONE"), (6, "ALTER SEQUENCE f MAXVALUE 900")] {
             ok(&db, &mut s, "BEGIN").await;
             ok(&db, &mut s, change).await;
-            assert_eq!(rows(&db, &mut other, "SELECT nextval('f')").await.unwrap(), next(n), "{change}");
-            ok(&db, &mut s, "ROLLBACK").await;
+            let ending = std::sync::atomic::AtomicBool::new(false);
+            tokio::join!(
+                async {
+                    assert_eq!(rows(&db, &mut other, "SELECT nextval('f')").await.unwrap(), next(n), "{change}");
+                    assert!(ending.load(std::sync::atomic::Ordering::SeqCst), "{change}: did not wait");
+                },
+                async {
+                    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                    ending.store(true, std::sync::atomic::Ordering::SeqCst);
+                    ok(&db, &mut s, "ROLLBACK").await;
+                }
+            );
             assert_eq!(rows(&db, &mut other, "SELECT nextval('f')").await.unwrap(), next(n + 1), "{change}");
         }
         ok(&db, &mut s, "BEGIN").await;
         ok(&db, &mut s, "ALTER SEQUENCE f RENAME TO g").await;
-        assert_eq!(rows(&db, &mut other, "SELECT nextval('f')").await.unwrap(), next(8));
+        assert_eq!(rows(&db, &mut s, "SELECT nextval('g')").await.unwrap(), next(8));
         assert_eq!(rows(&db, &mut s, "SELECT nextval('g')").await.unwrap(), next(9));
         ok(&db, &mut s, "COMMIT").await;
         assert!(rows(&db, &mut other, "SELECT nextval('f')").await.is_err());

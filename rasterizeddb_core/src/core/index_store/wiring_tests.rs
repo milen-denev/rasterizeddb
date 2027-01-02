@@ -239,7 +239,7 @@ async fn the_census_over_vacuum_and_its_filter_clears() {
     assert!(report.dead_rows > 0, "nothing was dead: {report:?}");
     let s = assert_census(&events, &t, true);
     assert!(s.holds > 0, "the sweep took no ticket");
-    for m in ["TableFilters::on_delete_runs_at", "TableIndexes::forget"] {
+    for m in ["TableFilters::on_delete_runs_at", "TableIndexes::forget_many"] {
         assert!(s.mutators.contains(&m), "{m} was not applied: {:?}", s.mutators);
     }
     assert_eq!(t.gate().word().load().count(), 0);

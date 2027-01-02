@@ -171,7 +171,7 @@ pub async fn serve(listeners: Listeners, served: impl Into<listen::Served>, conf
             if conn.authed {
                 listen::logged_in();
             }
-            if let Err(e) = conn.run(socket).await {
+            if let Some(Err(e)) = listen::until_ended(conn.run(socket)).await {
                 if !matches!(e.kind(), io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe | io::ErrorKind::UnexpectedEof) {
                     log::warn!("broker: connection from {peer} ended: {e}");
                 }
@@ -545,7 +545,7 @@ impl Conn {
                 let offset = match at {
                     wire::LATEST => part.next_offset(),
                     wire::EARLIEST => part.log_start(),
-                    t => part.offset_for_time(t)?,
+                    t => part.offset_for_time(t)?.map_or_else(|| part.next_offset(), |(offset, _)| offset),
                 };
                 wire::frame(out, op::LIST_OFFSETS, F_REPLY, corr, |w| {
                     w.u64(offset);

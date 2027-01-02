@@ -54,7 +54,7 @@ use rclite::Arc;
 
 #[cfg(test)]
 use crate::core::database::DEFAULT_DATABASE_NAME;
-use crate::core::database::Database;
+use crate::core::database::{Database, opening};
 
 /// Database branches (`CREATE BRANCH`, `MERGE BRANCH`, …): `docs/branching.md`.
 #[cfg(feature = "db_branching")]
@@ -187,9 +187,54 @@ pub struct DatabaseCatalog {
     /// What the salts of roles that do not exist are made with
     /// ([`DatabaseCatalog::stand_in_verifier`]), once one was asked for.
     salt_secret: std::sync::OnceLock<[u8; 32]>,
+    /// Dropped as a killed process leaves it ([`DatabaseCatalog::leave_as_killed`]).
+    killed: AtomicBool,
+    /// The runtime it was opened in, for a drop outside any.
+    runtime: Option<tokio::runtime::Handle>,
     /// Held for the catalogue's life; `None` in memory and for a catalogue
     /// over databases another one opened.
     _lock: Option<LocationLock>,
+}
+
+/// The longest a dropped catalogue writes its counters for.
+const AT_DROP: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// A program that embeds the engine may just drop it: its `SERIAL` and
+/// identity counters are then written exactly, so the next open leaves no gap.
+/// After a clean stop (`shutdown::seal_all`) there is nothing to write.
+///
+/// Here and not where a `Database` is dropped: the directory's lock is still
+/// held. A database outlives it while a task or a caller has it, and one that
+/// wrote then could lower the record of whoever opened the directory since,
+/// which would give numbers twice.
+impl Drop for DatabaseCatalog {
+    fn drop(&mut self) {
+        if self._lock.is_none() || *self.killed.get_mut() || std::thread::panicking() {
+            return;
+        }
+        // (Its directory may have been removed before it.)
+        if !self.root_path().is_some_and(|root| root.join(LOCK_FILE).exists()) {
+            return;
+        }
+        // A write may start a checkpoint, which needs a runtime. A program
+        // that calls the engine through `block_on` drops it outside of any:
+        // then the one it was opened in, which may have ended (it takes no
+        // checkpoint then, and the log is replayed at the next open).
+        let _entered = match tokio::runtime::Handle::try_current() {
+            Ok(_) => None,
+            Err(e) => match self.runtime.as_ref().filter(|_| e.is_missing_context()) {
+                Some(runtime) => Some(runtime.enter()),
+                None => {
+                    warn!("the SERIAL counters were not recorded exactly, for there is no runtime: the tables' next ids may leave a gap");
+                    return;
+                }
+            },
+        };
+        let until = std::time::Instant::now() + AT_DROP;
+        if !self.all().iter().all(|database| database.record_at_drop(until)) {
+            warn!("not every SERIAL counter was recorded exactly: some tables' next ids leave a gap");
+        }
+    }
 }
 
 /// Keeps a database attached for as long as a session is using it.
@@ -255,28 +300,43 @@ impl DatabaseCatalog {
             customer_keys::prepare(root).await?;
         }
 
+        // The descriptors are counted now and then meanwhile, not every second.
+        let opening_files = crate::core::partition::budget::opening();
+
         // Refusals come back as errors, so the server can say which database
         // would not open and exit, rather than unwinding out of here.
         let default = Database::try_new_named(location, in_memory, default_name).await?;
         databases.insert(default_name.to_string(), Entry::new(Arc::new(default)));
 
         if let Some(root) = root {
-            for name in discover_databases(root, default_name).await {
-                // A customer-controlled database whose key is not held stays
-                // closed, even where its directory still answers (a key whose
-                // removal waits for files another catalogue of this process
-                // still holds).
-                #[cfg(feature = "tde")]
-                if crate::core::tde::is_customer_controlled(std::path::Path::new(root), &name)
-                    && crate::core::tde::unlocked(std::path::Path::new(root), &name).is_none()
-                {
-                    continue;
-                }
-                let path = std::path::Path::new(root).join(&name);
-                let database = Database::try_new_named(&path.to_string_lossy(), false, &name).await?;
+            #[cfg_attr(not(feature = "tde"), allow(unused_mut))]
+            let mut names = discover_databases(root, default_name).await;
+            // A customer-controlled database whose key is not held stays
+            // closed, even where its directory still answers (a key whose
+            // removal waits for files another catalogue of this process
+            // still holds).
+            #[cfg(feature = "tde")]
+            names.retain(|name| {
+                let root = std::path::Path::new(root);
+                !crate::core::tde::is_customer_controlled(root, name) || crate::core::tde::unlocked(root, name).is_some()
+            });
+            // Several at once (`--open-parallel`), those that share a storage
+            // location in turn. The first refused, by name, is what is said.
+            let at_once = opening::open_parallel();
+            let dir = std::path::PathBuf::from(root);
+            let opened = opening::in_groups(opening::groups(&dir, names), at_once, move |name| {
+                let path = dir.join(&name);
+                // On the heap: an open is a large future, and there are many.
+                Box::pin(async move { Database::try_new_named(&path.to_string_lossy(), false, &name).await })
+            })
+            .await
+            .map_err(|(_, e)| e)?;
+            for (name, database) in opened {
                 databases.insert(name, Entry::new(Arc::new(database)));
             }
         }
+
+        drop(opening_files);
 
         // Databases from before identities get theirs, for the backups made
         // from here on. One that cannot be written is said and the server
@@ -314,6 +374,8 @@ impl DatabaseCatalog {
             #[cfg(feature = "db_branching")]
             bases: DashMap::with_hasher(ahash::RandomState::new()),
             salt_secret: Default::default(),
+            killed: AtomicBool::new(false),
+            runtime: tokio::runtime::Handle::try_current().ok(),
             _lock: lock,
         });
         if let Some(root) = root {
@@ -324,6 +386,11 @@ impl DatabaseCatalog {
         catalogue.watch_keys();
         #[cfg(feature = "db_branching")]
         catalogue.sweep_branch_leftovers();
+        // Last: what the databases that are there use is known.
+        #[cfg(feature = "storage_pools")]
+        if let Some(root) = root {
+            crate::core::storage::dropped::finish_all(std::path::Path::new(root));
+        }
 
         info!(
             "Database catalogue open with {}: {}",
@@ -368,6 +435,8 @@ impl DatabaseCatalog {
             #[cfg(feature = "db_branching")]
             bases: DashMap::with_hasher(ahash::RandomState::new()),
             salt_secret: Default::default(),
+            killed: AtomicBool::new(false),
+            runtime: None,
             _lock: None,
         })
     }
@@ -390,6 +459,8 @@ impl DatabaseCatalog {
             #[cfg(feature = "db_branching")]
             bases: DashMap::with_hasher(ahash::RandomState::new()),
             salt_secret: Default::default(),
+            killed: AtomicBool::new(false),
+            runtime: None,
             _lock: None,
         })
     }
@@ -413,6 +484,13 @@ impl DatabaseCatalog {
             .collect();
         out.sort_by(|a, b| a.name.cmp(&b.name));
         out
+    }
+
+    /// For the tests of a crash: this catalogue's drop writes nothing, as a
+    /// killed process does not.
+    #[doc(hidden)]
+    pub fn leave_as_killed(&self) {
+        self.killed.store(true, Ordering::Release);
     }
 
     /// The name a connection that names no database is given.
@@ -806,9 +884,12 @@ impl DatabaseCatalog {
             if let Err(e) = Database::start_routed_replication(database.clone(), op.name(), &config) {
                 log::error!("Database \"{}\" was created but does not replicate: {}", op.name(), e);
             }
+            database.replication.know_peers_of(&default.replication);
         }
         let tx = default.transactions.begin();
-        default.replication.note_statement(tx, &op.statement(), None);
+        // Not marked with the client's zone or front end: a peer reads its
+        // three words (`CatalogOp::parse`), an older one with no mark off.
+        crate::core::statement_clock::for_no_client(|| default.replication.note_statement(tx, &op.statement(), None));
         let family = default.commit_transaction(tx);
         if let Err(e) = default.publish_transaction(family).await {
             log::error!("{} ran, but its record did not reach the peers in time: {e}", op.statement());
@@ -983,6 +1064,16 @@ impl DatabaseCatalog {
     /// discarded rather than resurrected, but the space is not reclaimed until
     /// then.
     pub async fn drop_database(&self, name: &str, current: &str) -> Result<(), String> {
+        self.drop_recorded(name, current, false).await
+    }
+
+    /// `DROP DATABASE … WITH (FORCE)`: the sessions in it are ended
+    /// (57P01), and so is each that connects before the database is gone.
+    pub async fn drop_database_force(&self, name: &str, current: &str) -> Result<(), String> {
+        self.drop_recorded(name, current, true).await
+    }
+
+    async fn drop_recorded(&self, name: &str, current: &str, force: bool) -> Result<(), String> {
         // Each ledger table and vault in it must admit its own DROP.
         if let Some(database) = self.get(name) {
             database.admit_every_special(crate::core::ledger_hooks::WriteKind::Drop)?;
@@ -996,7 +1087,7 @@ impl DatabaseCatalog {
         if let Some(tombstone) = &tombstone {
             write_marker(tombstone).map_err(|e| format!("could not drop database \"{}\": {}", name, e))?;
         }
-        if let Err(e) = self.drop_unrecorded(name, current).await {
+        if let Err(e) = self.drop_held(name, current, force).await {
             if let Some(tombstone) = &tombstone {
                 let _ = std::fs::remove_file(tombstone);
             }
@@ -1042,6 +1133,10 @@ impl DatabaseCatalog {
     /// [`DatabaseCatalog::drop_database`] without recording it for the
     /// peers: what applying a peer's `DROP DATABASE` record does.
     pub(crate) async fn drop_unrecorded(&self, name: &str, current: &str) -> Result<(), String> {
+        self.drop_held(name, current, false).await
+    }
+
+    async fn drop_held(&self, name: &str, current: &str, force: bool) -> Result<(), String> {
         if name == self.default_name {
             return Err(format!(
                 "cannot drop the default database \"{}\"; it is the catalogue root",
@@ -1055,12 +1150,29 @@ impl DatabaseCatalog {
         // A client that has just closed its connections is still being
         // detached for a moment: as PostgreSQL does, the DROP waits up to
         // five seconds for the other sessions to leave before it refuses.
-        for _ in 0..50 {
-            let attached = self.databases.get(name).map(|e| e.sessions.load(Ordering::Acquire)).unwrap_or(0);
+        for _ in 0..if force { 250 } else { 50 } {
+            let (id, attached) =
+                self.databases.get(name).map(|e| (e.database.id, e.sessions.load(Ordering::Acquire))).unwrap_or((0, 0));
             if attached == 0 {
                 break;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            // Each time round: a pool connects again as soon as it is cut.
+            if force {
+                for (pid, activity) in crate::core::cancel::activities() {
+                    if activity.database == name
+                        && let Some(session) = crate::core::cancel::session_by_pid(pid)
+                    {
+                        log::info!("session {pid} ({}@{name}) ended by DROP DATABASE … WITH (FORCE)", activity.user);
+                        session.terminate();
+                    }
+                }
+                // The Redis port's and the broker's, which have no process id.
+                #[cfg(any(feature = "kv_cache", feature = "broker"))]
+                crate::core::listen::end_sessions_of(id);
+                #[cfg(not(any(feature = "kv_cache", feature = "broker")))]
+                let _ = id;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(if force { 20 } else { 100 })).await;
         }
 
         let Some(entry) = self.databases.get(name) else {
@@ -1094,15 +1206,19 @@ impl DatabaseCatalog {
         crate::core::cdc::drop_database(database_id);
         let database = entry.database.clone();
         drop(entry);
+        // What it has on other disks, asked while its catalogue is open.
+        #[cfg(feature = "storage_pools")]
+        let leaving = crate::core::storage::dropped::Leaving::of(name, &database);
 
         // Its replication stops first: its links end, and the listener's
         // router stops serving it with the name gone from the map below.
         database.stop_replication();
-        drop(database);
 
         // Out of the map first: a session that resolves the name after this
         // point must not be handed files that are about to be unlinked.
         self.databases.remove(name);
+        database.let_go_of_tables();
+        drop(database);
         // What it ran is kept by its name, which another customer may be
         // given next. No session of it is left to add to that.
         forget_statements(name);
@@ -1178,10 +1294,28 @@ impl DatabaseCatalog {
             // ntfs-3g, and the directory behind.
             #[cfg(feature = "db_branching")]
             branch::released(&path).await;
+            // Written down before the directory goes, and deleted after it:
+            // see `storage::dropped`.
+            #[cfg(feature = "storage_pools")]
+            let elsewhere = leaving.and_then(|leaving| {
+                leaving.note(std::path::Path::new(root)).unwrap_or_else(|e| {
+                    warn!("the files of dropped database \"{name}\" in its other storage locations stay there: {e}");
+                    None
+                })
+            });
             // The database is gone as far as clients are concerned, so one
             // that cannot be removed yet is a disk-space matter, not a failed
             // statement: it is set aside and removed once it can be.
             remove_eventually(&path);
+            #[cfg(feature = "storage_pools")]
+            if let Some(record) = elsewhere {
+                let data = std::path::PathBuf::from(root);
+                let finished =
+                    tokio::task::spawn_blocking(move || crate::core::storage::dropped::finish(&data, &record)).await;
+                if let Err(e) = finished {
+                    warn!("deleting the files of dropped database \"{name}\" in its other storage locations stopped: {e}");
+                }
+            }
             // Its key goes after its directory: a record without a directory
             // is swept at the next start, a directory without its record
             // could never be read or told apart.
@@ -1251,6 +1385,20 @@ pub(crate) fn beside_default(database: &Arc<Database>, name: &str) -> Option<Opt
         }
     }
     None
+}
+
+/// The open database whose directory is `root`, of whichever catalogue has it.
+#[cfg(feature = "storage_pools")]
+pub(crate) fn open_at(root: &str) -> Option<Arc<Database>> {
+    let maps: Vec<StdArc<Databases>> = {
+        let open = OPEN.lock().unwrap_or_else(|e| e.into_inner());
+        open.iter().filter_map(|(weak, _)| weak.upgrade()).collect()
+    };
+    let databases: Vec<Arc<Database>> =
+        maps.iter().flat_map(|map| map.iter().map(|e| e.database.clone()).collect::<Vec<_>>()).collect();
+    databases
+        .into_iter()
+        .find(|db| db.storage.root().is_some_and(|at| crate::core::storage::same_place(at, root)))
 }
 
 /// In a database's directory: its `CREATE` is not yet recorded for the
@@ -1628,6 +1776,75 @@ pub fn validate_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// `text` with a space on each side of every `=` outside quotes.
+fn spaced_equals(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 8);
+    let mut quote = None;
+    for c in text.chars() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            None if c == '\'' || c == '"' => quote = Some(c),
+            None if c == '=' => {
+                out.push_str(" = ");
+                continue;
+            }
+            _ => {}
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Takes the options of a `CREATE DATABASE` that ask for what every database
+/// here is out of its `words` (and `tokens`, the same words as written),
+/// from `from` on; the refusal of one asking for anything else. Options it
+/// does not know stay, for the caller to refuse.
+fn drop_true_options(tokens: &mut Vec<&str>, words: &mut Vec<String>, from: usize) -> Result<(), String> {
+    if words.get(from).is_some_and(|w| w == "WITH") && words.len() > from + 1 {
+        tokens.remove(from);
+        words.remove(from);
+    }
+    let mut at = from;
+    while at < words.len() {
+        let limit = words[at] == "CONNECTION" && words.get(at + 1).is_some_and(|w| w == "LIMIT");
+        let allowed: &[&str] = match words[at].as_str() {
+            "ENCODING" => &["UTF8", "UTF-8", "UNICODE", "6"],
+            "TABLESPACE" => &["PG_DEFAULT"],
+            "CONNECTION" if limit => &["-1"],
+            "IS_TEMPLATE" => &["FALSE", "OFF", "0"],
+            "ALLOW_CONNECTIONS" => &["TRUE", "ON", "1"],
+            // What `SHOW lc_collate` and `pg_database` report.
+            "LOCALE" | "LC_COLLATE" | "LC_CTYPE" => &["C", "C.UTF-8", "C.UTF8", "POSIX", "EN_US.UTF-8", "EN_US.UTF8"],
+            "LOCALE_PROVIDER" => &["LIBC"],
+            "STRATEGY" => &["WAL_LOG", "FILE_COPY"],
+            // PostgreSQL's empty ones; any other makes a copy.
+            "TEMPLATE" => &["TEMPLATE0", "TEMPLATE1"],
+            _ => {
+                at += 1;
+                continue;
+            }
+        };
+        let mut value = at + if limit { 2 } else { 1 };
+        if words.get(value).is_some_and(|w| w == "=") {
+            value += 1;
+        }
+        let option = if limit { "CONNECTION LIMIT".to_string() } else { words[at].clone() };
+        let Some(asked) = words.get(value) else {
+            return Err(format!("CREATE DATABASE … {option} needs a value"));
+        };
+        let plain = asked.trim_matches(['\'', '"']);
+        if plain == "DEFAULT" || allowed.contains(&plain) {
+            tokens.drain(at..=value);
+            words.drain(at..=value);
+        } else if option == "TEMPLATE" {
+            at = value + 1;
+        } else {
+            return Err(format!("CREATE DATABASE … {option} {} is not supported: every database here has {}", tokens[value], allowed[0]));
+        }
+    }
+    Ok(())
+}
+
 /// A parsed `CREATE DATABASE`, `DROP DATABASE` or `SHOW DATABASES` statement.
 #[derive(Debug, Clone, PartialEq)]
 pub enum DatabaseStatement {
@@ -1656,6 +1873,8 @@ pub enum DatabaseStatement {
     Drop {
         name: String,
         if_exists: bool,
+        /// `[WITH] (FORCE)`: the sessions in it are ended first.
+        force: bool,
     },
     /// Lists what the catalogue holds. It belongs here rather than with the
     /// rest of the introspection surface because the executor is handed one
@@ -1777,6 +1996,13 @@ pub fn parse_database_statement(sql: &str) -> Option<Result<DatabaseStatement, S
     // Every form names `DATABASE[S]` as its second word. Asked of the text as
     // it is (uppercasing moves no whitespace), so the statements that are not
     // one, which is every other statement the server runs, skip the copy.
+    let commented = |text: &str| text.contains("/*") || text.contains("--");
+    let database = |word: &str| word.eq_ignore_ascii_case("DATABASE");
+    if (trimmed.split_whitespace().take(2).any(commented) || (trimmed.split_whitespace().nth(1).is_some_and(database) && commented(trimmed)))
+        && let Some(plain) = crate::core::sql_scan::plain_schema_change(trimmed)
+    {
+        return parse_database_statement(&plain);
+    }
     let noun = trimmed.split_whitespace().nth(1)?;
     if noun.eq_ignore_ascii_case("BRANCH") || noun.eq_ignore_ascii_case("BRANCHES") {
         let verb = trimmed.split_whitespace().next()?.to_ascii_uppercase();
@@ -1841,6 +2067,8 @@ pub fn parse_database_statement(sql: &str) -> Option<Result<DatabaseStatement, S
                 }
                 None => (None, trimmed.to_string(), upper),
             };
+            // `ENCODING='UTF8'` is three words, as `ENCODING = 'UTF8'` is.
+            let (trimmed, upper) = (spaced_equals(&trimmed), spaced_equals(&upper));
             let tokens: Vec<&str> = trimmed.split_whitespace().collect();
             let if_not_exists = upper.contains("IF NOT EXISTS");
             let index = if if_not_exists { 5 } else { 2 };
@@ -1864,6 +2092,9 @@ pub fn parse_database_statement(sql: &str) -> Option<Result<DatabaseStatement, S
                 let start = if at > index + 1 && words_owned[at - 1] == "WITH" { at - 1 } else { at };
                 tokens.drain(start..=end);
                 words_owned.drain(start..=end);
+            }
+            if let Err(e) = drop_true_options(&mut tokens, &mut words_owned, index + 1) {
+                return Some(Err(e));
             }
             // `TEMPLATE db` is a copy: a branch of `db`. `template0` and
             // `template1` are PostgreSQL's empty templates, a plain create.
@@ -1900,12 +2131,11 @@ pub fn parse_database_statement(sql: &str) -> Option<Result<DatabaseStatement, S
                     });
                 }
             }
-            // `WITH OWNER`, `ENCODING` and the rest are silently
-            // accepted by nothing here; saying so beats creating a database
-            // that ignores half of what was asked for.
+            // Nothing is accepted and ignored: saying so beats creating a
+            // database that is not what was asked for.
             if tokens.len() > index + 1 {
                 return Some(Err(format!(
-                    "CREATE DATABASE takes no options here; unexpected {:?}",
+                    "CREATE DATABASE does not take this option here: {:?}",
                     tokens[index + 1]
                 )));
             }
@@ -1955,7 +2185,21 @@ pub fn parse_database_statement(sql: &str) -> Option<Result<DatabaseStatement, S
             let Some(name) = tokens.get(index).map(|t| fold(t)) else {
                 return Some(Err("DROP DATABASE names no database".to_string()));
             };
-            Some(Ok(DatabaseStatement::Drop { name, if_exists }))
+            // `[WITH] (FORCE)`, PostgreSQL's one option. Anything else after
+            // the name is refused: it was passed over, FORCE with it.
+            let rest: String = tokens.get(index + 1..).unwrap_or_default().concat().to_ascii_uppercase();
+            let options = rest.strip_prefix("WITH").unwrap_or(&rest);
+            let force = match options.strip_prefix('(').and_then(|o| o.strip_suffix(')')) {
+                None if rest.is_empty() => false,
+                Some(list) if !list.is_empty() => match list.split(',').find(|o| *o != "FORCE") {
+                    None => true,
+                    Some(other) => {
+                        return Some(Err(format!("unrecognized DROP DATABASE option \"{}\"", other.to_ascii_lowercase())));
+                    }
+                },
+                _ => return Some(Err("DROP DATABASE takes a name and WITH (FORCE)".to_string())),
+            };
+            Some(Ok(DatabaseStatement::Drop { name, if_exists, force }))
         }
         _ => None,
     }
@@ -2026,9 +2270,32 @@ mod tests {
                 .unwrap(),
             DatabaseStatement::Drop {
                 name: "staging".to_string(),
-                if_exists: true
+                if_exists: true,
+                force: false,
             }
         );
+        for (sql, want) in [
+            ("DROP DATABASE staging", Some(false)),
+            ("DROP DATABASE staging WITH (FORCE)", Some(true)),
+            ("drop database staging with(force);", Some(true)),
+            ("DROP DATABASE IF EXISTS staging ( force )", Some(true)),
+            ("DROP DATABASE staging WITH", None),
+            ("DROP DATABASE staging WITH ()", None),
+            ("DROP DATABASE staging WITH (QUICK)", None),
+            ("DROP DATABASE staging CASCADE", None),
+        ] {
+            let got = match parse_database_statement(sql) {
+                Some(Ok(DatabaseStatement::Drop { name, force, .. })) if name == "staging" => Some(force),
+                Some(Err(_)) => None,
+                other => panic!("{sql}: {other:?}"),
+            };
+            assert_eq!(got, want, "{sql}");
+        }
+        assert_eq!(
+            parse_database_statement("/* a */ CREATE/* b */DATABASE -- c\n IF NOT EXISTS staging /* d */"),
+            parse_database_statement("CREATE DATABASE IF NOT EXISTS staging")
+        );
+        assert!(parse_database_statement("CREATE /* DATABASE */ TABLE t (a int)").is_none());
         assert_eq!(
             parse_database_statement("CREATE DATABASE IF NOT EXISTS staging")
                 .unwrap()
@@ -2044,11 +2311,47 @@ mod tests {
 
     #[test]
     fn unsupported_options_are_reported_rather_than_ignored() {
-        // OWNER is taken (the roles work); the rest are still refused.
-        assert!(
-            parse_database_statement("CREATE DATABASE x WITH ENCODING 'LATIN1'")
-                .unwrap()
-                .is_err()
+        // OWNER is taken (the roles work), and a value every database has.
+        for sql in [
+            "CREATE DATABASE x WITH ENCODING 'LATIN1'",
+            "CREATE DATABASE x ENCODING='SQL_ASCII'",
+            "CREATE DATABASE x TABLESPACE fast",
+            "CREATE DATABASE x CONNECTION LIMIT 5",
+            "CREATE DATABASE x IS_TEMPLATE true",
+            "CREATE DATABASE x LC_COLLATE 'de_DE.UTF-8'",
+            "CREATE DATABASE x ENCODING",
+            "CREATE DATABASE x OID 5",
+        ] {
+            assert!(parse_database_statement(sql).unwrap().is_err(), "{sql}");
+        }
+    }
+
+    /// Catches the option a tool's dialog always sends refused though it
+    /// asks for what every database is.
+    #[test]
+    fn options_that_are_already_true_are_taken() {
+        let made = |owner: Option<&str>| {
+            Some(Ok(DatabaseStatement::Create {
+                name: "x".into(),
+                if_not_exists: false,
+                owner: owner.map(str::to_string),
+                encryption: None,
+            }))
+        };
+        for sql in [
+            "CREATE DATABASE x ENCODING = 'UTF8'",
+            "CREATE DATABASE x encoding='utf-8'",
+            "CREATE DATABASE x WITH ENCODING 'UTF8' TEMPLATE = template0",
+            "CREATE DATABASE x TEMPLATE template0 ENCODING DEFAULT",
+        ] {
+            assert_eq!(parse_database_statement(sql), made(None), "{sql}");
+        }
+        assert_eq!(
+            parse_database_statement(
+                "CREATE DATABASE x\n    WITH\n    OWNER = bob\n    ENCODING = 'UTF8'\n    TABLESPACE = pg_default\n    \
+                 CONNECTION LIMIT = -1\n    IS_TEMPLATE = False;"
+            ),
+            made(Some("bob"))
         );
     }
 

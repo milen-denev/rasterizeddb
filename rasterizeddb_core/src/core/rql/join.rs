@@ -20,6 +20,7 @@
 
 use smallvec::SmallVec;
 
+use crate::core::cancel::{A_ROW, must_turn, turn};
 use crate::core::db_type::DbType;
 use crate::core::row::row::{Column, ColumnFetchingData, Row, RowFetch};
 use crate::core::row::schema::{SchemaCalculator, SchemaField};
@@ -257,6 +258,11 @@ pub struct JoinPlan {
 }
 
 impl JoinPlan {
+    /// Whether each joined tuple is a row of the result, in no order.
+    pub(crate) fn gives_its_tuples(&self) -> bool {
+        self.aggregate.is_none() && self.limit.is_none() && self.offset.is_none() && !reorders(self)
+    }
+
     /// Output column names and types, in select order.
     pub fn output_columns(&self) -> Vec<(String, DbType)> {
         if let Some(agg) = &self.aggregate {
@@ -290,10 +296,21 @@ impl JoinPlan {
             return agg
                 .items
                 .iter()
-                .map(|item| (item.result_type(), matches!(item, crate::core::rql::aggregate::SelectItem::Literal { .. })))
+                .map(|item| (item.declared_type(), matches!(item, crate::core::rql::aggregate::SelectItem::Literal { .. })))
                 .collect();
         }
-        self.items.iter().map(|i| (i.field.db_type.clone(), i.literal.is_some())).collect()
+        self.items
+            .iter()
+            .map(|i| {
+                let ty = match &i.expr {
+                    Some(expr) if crate::core::rql::expr::yields_timestamp(expr) => DbType::TIMESTAMP,
+                    Some(expr) if crate::core::rql::expr::yields_json_text(expr) => DbType::JSONTEXT,
+                    _ if i.reads_column() => i.field.declared_type(),
+                    _ => i.field.db_type.clone(),
+                };
+                (ty, i.literal.is_some())
+            })
+            .collect()
     }
 
     pub fn output_scales(&self) -> Vec<u32> {
@@ -358,9 +375,6 @@ pub fn fetch_for(fields: &[SchemaField], schema: &SmallVec<[SchemaField; 20]>) -
 /// nothing.
 const NO_ROW: u32 = u32::MAX;
 
-#[cfg(feature = "enable_long_row")]
-const ROW_HEADER: usize = 8;
-#[cfg(not(feature = "enable_long_row"))]
 const ROW_HEADER: usize = 4;
 
 /// One relation's scanned rows.
@@ -380,6 +394,14 @@ pub enum RowSet {
 }
 
 impl RowSet {
+    /// About the memory it takes.
+    pub fn bytes(&self) -> u64 {
+        match self {
+            RowSet::Rows(rows) => rows.first().map_or(0, |r| r.approx_bytes() as u64 * rows.len() as u64),
+            RowSet::Serialized { bytes, starts } => (bytes.capacity() + 4 * starts.capacity()) as u64,
+        }
+    }
+
     /// Indexes a scan's serialized rows. Refused when the buffer is past what a
     /// `u32` offset can address, or ends partway through a row.
     pub fn from_serialized(bytes: Vec<u8>) -> Result<Self, String> {
@@ -522,6 +544,8 @@ pub struct Joined<'a> {
     scanned: &'a [RowSet],
     width: usize,
     slots: Vec<u32>,
+    /// The memory `slots` take, asked for by [`combine`].
+    _room: crate::core::large_memory::Growth,
 }
 
 /// One joined tuple: the row each relation contributed, or none.
@@ -550,6 +574,7 @@ impl<'a> Joined<'a> {
             scanned,
             width: 1,
             slots: Vec::new(),
+            _room: crate::core::large_memory::Growth::in_engine(),
         }
     }
 
@@ -577,19 +602,16 @@ impl<'a> Joined<'a> {
 
     /// Keeps the tuples `keep` answers true for, in order.
     fn retain(&mut self, mut keep: impl FnMut(usize, Tuple<'_>) -> bool) {
-        let mut kept: Vec<u32> = Vec::with_capacity(self.slots.len());
-        for (i, slots) in self.slots.chunks_exact(self.width).enumerate() {
-            if keep(
-                i,
-                Tuple {
-                    scanned: self.scanned,
-                    slots,
-                },
-            ) {
-                kept.extend_from_slice(slots);
+        // In place: a copy would be memory nobody asked for.
+        let mut kept = 0;
+        for i in 0..self.len() {
+            let at = i * self.width..(i + 1) * self.width;
+            if keep(i, Tuple { scanned: self.scanned, slots: &self.slots[at.clone()] }) {
+                self.slots.copy_within(at, kept);
+                kept += self.width;
             }
         }
-        self.slots = kept;
+        self.slots.truncate(kept);
     }
 }
 
@@ -655,6 +677,23 @@ struct KeyColumn {
     /// rather than matched by bytes (a NUMERIC(10,2) 1.50 is 150 units, an
     /// unconstrained 1.5 is 1500000000, and a float 1.5 is neither).
     number: Option<KeyNumber>,
+    /// Both sides are of one type whose equal values may be stored as
+    /// different bytes (`pg_types::has_group_key`), by its
+    /// [`DbType::to_byte`] code: matched by `pg_types::group_key`, read once
+    /// a row ([`valued_step`]).
+    valued: Option<u8>,
+}
+
+/// The type two key columns are matched in by `pg_types::group_key`, when
+/// both are of it. Every array is one type here: its bytes name its
+/// elements'.
+fn valued_key(l: &SchemaField, r: &SchemaField) -> Option<u8> {
+    let one = |f: &SchemaField| match &f.db_type {
+        DbType::ARRAY | DbType::ARRAYOF(_) => Some(DbType::ARRAY.to_byte()),
+        t if crate::core::pg_types::has_group_key(t) => Some(t.to_byte()),
+        _ => None,
+    };
+    one(l).filter(|t| one(r) == Some(*t))
 }
 
 /// How a numeric join key is read when the two sides' types differ
@@ -670,8 +709,10 @@ enum KeyNumber {
     /// A `date` against a timestamp: both as the instant, the date at its
     /// midnight, as PostgreSQL's `date = timestamp` compares them. Matched by
     /// bytes, four of a date met eight of a timestamp and `a.d = b.ts` joined
-    /// nothing, without a word.
-    Instant,
+    /// nothing, without a word. `wall`: this side is a wall clock (a date, a
+    /// `timestamp`) and the other a `timestamptz`; it is the instant it names
+    /// in the session's zone.
+    Instant { wall: crate::core::session_zone::SessionZone },
 }
 
 /// A numeric key's value in the common type ([`KeyNumber`]): an exact
@@ -686,6 +727,27 @@ enum KeyNumberValue {
     Wide([u8; 24]),
 }
 
+impl KeyNumberValue {
+    /// Appends the value, as bytes that differ for two values that do.
+    fn push(self, out: &mut Vec<u8>) {
+        match self {
+            KeyNumberValue::Exact(m, s) => {
+                out.push(0);
+                out.extend_from_slice(&m.to_le_bytes());
+                out.extend_from_slice(&s.to_le_bytes());
+            }
+            KeyNumberValue::Float(bits) => {
+                out.push(1);
+                out.extend_from_slice(&bits.to_le_bytes());
+            }
+            KeyNumberValue::Wide(digest) => {
+                out.push(2);
+                out.extend_from_slice(&digest);
+            }
+        }
+    }
+}
+
 impl KeyNumber {
     /// The key of a NUMERIC past 38 digits (`wide_numeric`). Read as no
     /// number at all it met nothing, itself included, and the join answered
@@ -694,7 +756,7 @@ impl KeyNumber {
     fn read_wide(self, bytes: &[u8]) -> Option<KeyNumberValue> {
         use crate::core::rql::wide_numeric::{canonical_wide_cell, read_cell};
         match self {
-            KeyNumber::Instant => None,
+            KeyNumber::Instant { .. } => None,
             KeyNumber::Exact { .. } => {
                 let cell = canonical_wide_cell(bytes)?;
                 // Short once the zeros at its end are gone: as a short one.
@@ -735,15 +797,13 @@ impl KeyNumber {
             }
         };
         match self {
-            KeyNumber::Instant => {
+            KeyNumber::Instant { wall } => {
                 let us = match ty {
-                    DbType::DATE => (i64::from(i32::from_be_bytes(bytes.try_into().ok()?))
-                        + i64::from(crate::core::pg_types::PG_EPOCH_DAYS))
-                    .checked_mul(86_400_000_000)?,
+                    DbType::DATE => crate::core::date_input::day_start_us(i32::from_be_bytes(bytes.try_into().ok()?)),
                     DbType::DATETIME | DbType::TIMESTAMP => i64::from_le_bytes(bytes.try_into().ok()?),
                     _ => return None,
                 };
-                Some(KeyNumberValue::Exact(i128::from(us), 0))
+                Some(KeyNumberValue::Exact(i128::from(if wall.is_utc() { us } else { wall.to_utc(us) }), 0))
             }
             KeyNumber::Exact { scale } => exact(scale).map(|v| KeyNumberValue::Exact(v.m, v.s)),
             KeyNumber::Float { scale } => {
@@ -796,8 +856,15 @@ fn key_numbers(l: &SchemaField, r: &SchemaField) -> Option<(KeyNumber, KeyNumber
     let float = |t: &DbType| matches!(t, DbType::F32 | DbType::F64);
     let number = |t: &DbType| integer(t) || float(t) || *t == DbType::DECIMAL;
     let stamp = |t: &DbType| matches!(t, DbType::DATETIME | DbType::TIMESTAMP);
-    if (l.db_type == DbType::DATE && stamp(&r.db_type)) || (stamp(&l.db_type) && r.db_type == DbType::DATE) {
-        return Some((KeyNumber::Instant, KeyNumber::Instant));
+    let dated = |t: &DbType| *t == DbType::DATE || stamp(t);
+    if dated(&l.db_type) && dated(&r.db_type) {
+        let zone = crate::core::session_zone::current();
+        let instant = |f: &SchemaField| f.literal_type() == DbType::DATETIME;
+        let moved = !zone.is_utc() && instant(l) != instant(r);
+        if moved || (l.db_type == DbType::DATE) != (r.db_type == DbType::DATE) {
+            let read = |f: &SchemaField| KeyNumber::Instant { wall: if moved && !instant(f) { zone } else { Default::default() } };
+            return Some((read(l), read(r)));
+        }
     }
     if !number(&l.db_type) || !number(&r.db_type) {
         return None;
@@ -917,6 +984,71 @@ fn composite_key<'r>(row: RowRef<'r>, keys: &[KeyColumn]) -> Option<SmallVec<[Ke
     keys.iter().map(|k| key_bytes(row, *k)).collect()
 }
 
+/// Appends a row's key columns as one run of bytes, equal for two rows
+/// exactly when every column's values are, each part after its length.
+/// `None` as [`key_bytes`] answers it, with part of a key left in `out`.
+fn push_row_value_key(row: RowRef<'_>, keys: &[KeyColumn], out: &mut Vec<u8>) -> Option<()> {
+    for key in keys {
+        let value = key_bytes(row, *key)?;
+        let at = out.len();
+        out.extend_from_slice(&[0; 4]);
+        if let Some(number) = value.number {
+            number.push(out);
+        } else if value.document {
+            crate::core::jsonb::push_group_key(value.bytes, out);
+        } else if let Some(ty) = key.valued {
+            out.extend_from_slice(&crate::core::pg_types::group_key(&DbType::from_byte(ty), value.bytes));
+        } else {
+            out.extend_from_slice(value.bytes);
+        }
+        let len = (out.len() - at - 4) as u32;
+        out[at..at + 4].copy_from_slice(&len.to_le_bytes());
+    }
+    Some(())
+}
+
+/// Rows' keys made from their values, end to end in one buffer.
+struct ValueKeys {
+    bytes: Vec<u8>,
+    /// Each row's key as its start and end; an end of 0 is no key (one is
+    /// never empty: each part has its length before it).
+    spans: Vec<(usize, usize)>,
+    /// The memory the two take.
+    _room: crate::core::large_memory::Growth,
+}
+
+impl ValueKeys {
+    /// The keys of the rows `wanted`, by row index.
+    fn of(rows: &RowSet, keys: &[KeyColumn], wanted: impl Iterator<Item = usize>) -> Result<Self, String> {
+        let spans_bytes = (rows.len() * std::mem::size_of::<(usize, usize)>()) as u64;
+        let mut room = crate::core::large_memory::Growth::in_engine();
+        room.reach(spans_bytes)?;
+        let mut made = ValueKeys { bytes: Vec::new(), spans: vec![(0, 0); rows.len()], _room: room };
+        for at in wanted {
+            turn(A_ROW)?;
+            if made.spans[at].1 != 0 {
+                continue;
+            }
+            let start = made.bytes.len();
+            match rows.get(at).and_then(|row| push_row_value_key(row, keys, &mut made.bytes)) {
+                Some(()) => {
+                    made.spans[at] = (start, made.bytes.len());
+                    turn(made.bytes.len() - start)?;
+                    made._room.reach(spans_bytes + made.bytes.capacity() as u64)?;
+                }
+                None => made.bytes.truncate(start),
+            }
+        }
+        Ok(made)
+    }
+
+    #[inline]
+    fn get(&self, row: u32) -> Option<&[u8]> {
+        let (start, end) = self.spans[row as usize];
+        (end != 0).then(|| &self.bytes[start..end])
+    }
+}
+
 /// One hash-join step: joins relation `idx` onto the tuples so far.
 ///
 /// The build side is a `HashTable<u32>` of chain heads — row indices only, the
@@ -996,6 +1128,23 @@ fn join_too_large(width: usize) -> String {
 #[inline]
 fn over_budget(out: &[u32]) -> bool {
     out.len() > join_slots_limit()
+}
+
+/// Asks whether the statement was cancelled or ran out of time, once every
+/// 4096 values of `n`, a loop's counter: a join that produced its rows from
+/// scans long finished ran to its end whatever `statement_timeout` said.
+#[inline]
+pub(crate) fn stop_if_cancelled(n: usize) -> Result<(), String> {
+    if n & 4095 == 4095 { cancel_reason() } else { Ok(()) }
+}
+
+#[cold]
+#[inline(never)]
+pub(crate) fn cancel_reason() -> Result<(), String> {
+    match crate::core::cancel::tripped() {
+        Some(reason) => Err(reason.eval_error().as_str().to_string()),
+        None => Ok(()),
+    }
 }
 
 /// A hash join's build side: each key's first row.
@@ -1087,6 +1236,14 @@ impl<K: rasterizeddb_asm::table::Key> Heads<K> for HeadsByKey<K> {
 /// that it is still there.
 const PROBE_AHEAD: usize = 12;
 
+/// What one pair of rows adds to the count of a join's turns
+/// (`cancel::turn`).
+const A_PAIR: usize = 16;
+
+/// About what a row of the build side takes: its place in the table and the
+/// row after it.
+const BUILD_ROW: usize = 24;
+
 fn hash_step<'r, K: Eq, H: Heads<K>>(
     kind: JoinKind,
     idx: usize,
@@ -1101,6 +1258,9 @@ fn hash_step<'r, K: Eq, H: Heads<K>>(
     right_key: impl Fn(u32) -> Option<K>,
 ) -> Result<Vec<u32>, String> {
     let right = &scanned[idx];
+    // The build side and the tuples made; those so far are [`combine`]'s.
+    let mut room = crate::core::large_memory::Growth::in_engine();
+    let held = |out: &Vec<u32>, hashed: usize| (4 * out.capacity() + BUILD_ROW * hashed) as u64;
 
     // An INNER join is symmetric, so the hash goes on whichever side is
     // smaller: a hundred tuples joined to a million rows built a
@@ -1125,9 +1285,11 @@ fn hash_step<'r, K: Eq, H: Heads<K>>(
             left_key(left)
         };
         let key_of = |at: u32| tuple_key(at as usize);
+        room.reach((tuples * BUILD_ROW) as u64)?;
         let mut heads = H::with_capacity(tuples);
         let mut next: Vec<u32> = vec![NO_ROW; tuples];
         for t in (0..tuples).rev() {
+            turn(A_ROW)?;
             let Some(key) = tuple_key(t) else { continue };
             if let Some(head) = heads.head_or_insert(key, t as u32, &key_of) {
                 next[t] = *head;
@@ -1136,6 +1298,7 @@ fn hash_step<'r, K: Eq, H: Heads<K>>(
         }
         let mut out: Vec<u32> = Vec::new();
         for r in 0..right.len() {
+            turn(A_ROW)?;
             if H::LOOKS_AHEAD && r + PROBE_AHEAD < right.len() {
                 if let Some(key) = right_key((r + PROBE_AHEAD) as u32) {
                     heads.ahead(&key);
@@ -1146,6 +1309,7 @@ fn hash_step<'r, K: Eq, H: Heads<K>>(
                 continue;
             };
             while t != NO_ROW {
+                turn(A_PAIR)?;
                 let at = out.len();
                 out.extend_from_slice(&combined[t as usize * width..(t as usize + 1) * width]);
                 out[at + idx] = r as u32;
@@ -1154,13 +1318,16 @@ fn hash_step<'r, K: Eq, H: Heads<K>>(
             if over_budget(&out) {
                 return Err(join_too_large(width));
             }
+            room.reach(held(&out, tuples))?;
         }
         return Ok(out);
     }
 
+    room.reach((right.len() * BUILD_ROW) as u64)?;
     let mut heads = H::with_capacity(right.len());
     let mut next: Vec<u32> = if anti { Vec::new() } else { vec![NO_ROW; right.len()] };
     for r in (0..right.len()).rev() {
+        turn(A_ROW)?;
         if eligible.is_some_and(|e| !e[r]) {
             continue;
         }
@@ -1183,8 +1350,10 @@ fn hash_step<'r, K: Eq, H: Heads<K>>(
     };
 
     let mut out: Vec<u32> = Vec::with_capacity(combined.len());
+    room.reach(held(&out, right.len()))?;
     let tuples = combined.len() / width;
     for (t, tuple) in combined.chunks_exact(width).enumerate() {
+        turn(A_ROW)?;
         if H::LOOKS_AHEAD && t + PROBE_AHEAD < tuples {
             let left = combined[(t + PROBE_AHEAD) * width + left_rel];
             if left != NO_ROW {
@@ -1205,6 +1374,7 @@ fn hash_step<'r, K: Eq, H: Heads<K>>(
             Some(_) if anti => {}
             Some(mut r) => {
                 while r != NO_ROW {
+                    turn(A_PAIR)?;
                     let at = out.len();
                     out.extend_from_slice(tuple);
                     out[at + idx] = r;
@@ -1216,12 +1386,14 @@ fn hash_step<'r, K: Eq, H: Heads<K>>(
                 if over_budget(&out) {
                     return Err(join_too_large(width));
                 }
+                room.reach(held(&out, right.len()))?;
             }
             // An inner or right join drops the tuple; a left or full join
             // keeps it with this side absent.
             None => {
                 if keep_left {
                     out.extend_from_slice(tuple);
+                    room.reach(held(&out, right.len()))?;
                 }
             }
         }
@@ -1236,6 +1408,7 @@ fn hash_step<'r, K: Eq, H: Heads<K>>(
                 let at = out.len();
                 out.resize(at + width, NO_ROW);
                 out[at + idx] = r as u32;
+                room.reach(held(&out, right.len()))?;
             }
         }
     }
@@ -1300,10 +1473,15 @@ impl<T: PackedKey> PackedKeys<T> {
     }
 }
 
-/// Whether the key columns match by their bytes as stored: no number read in
-/// a common type, no document, no legacy `CHAR`, no trailing blanks to drop.
-fn matched_by_stored_bytes(keys: &[KeyColumn]) -> bool {
-    keys.iter().all(|k| k.number.is_none() && !k.document && !k.legacy_char && !k.blank_padded)
+/// Whether the key columns match by bytes of one width: as stored, or an
+/// interval by its length, which is as wide ([`pack_row`]). No number read in
+/// a common type, no array or range, no document, no legacy `CHAR`, no
+/// trailing blanks to drop.
+fn matched_by_fixed_bytes(keys: &[KeyColumn]) -> bool {
+    let interval = DbType::INTERVAL.to_byte();
+    keys.iter().all(|k| {
+        k.number.is_none() && k.valued.is_none_or(|t| t == interval) && !k.document && !k.legacy_char && !k.blank_padded
+    })
 }
 
 /// The byte width of each key column in the relation's first row that has
@@ -1335,7 +1513,15 @@ fn pack_row<T: PackedKey>(row: RowRef<'_>, keys: &[KeyColumn], widths: &[usize])
         if value.bytes.len() != *width {
             return Packing::Odd;
         }
-        padded[at..at + width].copy_from_slice(value.bytes);
+        if key.valued.is_some() {
+            // An interval, the one such type packed: `1 day` is `24:00:00`.
+            let Some(interval) = crate::core::pg_types::decode_interval(value.bytes) else {
+                return Packing::Odd;
+            };
+            padded[at..at + width].copy_from_slice(&crate::core::pg_types::interval_sort_key(interval).to_le_bytes());
+        } else {
+            padded[at..at + width].copy_from_slice(value.bytes);
+        }
         at += width;
     }
     Packing::Key(T::from_padded(padded))
@@ -1352,6 +1538,7 @@ fn pack_rows<T: PackedKey>(
     let n = rows.len();
     let mut packed = PackedKeys { keys: vec![T::default(); n], has: vec![0u64; n.div_ceil(64)] };
     for at in 0..n {
+        must_turn(A_PAIR);
         match pack_row::<T>(rows.get(at)?, keys, widths) {
             Packing::Key(key) => {
                 packed.keys[at] = key;
@@ -1372,13 +1559,13 @@ fn pack_rows<T: PackedKey>(
 /// and `hash_step` asks for a row's key each time it hashes it and each time
 /// it compares it with another: a probe that meets one candidate reads three
 /// keys from three rows, wherever in memory those rows are. When the key
-/// columns match by their stored bytes and every key of the joined relation
-/// has the same column widths, sixteen bytes or fewer in all, each row's key
-/// is read once into an integer (`packed`), and the step hashes and compares
-/// integers. The pairs are the same: keys of the same widths are equal as
-/// integers exactly when each column's bytes are equal, and a key of any
-/// other width on the other side equals none of them, so it is read as no
-/// key.
+/// columns match by bytes ([`matched_by_fixed_bytes`]) and every key of the
+/// joined relation has the same column widths, sixteen bytes or fewer in all,
+/// each row's key is read once into an integer (`packed`), and the step
+/// hashes and compares integers. The pairs are the same: keys of the same
+/// widths are equal as integers exactly when each column's bytes are equal,
+/// and a key of any other width on the other side equals none of them, so it
+/// is read as no key.
 #[allow(clippy::too_many_arguments)]
 fn keyed_step(
     kind: JoinKind,
@@ -1394,7 +1581,7 @@ fn keyed_step(
     right_keys: &[KeyColumn],
     packed: bool,
 ) -> Result<Vec<u32>, String> {
-    if packed && matched_by_stored_bytes(left_keys) && matched_by_stored_bytes(right_keys) {
+    if packed && matched_by_fixed_bytes(left_keys) && matched_by_fixed_bytes(right_keys) {
         if let Some(widths) = packed_widths(&scanned[idx], right_keys) {
             let step = if widths.iter().sum::<usize>() <= 8 {
                 packed_step::<u64>(kind, idx, left_rel, width, scanned, combined, eligible, left_ok, anti, left_keys, right_keys, &widths)
@@ -1405,6 +1592,9 @@ fn keyed_step(
                 return step;
             }
         }
+    }
+    if left_keys.iter().chain(right_keys).any(|k| k.valued.is_some()) {
+        return valued_step(kind, idx, left_rel, width, scanned, combined, eligible, left_ok, anti, left_keys, right_keys);
     }
     let (left_rows, right_rows) = (&scanned[left_rel], &scanned[idx]);
     if left_keys.len() == 1 {
@@ -1440,6 +1630,48 @@ fn keyed_step(
     }
 }
 
+/// [`keyed_step`] where a key column is matched by a key made from its value
+/// ([`KeyColumn::valued`]): each row's is made once, not each time the row is
+/// hashed or compared.
+#[allow(clippy::too_many_arguments)]
+fn valued_step(
+    kind: JoinKind,
+    idx: usize,
+    left_rel: usize,
+    width: usize,
+    scanned: &[RowSet],
+    combined: &[u32],
+    eligible: Option<&[bool]>,
+    left_ok: Option<&[bool]>,
+    anti: bool,
+    left_keys: &[KeyColumn],
+    right_keys: &[KeyColumn],
+) -> Result<Vec<u32>, String> {
+    // Only the rows `hash_step` asks for: of the earlier relation, those the
+    // tuples so far hold.
+    let held = combined
+        .chunks_exact(width)
+        .enumerate()
+        .filter(|(t, tuple)| tuple[left_rel] != NO_ROW && left_ok.is_none_or(|ok| ok[*t]))
+        .map(|(_, tuple)| tuple[left_rel] as usize);
+    let left = ValueKeys::of(&scanned[left_rel], left_keys, held)?;
+    let admitted = (0..scanned[idx].len()).filter(|r| eligible.is_none_or(|e| e[*r]));
+    let right = ValueKeys::of(&scanned[idx], right_keys, admitted)?;
+    hash_step::<&[u8], HeadsByRow>(
+        kind,
+        idx,
+        left_rel,
+        width,
+        scanned,
+        combined,
+        eligible,
+        left_ok,
+        anti,
+        |at: u32| left.get(at),
+        |at: u32| right.get(at),
+    )
+}
+
 /// [`keyed_step`] over packed keys, or `None` when a key of the joined
 /// relation is of another width than `widths`.
 #[allow(clippy::too_many_arguments)]
@@ -1457,6 +1689,11 @@ fn packed_step<T: PackedKey>(
     right_keys: &[KeyColumn],
     widths: &[usize],
 ) -> Option<Result<Vec<u32>, String>> {
+    let mut room = crate::core::large_memory::Growth::in_engine();
+    let mut rows = scanned[idx].len();
+    if let Err(e) = room.reach((rows * std::mem::size_of::<T>()) as u64) {
+        return Some(Err(e));
+    }
     let right = pack_rows::<T>(&scanned[idx], right_keys, widths, true)?;
     // The earlier relation's keys are read ahead too, unless the tuples so
     // far are few beside it: a hundred tuples out of a million rows read a
@@ -1464,6 +1701,10 @@ fn packed_step<T: PackedKey>(
     let left_rows = &scanned[left_rel];
     let tuples = combined.len() / width.max(1);
     let left = if left_rows.len() / 4 <= tuples {
+        rows += left_rows.len();
+        if let Err(e) = room.reach((rows * std::mem::size_of::<T>()) as u64) {
+            return Some(Err(e));
+        }
         pack_rows::<T>(left_rows, left_keys, widths, false)
     } else {
         None
@@ -1721,6 +1962,7 @@ fn edge_keys(
         let mut values: Vec<i128> = Vec::with_capacity(set.len());
         let mut readable = true;
         for r in 0..set.len() {
+            must_turn(A_PAIR);
             let Some(row) = set.get(r) else {
                 readable = false;
                 break;
@@ -1776,7 +2018,12 @@ fn edge_keys(
 /// planner's own NULL-key terms (`__null_k = 0`) is no share of the `WHERE`.
 /// `None` when every relation is scanned.
 pub fn next_to_scan(plan: &JoinPlan, scanned: &[Option<RowSet>]) -> Option<(usize, Option<String>)> {
-    let pending = || (0..plan.relations.len()).filter(|i| scanned.get(*i).is_some_and(Option::is_none));
+    next_to_scan_but(plan, scanned, None)
+}
+
+/// [`next_to_scan`] of the relations other than `but`.
+pub(crate) fn next_to_scan_but(plan: &JoinPlan, scanned: &[Option<RowSet>], but: Option<usize>) -> Option<(usize, Option<String>)> {
+    let pending = || (0..plan.relations.len()).filter(|i| but != Some(*i) && scanned.get(*i).is_some_and(Option::is_none));
     if !key_pushdown() {
         return pending().next().map(|i| (i, None));
     }
@@ -1789,16 +2036,19 @@ pub fn next_to_scan(plan: &JoinPlan, scanned: &[Option<RowSet>]) -> Option<(usiz
     if let Some(idx) = pending().find(|idx| key_list(plan, *idx, scanned).is_some()) {
         return Some((idx, None));
     }
-    let own_share = |predicate: &str| {
-        predicate.split(" AND ").any(|term| {
-            let term = term.trim();
-            !term.is_empty() && !term.starts_with(crate::core::rql::nullable::NULL_FLAG_PREFIX)
-        })
-    };
     pending()
-        .find(|i| own_share(&plan.relations[*i].predicate))
+        .find(|i| has_own_share(&plan.relations[*i].predicate))
         .or_else(|| pending().next())
         .map(|i| (i, None))
+}
+
+/// Whether a relation's predicate has a share of the `WHERE` in it
+/// ([`next_to_scan`]).
+pub(crate) fn has_own_share(predicate: &str) -> bool {
+    predicate.split(" AND ").any(|term| {
+        let term = term.trim();
+        !term.is_empty() && !term.starts_with(crate::core::rql::nullable::NULL_FLAG_PREFIX)
+    })
 }
 
 /// The order [`combine`] joins the relations in: their own order, except
@@ -1916,6 +2166,13 @@ fn execution_order(plan: &JoinPlan) -> Vec<usize> {
     order
 }
 
+/// The memory of the tuples a step left, whose own room ended with it.
+fn room_for_tuples(slots: &Vec<u32>) -> Result<crate::core::large_memory::Growth, String> {
+    let mut room = crate::core::large_memory::Growth::in_engine();
+    room.reach(4 * slots.capacity() as u64)?;
+    Ok(room)
+}
+
 /// Executes the join over already-scanned per-relation rows.
 ///
 /// `scanned[i]` holds the rows of `plan.relations[i]`. Relations must be joined
@@ -1945,6 +2202,9 @@ pub fn combine<'a>(plan: &JoinPlan, scanned: &'a [RowSet]) -> Result<Joined<'a>,
     let width = plan.relations.len();
     let order = execution_order(plan);
     let seed = order[0];
+    // The tuples so far, which each step has beside those it makes.
+    let mut tuples_room = crate::core::large_memory::Growth::in_engine();
+    tuples_room.reach(4 * (scanned[seed].len() * width) as u64)?;
     let mut combined: Vec<u32> = Vec::with_capacity(scanned[seed].len() * width);
     for r in 0..scanned[seed].len() {
         let at = combined.len();
@@ -1972,21 +2232,38 @@ pub fn combine<'a>(plan: &JoinPlan, scanned: &'a [RowSet]) -> Result<Joined<'a>,
         // A cross join pairs every combined row with every row of this
         // relation. No key, no hash index — just the product.
         if join.kind == JoinKind::Cross {
+            // But for an equality of two expressions in the `WHERE`, which a
+            // `RIGHT` or `FULL` join after this one may put a NULL under.
+            let padded_later = plan.relations.iter().any(|r| r.join.as_ref().is_some_and(|j| j.kind.nulls_earlier()));
+            if let (false, Some(filter)) = (padded_later, plan.post_join.as_ref())
+                && let Some(partners) = expression_partners(plan, filter, idx, scanned, width, &mut combined)?
+            {
+                combined = partners.pairs(idx, width, &combined, None, None)?;
+                tuples_room = room_for_tuples(&combined)?;
+                continue;
+            }
             let right_n = scanned[idx].len();
             let slots = combined.len().checked_mul(right_n).filter(|n| *n <= join_slots_limit());
             let Some(slots) = slots else {
                 return Err(join_too_large(width));
             };
+            let mut room = crate::core::large_memory::Growth::in_engine();
+            room.reach(4 * slots as u64)?;
             let mut next: Vec<u32> = Vec::new();
             next.try_reserve_exact(slots).map_err(|_| join_too_large(width))?;
             for tuple in combined.chunks_exact(width) {
+                turn(A_PAIR)?;
                 for r in 0..right_n {
+                    if r % 1024 == 1023 {
+                        turn(1024 * A_PAIR)?;
+                    }
                     let at = next.len();
                     next.extend_from_slice(tuple);
                     next[at + idx] = r as u32;
                 }
             }
             combined = next;
+            tuples_room = room;
             continue;
         }
 
@@ -2021,6 +2298,7 @@ pub fn combine<'a>(plan: &JoinPlan, scanned: &'a [RowSet]) -> Result<Joined<'a>,
                         blank_padded: false,
                         legacy_char: f.db_type == DbType::CHAR,
                         number: None,
+                        valued: None,
                     };
                     (key, f.db_type == DbType::JSONB, text_kind(f), f.clone())
                 });
@@ -2036,6 +2314,7 @@ pub fn combine<'a>(plan: &JoinPlan, scanned: &'a [RowSet]) -> Result<Joined<'a>,
                         blank_padded: false,
                         legacy_char: f.db_type == DbType::CHAR,
                         number: None,
+                        valued: None,
                     };
                     (key, f.db_type == DbType::JSONB, text_kind(f), f.clone())
                 });
@@ -2049,8 +2328,11 @@ pub fn combine<'a>(plan: &JoinPlan, scanned: &'a [RowSet]) -> Result<Joined<'a>,
                         l.number = Some(ln);
                         r.number = Some(rn);
                     }
-                    // Matched by value only when both sides are documents;
-                    // anything else keeps matching by bytes.
+                    // `1 day` meets `24:00:00`, `{1.0}` meets `{1}`.
+                    let valued = valued_key(&l_field, &r_field);
+                    l.valued = valued;
+                    r.valued = valued;
+                    // Matched as documents only when both sides are.
                     l.document = l_doc && r_doc;
                     r.document = l_doc && r_doc;
                     // `character(n)` against `character varying`: the
@@ -2106,9 +2388,12 @@ pub fn combine<'a>(plan: &JoinPlan, scanned: &'a [RowSet]) -> Result<Joined<'a>,
                 let so_far = Joined {
                     scanned,
                     width,
-                    slots: combined.clone(),
+                    slots: std::mem::take(&mut combined),
+                    _room: crate::core::large_memory::Growth::in_engine(),
                 };
-                Some(apply_post_join(plan, filter, &so_far)?)
+                let ok = apply_post_join(plan, filter, &so_far)?;
+                combined = so_far.slots;
+                Some(ok)
             }
             None => None,
         };
@@ -2118,14 +2403,25 @@ pub fn combine<'a>(plan: &JoinPlan, scanned: &'a [RowSet]) -> Result<Joined<'a>,
         // and then the preserved side's tuples or rows left with no pair come
         // out NULL-padded (`Relation::pair_condition`).
         if let Some(pair) = relation.pair_condition.as_ref() {
-            let candidates: Vec<u32> = if join.keys.is_empty() {
+            let mut room = crate::core::large_memory::Growth::in_engine();
+            let partners = match join.keys.is_empty() {
+                true => expression_partners(plan, pair, idx, scanned, width, &mut combined)?,
+                false => None,
+            };
+            let candidates: Vec<u32> = if let Some(partners) = partners {
+                partners.pairs(idx, width, &combined, eligible.as_deref(), left_ok.as_deref())?
+            } else if join.keys.is_empty() {
                 let right_n = scanned[idx].len();
                 let mut out = Vec::new();
                 for (t, tuple) in combined.chunks_exact(width).enumerate() {
+                    turn(A_PAIR)?;
                     if left_ok.as_deref().is_some_and(|ok| !ok[t]) {
                         continue;
                     }
                     for r in 0..right_n {
+                        if r % 1024 == 1023 {
+                            turn(1024 * A_PAIR)?;
+                        }
                         if eligible.as_deref().is_some_and(|ok| !ok[r]) {
                             continue;
                         }
@@ -2136,6 +2432,7 @@ pub fn combine<'a>(plan: &JoinPlan, scanned: &'a [RowSet]) -> Result<Joined<'a>,
                     if over_budget(&out) {
                         return Err(join_too_large(width));
                     }
+                    room.reach(4 * out.capacity() as u64)?;
                 }
                 out
             } else if !resolved {
@@ -2156,11 +2453,16 @@ pub fn combine<'a>(plan: &JoinPlan, scanned: &'a [RowSet]) -> Result<Joined<'a>,
                     packed_keys(),
                 )?
             };
-            let keep = apply_post_join(plan, pair, &Joined { scanned, width, slots: candidates.clone() })?;
+            // The pairs, once more for the condition, and those it keeps.
+            room.reach(12 * candidates.len() as u64)?;
+            let pairs = Joined { scanned, width, slots: candidates.clone(), _room: crate::core::large_memory::Growth::in_engine() };
+            let keep = apply_post_join(plan, pair, &pairs)?;
+            drop(pairs);
             let mut next: Vec<u32> = Vec::with_capacity(candidates.len());
             let mut matched_tuples: ahash::HashSet<&[u32]> = ahash::HashSet::default();
             let mut matched_rows: ahash::HashSet<u32> = ahash::HashSet::default();
             for (t, tuple) in candidates.chunks_exact(width).enumerate() {
+                turn(A_ROW)?;
                 if keep.get(t).copied().unwrap_or(false) {
                     next.extend_from_slice(tuple);
                     matched_tuples.insert(&tuple[..idx]);
@@ -2169,6 +2471,7 @@ pub fn combine<'a>(plan: &JoinPlan, scanned: &'a [RowSet]) -> Result<Joined<'a>,
             }
             if matches!(join.kind, JoinKind::Left | JoinKind::Full) {
                 for tuple in combined.chunks_exact(width) {
+                    turn(A_ROW)?;
                     if !matched_tuples.contains(&tuple[..idx]) {
                         next.extend_from_slice(tuple);
                     }
@@ -2184,6 +2487,8 @@ pub fn combine<'a>(plan: &JoinPlan, scanned: &'a [RowSet]) -> Result<Joined<'a>,
                 }
             }
             combined = next;
+            drop(room);
+            tuples_room = room_for_tuples(&combined)?;
             continue;
         }
 
@@ -2220,12 +2525,14 @@ pub fn combine<'a>(plan: &JoinPlan, scanned: &'a [RowSet]) -> Result<Joined<'a>,
                 packed_keys(),
             )?
         };
+        tuples_room = room_for_tuples(&combined)?;
     }
 
     let mut joined = Joined {
         scanned,
         width,
         slots: combined,
+        _room: tuples_room,
     };
 
     // Cross-relation `WHERE` terms are answered here, for the same reason: the
@@ -2254,6 +2561,179 @@ pub fn combine<'a>(plan: &JoinPlan, scanned: &'a [RowSet]) -> Result<Joined<'a>,
     }
 
     Ok(joined)
+}
+
+/// The value an equality of two expressions is met by. Two are `=` exactly
+/// where these are the same.
+#[derive(PartialEq, Eq, Hash)]
+enum Met {
+    Text(Vec<u8>),
+    Whole(i64),
+}
+
+/// Which rows of a relation each tuple so far may pair with
+/// ([`expression_partners`]).
+struct Partners {
+    /// The rows of each value, ascending.
+    rows: ahash::HashMap<Met, Vec<u32>>,
+    /// Each tuple's value; `None` for a NULL, which meets nothing.
+    tuples: Vec<Option<Met>>,
+    _room: crate::core::large_memory::Growth,
+}
+
+impl Partners {
+    /// The pairs, as the product of the two sides would have them in order.
+    fn pairs(
+        &self,
+        idx: usize,
+        width: usize,
+        combined: &[u32],
+        eligible: Option<&[bool]>,
+        left_ok: Option<&[bool]>,
+    ) -> Result<Vec<u32>, String> {
+        let mut room = crate::core::large_memory::Growth::in_engine();
+        let mut out: Vec<u32> = Vec::new();
+        for (t, (tuple, met)) in combined.chunks_exact(width).zip(&self.tuples).enumerate() {
+            turn(A_PAIR)?;
+            if left_ok.is_some_and(|ok| !ok[t]) {
+                continue;
+            }
+            let Some(rows) = met.as_ref().and_then(|met| self.rows.get(met)) else { continue };
+            turn(rows.len() * A_PAIR)?;
+            for &r in rows.iter().filter(|r| eligible.is_none_or(|ok| ok[**r as usize])) {
+                let at = out.len();
+                out.extend_from_slice(tuple);
+                out[at + idx] = r;
+            }
+            if over_budget(&out) {
+                return Err(join_too_large(width));
+            }
+            room.reach(4 * out.capacity() as u64)?;
+        }
+        Ok(out)
+    }
+}
+
+/// The rows of relation `idx` that each tuple of `combined` may pair with, by
+/// an equality `filter` requires between an expression over the tuple and one
+/// over the row: `ON a.x || '1' = b.y`. Every pair was made and asked, which
+/// for the rows of a table without a key, met by the text of the whole row
+/// (`correlated::RowKey`), is their number squared. `None` where there is no
+/// such equality, or a value is of another type than text or a whole number.
+fn expression_partners(
+    plan: &JoinPlan,
+    filter: &PostJoinFilter,
+    idx: usize,
+    scanned: &[RowSet],
+    width: usize,
+    combined: &mut Vec<u32>,
+) -> Result<Option<Partners>, String> {
+    use crate::core::rql::expr::{self, Cmp, Cond, Expr, Value};
+    let (tuples_n, rows_n) = (combined.len() / width, scanned[idx].len());
+    if tuples_n.saturating_mul(rows_n) <= 8 * (tuples_n + rows_n) {
+        return Ok(None);
+    }
+    // (All tuples have the same relations but for one an outer join padded.)
+    let joined = |rel: usize| combined.chunks_exact(width).any(|tuple| tuple[rel] != NO_ROW);
+    let relation_of = |field: &SchemaField| filter.columns.iter().position(|c| c.contains(&field.write_order));
+    let reads = |e: &Expr, this: bool| {
+        let columns = expr::columns_of(e);
+        !columns.is_empty()
+            && repeats(e)
+            && columns.iter().all(|c| relation_of(c).is_some_and(|rel| if this { rel == idx } else { rel != idx && joined(rel) }))
+    };
+    let of_terms = filter.expr_terms.iter().flat_map(|term| match term {
+        Cond::And(parts) => parts.as_slice(),
+        term => std::slice::from_ref(term),
+    });
+    let found = of_terms.into_iter().find_map(|term| match term {
+        Cond::Cmp(c) if c.cmp == Cmp::Eq => {
+            let (left, right) = (&*c.left, c.right.as_deref()?);
+            if reads(left, false) && reads(right, true) {
+                Some((left, right))
+            } else if reads(right, false) && reads(left, true) {
+                Some((right, left))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    });
+    let Some((of_tuple, of_row)) = found else { return Ok(None) };
+    let companions = Companions::new(plan, &filter.columns);
+    let mut room = crate::core::large_memory::Growth::in_engine();
+    let mut held = 0u64;
+    let mut met_by = |e: &Expr, of: &Joined<'_>| -> Result<Option<Vec<Option<Met>>>, String> {
+        let mut out = Vec::with_capacity(of.len());
+        for tuple in of.iter() {
+            let row = combined_row_with(plan, &filter.columns, &companions, tuple);
+            out.push(match expr::eval(e, &row, &filter.schema) {
+                Ok(Value::Null) => None,
+                Ok(Value::Data { bytes, db_type: DbType::STRING }) => {
+                    held += bytes.len() as u64;
+                    Some(Met::Text(bytes))
+                }
+                Ok(value @ Value::Data { db_type: DbType::I16 | DbType::I32 | DbType::I64, .. }) => match expr::as_i64(&value) {
+                    Some(n) => Some(Met::Whole(n)),
+                    None => return Ok(None),
+                },
+                // One it fails for is told where its pair is asked.
+                _ => return Ok(None),
+            });
+            held += 48;
+            room.reach(held)?;
+        }
+        Ok(Some(out))
+    };
+    let mut slots = vec![NO_ROW; rows_n * width];
+    for r in 0..rows_n {
+        slots[r * width + idx] = r as u32;
+    }
+    let of_rows = Joined { scanned, width, slots, _room: crate::core::large_memory::Growth::in_engine() };
+    let Some(row_values) = met_by(of_row, &of_rows)? else { return Ok(None) };
+    let so_far =
+        Joined { scanned, width, slots: std::mem::take(combined), _room: crate::core::large_memory::Growth::in_engine() };
+    let tuples = met_by(of_tuple, &so_far);
+    *combined = so_far.slots;
+    let Some(tuples) = tuples? else { return Ok(None) };
+    // Text meets a number as the comparison reads it.
+    let kinds = |of: &[Option<Met>]| {
+        let text = of.iter().flatten().any(|m| matches!(m, Met::Text(_)));
+        (text, of.iter().flatten().any(|m| matches!(m, Met::Whole(_))))
+    };
+    let (of_rows, of_tuples) = (kinds(&row_values), kinds(&tuples));
+    if (of_rows.0 || of_tuples.0) && (of_rows.1 || of_tuples.1) {
+        return Ok(None);
+    }
+    let mut rows: ahash::HashMap<Met, Vec<u32>> = ahash::HashMap::default();
+    for (r, met) in row_values.into_iter().enumerate() {
+        if let Some(met) = met {
+            rows.entry(met).or_default().push(r as u32);
+        }
+    }
+    Ok(Some(Partners { rows, tuples, _room: room }))
+}
+
+/// Whether `e` is made of what gives a row the same value each time it is
+/// asked, and does nothing else.
+fn repeats(e: &crate::core::rql::expr::Expr) -> bool {
+    use crate::core::rql::expr::{Expr, TextFunc};
+    use crate::core::rql::pg_functions::{PgFunc, more};
+    match e {
+        Expr::Column(_) | Expr::Literal { .. } | Expr::Null | Expr::JsonPath { .. } => true,
+        Expr::Cast(value, _) | Expr::NumericCast { value, .. } | Expr::TypmodCast { value, .. } => repeats(value),
+        Expr::Concat(a, b) | Expr::Arith(a, _, b) | Expr::Mod(a, b) | Expr::NullIf(a, b) => repeats(a) && repeats(b),
+        Expr::Coalesce(args) => args.iter().all(repeats),
+        Expr::Call(func, args) => {
+            let known = match func {
+                TextFunc::Replace | TextFunc::Lower | TextFunc::Upper | TextFunc::CiKey | TextFunc::CiAiKey | TextFunc::Length => true,
+                TextFunc::Pg(PgFunc::More(index)) => more::name(*index) == crate::core::rql::records::TYPE_NAME,
+                _ => false,
+            };
+            known && args.iter().all(repeats)
+        }
+        _ => false,
+    }
 }
 
 /// Evaluates the post-join predicate over each combined tuple.
@@ -2301,7 +2781,8 @@ fn apply_post_join(
         SmallVec::new();
 
     let companions = Companions::new(plan, &filter.columns);
-    for tuple in combined.iter() {
+    for (t, tuple) in combined.iter().enumerate() {
+        stop_if_cancelled(t)?;
         let row = combined_row_with(plan, &filter.columns, &companions, tuple);
         let mut map: SmallVec<[u8; 32]> = SmallVec::new();
         map.resize(filter.schema.len(), u8::MAX);
@@ -2425,6 +2906,7 @@ impl<'p> Projector<'p> {
     /// is `plan.items[i]`, with `schema_id == i`.
     pub fn row(&mut self, tuple: Tuple<'_>) -> Row {
         let plan = self.plan;
+        must_turn(A_ROW * (1 + plan.items.len()));
         let synthetic = match (
             self.wants_combined,
             plan.order_layout.as_ref(),
@@ -2521,27 +3003,15 @@ impl<'p> Projector<'p> {
             //
             // Only the fetched-column branch: a literal and a scalar function
             // both produce a value by construction.
-            let is_null = if item.literal.is_some() || item.scalar.is_some() {
-                false
-            } else {
-                match tuple.get(item.rel) {
-                    // The relation contributed no row at all — an outer join
-                    // that matched nothing. Every column of it is NULL.
-                    None => true,
-                    Some(r) => self.item_flags[i]
-                        .and_then(|flag| {
-                            r.column(flag)
-                                .map(|(b, _)| crate::core::rql::nullable::flag_is_set(b))
-                        })
-                        .unwrap_or(false),
-                }
-            };
+            let is_null = !(item.literal.is_some() || item.scalar.is_some()) && self.is_null(i, tuple);
 
             columns.push(Column {
                 // Output columns are positional: a joined row has no single
                 // schema for its ids to refer to.
                 schema_id: crate::core::row::row::schema_id_of(i as u64),
-                data,
+                // Without the zeroes a stored NULL holds: to DISTINCT it is
+                // the NULL of a row that matched nothing.
+                data: if is_null { Default::default() } else { data },
                 column_type: if is_null {
                     DbType::NULL
                 } else {
@@ -2554,6 +3024,36 @@ impl<'p> Projector<'p> {
             columns,
             length: 0,
         }
+    }
+
+    /// Whether item `i`, a fetched column, is NULL in `tuple`.
+    fn is_null(&self, i: usize, tuple: Tuple<'_>) -> bool {
+        match tuple.get(self.plan.items[i].rel) {
+            // The relation contributed no row at all — an outer join
+            // that matched nothing. Every column of it is NULL.
+            None => true,
+            Some(r) => self.item_flags[i]
+                .and_then(|flag| {
+                    r.column(flag)
+                        .map(|(b, _)| crate::core::rql::nullable::flag_is_set(b))
+                })
+                .unwrap_or(false),
+        }
+    }
+
+    /// The cell [`Projector::row`] makes of item `i`, a fetched column, read
+    /// in place: its bytes and its type.
+    fn cell<'t>(&self, i: usize, tuple: Tuple<'t>) -> (&'t [u8], DbType) {
+        let item = &self.plan.items[i];
+        let bytes = tuple.get(item.rel).and_then(|r| r.column(item.field.write_order)).map_or(&[][..], |(bytes, _)| bytes);
+        let ty = if self.is_null(i, tuple) { DbType::NULL } else { item.field.db_type.clone() };
+        (bytes, ty)
+    }
+
+    /// Whether projecting a tuple does no more than copy its cells: nothing
+    /// is computed that could fail, or give another value the next time.
+    fn only_copies(&self) -> bool {
+        self.plan.items.iter().all(|i| i.expr.is_none() && i.scalar.is_none())
     }
 
     /// The first expression failure, as the statement's error.
@@ -2597,13 +3097,87 @@ pub fn project(plan: &JoinPlan, combined: Joined<'_>) -> Result<Vec<Row>, String
 /// 1.5 KB elements. `ORDER BY` sorts row indices, not rows (an expression sort
 /// used to move a 1584-byte `(keys, Row)` element per swap), and `DISTINCT`
 /// keeps a hash table of row indices rather than a byte copy of every row.
+///
+/// Where nothing sorts or merges the rows, an error leaves in `out` the rows
+/// before the one it was met at.
 pub fn project_serialized(plan: &JoinPlan, combined: &Joined<'_>, out: &mut Vec<u8>) -> Result<(), String> {
-    let mut projector = Projector::new(plan);
+    let mut pieces = Pieces::of(plan, combined)?;
+    let mut room = crate::core::large_memory::Growth::in_engine();
+    while pieces.fill(combined, out, usize::MAX, &mut room)? {}
+    Ok(())
+}
 
+/// The rows of [`project_serialized`], some at a time, for who hands them on
+/// (`row::row_stream`): joined tuples are a few bytes each, their rows are
+/// not.
+pub(crate) enum Pieces<'p> {
+    /// Nothing reorders or merges rows: each tuple is projected as it is
+    /// asked for, from `next` to `end`.
+    Projected { projector: Projector<'p>, next: usize, end: usize },
+    /// Every row, and those of the answer in its order. `_room` is for the
+    /// rows and what was made of them.
+    Ordered { rows: Vec<u8>, starts: Vec<usize>, order: std::vec::IntoIter<u32>, _room: crate::core::large_memory::Growth },
+}
+
+impl<'p> Pieces<'p> {
+    pub(crate) fn of(plan: &'p JoinPlan, combined: &Joined<'_>) -> Result<Pieces<'p>, String> {
+        let skip = plan.offset.map_or(0, |o| o as usize);
+        let take = plan.limit.map_or(usize::MAX, |l| l as usize);
+        // Only the page `OFFSET`/`LIMIT` keep is projected.
+        if !reorders(plan) {
+            let next = skip.min(combined.len());
+            return Ok(Pieces::Projected {
+                projector: Projector::new(plan),
+                next,
+                end: next.saturating_add(take).min(combined.len()),
+            });
+        }
+        let (rows, starts, mut order, room) = ordered_rows(plan, combined)?;
+        order.truncate(skip.saturating_add(take));
+        order.drain(..skip.min(order.len()));
+        Ok(Pieces::Ordered { rows, starts, order: order.into_iter(), _room: room })
+    }
+
+    /// Adds rows to `out` until it holds `size` bytes; `false` once there are
+    /// no more. At a row that fails, those before it are in `out`. `room` is
+    /// asked for what `out` takes, and is its owner's: `out` may outlive this.
+    pub(crate) fn fill(&mut self, combined: &Joined<'_>, out: &mut Vec<u8>, size: usize, room: &mut crate::core::large_memory::Growth) -> Result<bool, String> {
+        match self {
+            Pieces::Projected { projector, next, end } => {
+                while *next < *end {
+                    if out.len() >= size {
+                        return Ok(true);
+                    }
+                    stop_if_cancelled(*next)?;
+                    let row = projector.row(combined.tuple(*next));
+                    projector.finish()?;
+                    row.extend_serialized(out);
+                    *next += 1;
+                    room.reach(out.capacity() as u64)?;
+                }
+            }
+            Pieces::Ordered { rows, starts, order, .. } => {
+                while out.len() < size {
+                    let Some(i) = order.next() else { return Ok(false) };
+                    let i = i as usize;
+                    let end = starts.get(i + 1).copied().unwrap_or(rows.len());
+                    let row = &rows[starts[i]..end];
+                    turn(A_ROW + row.len())?;
+                    out.extend_from_slice(row);
+                    room.reach(out.capacity() as u64)?;
+                }
+                return Ok(order.len() > 0);
+            }
+        }
+        Ok(false)
+    }
+}
+
+/// The columns a joined result is sorted by, by their positions in it.
+fn projected_sort_keys(plan: &JoinPlan) -> Vec<(usize, bool, DbType)> {
     // A key addresses a projected column by position, so it is resolved once
     // here rather than per comparison.
-    let sort_keys: Vec<(usize, bool, DbType)> = plan
-        .order_by
+    plan.order_by
         .iter()
         .filter_map(|(rel, field, descending)| {
             let idx = plan.items.iter().position(|i| {
@@ -2611,29 +3185,47 @@ pub fn project_serialized(plan: &JoinPlan, combined: &Joined<'_>, out: &mut Vec<
             })?;
             Some((idx, *descending, field.db_type.clone()))
         })
-        .collect();
-    let expression_sort = !plan.order_exprs.is_empty() && plan.order_layout.is_some();
-    let reorders = expression_sort
-        || (plan.order_exprs.is_empty() && !sort_keys.is_empty())
-        || plan.distinct;
+        .collect()
+}
 
-    // Nothing reorders or merges rows: straight into the result, projecting
-    // only the page `OFFSET`/`LIMIT` keep.
-    if !reorders {
-        let skip = plan.offset.map_or(0, |o| o as usize);
-        let take = plan.limit.map_or(usize::MAX, |l| l as usize);
-        for tuple in combined.iter().skip(skip).take(take) {
-            projector.row(tuple).extend_serialized(out);
-        }
-        return projector.finish();
+/// Whether the rows of a joined result are not its tuples' in their order.
+fn reorders(plan: &JoinPlan) -> bool {
+    if plan.order_exprs.is_empty() {
+        plan.distinct || !projected_sort_keys(plan).is_empty()
+    } else {
+        plan.distinct || plan.order_layout.is_some()
     }
+}
 
+/// The rows of a joined result that are sorted or merged, where each starts,
+/// which are its answer in which order, before `OFFSET` and `LIMIT`, and the
+/// memory they take.
+#[allow(clippy::type_complexity)]
+fn ordered_rows(
+    plan: &JoinPlan,
+    combined: &Joined<'_>,
+) -> Result<(Vec<u8>, Vec<usize>, Vec<u32>, crate::core::large_memory::Growth), String> {
+    // What the rows made here take, asked for as they grow.
+    let mut room = crate::core::large_memory::Growth::in_engine();
+    let mut projector = Projector::new(plan);
+    let sort_keys = projected_sort_keys(plan);
+    // A page of the ordered rows: the rest is not built, or not kept.
+    let keep = plan.limit.map_or(u64::MAX, |limit| limit.saturating_add(plan.offset.unwrap_or(0)));
+    let keep = usize::try_from(keep).unwrap_or(usize::MAX);
+    if !plan.distinct && keep < combined.len() {
+        let (rows, starts) = project_page(plan, combined, projector, &sort_keys, keep, &mut room)?;
+        let order = (0..starts.len() as u32).collect();
+        return Ok((rows, starts, order, room));
+    }
     let mut rows: Vec<u8> = Vec::with_capacity(combined.len() * 32);
     let mut starts: Vec<usize> = Vec::with_capacity(combined.len());
-    for tuple in combined.iter() {
+    for (t, tuple) in combined.iter().enumerate() {
+        stop_if_cancelled(t)?;
         starts.push(rows.len());
         projector.row(tuple).extend_serialized(&mut rows);
+        room.reach((rows.capacity() + 12 * starts.len()) as u64)?;
     }
+    let mut held = (rows.capacity() + 12 * starts.len()) as u64;
     projector.finish()?;
     let row_at = |i: u32| -> &[u8] {
         let i = i as usize;
@@ -2660,6 +3252,7 @@ pub fn project_serialized(plan: &JoinPlan, combined: &Joined<'_>, out: &mut Vec<
             let wide: Vec<bool> =
                 plan.order_exprs.iter().map(|(e, _, _)| crate::core::rql::expr::output_is_wide(e)).collect();
             for index in 0..combined.len() {
+                stop_if_cancelled(index)?;
                 let synthetic =
                     combined_row_with(plan, &layout.columns, &companions, combined.tuple(index));
                 let mut values = Vec::with_capacity(plan.order_exprs.len());
@@ -2675,6 +3268,8 @@ pub fn project_serialized(plan: &JoinPlan, combined: &Joined<'_>, out: &mut Vec<
                         }
                     }
                 }
+                held += 24 + values.iter().map(crate::core::rql::expr::Value::held).sum::<u64>();
+                room.reach(held)?;
                 keys.push(values);
             }
             if let Some(e) = failure {
@@ -2718,9 +3313,10 @@ pub fn project_serialized(plan: &JoinPlan, combined: &Joined<'_>, out: &mut Vec<
     // an empty value. The first of each group is kept, so an `ORDER BY` that
     // has already run is not disturbed.
     //
-    // A document column is the exception: two rows holding `{"a":1}` and
-    // `{"a":1.0}` there are the same row, so with one in the select list each
-    // row is keyed by `value_key` instead, built once per row.
+    // A column whose equal values may be stored as different bytes is the
+    // exception (`{"a":1}` and `{"a":1.0}`, 1.0 and 1.00, 0 and -0, `1 day`
+    // and `24:00:00`): with one in the select list each row is keyed by
+    // `value_key` instead, built once per row.
     if plan.distinct {
         let state = ahash::RandomState::new();
         let document = |position: usize| {
@@ -2728,26 +3324,48 @@ pub fn project_serialized(plan: &JoinPlan, combined: &Joined<'_>, out: &mut Vec<
                 .get(position)
                 .is_some_and(|item| item.field.db_type == DbType::JSONB)
         };
-        // A legacy `CHAR` is keyed by its one stored form too (`value_key`).
-        let legacy_char = (0..plan.items.len())
-            .any(|position| plan.items.get(position).is_some_and(|item| item.field.db_type == DbType::CHAR));
-        let value_keys: Option<Vec<Vec<u8>>> = ((0..plan.items.len()).any(document) || legacy_char).then(|| {
-            (0..starts.len() as u32)
-                .map(|i| {
-                    let row = row_at(i);
-                    crate::core::row::row::value_key(row, document).unwrap_or_else(|| row.to_vec())
-                })
-                .collect()
+        // A NUMERIC column with a declared scale has one form per value.
+        let declared_scale = |position: usize| {
+            plan.items.get(position).is_some_and(|item| {
+                item.field.db_type == DbType::DECIMAL
+                    && item.reads_column()
+                    && !crate::core::value_codec::keeps_own_scale(&item.field)
+            })
+        };
+        let by_value = plan.items.iter().enumerate().any(|(position, item)| {
+            crate::core::value_codec::needs_equality_key(&item.field.db_type) && !declared_scale(position)
         });
+        // The keys end to end, and where each ends.
+        let value_keys: Option<(Vec<u8>, Vec<usize>)> = by_value
+            .then(|| -> Result<_, String> {
+                let mut keys: Vec<u8> = Vec::with_capacity(rows.len());
+                let mut ends: Vec<usize> = Vec::with_capacity(starts.len());
+                for i in 0..starts.len() as u32 {
+                    let row = row_at(i);
+                    turn(A_ROW + row.len())?;
+                    if !crate::core::row::row::push_value_key(row, document, declared_scale, &mut keys) {
+                        keys.extend_from_slice(row);
+                    }
+                    ends.push(keys.len());
+                    room.reach(held + (keys.capacity() + 8 * ends.capacity()) as u64)?;
+                }
+                Ok((keys, ends))
+            })
+            .transpose()?;
         let key_at = |i: u32| -> &[u8] {
             match value_keys.as_ref() {
-                Some(keys) => &keys[i as usize],
+                Some((keys, ends)) => {
+                    let i = i as usize;
+                    let start = if i == 0 { 0 } else { ends[i - 1] };
+                    &keys[start..ends[i]]
+                }
                 None => row_at(i),
             }
         };
         let mut seen: hashbrown::HashTable<u32> = hashbrown::HashTable::with_capacity(order.len());
         order.retain(|i| {
             let row = key_at(*i);
+            must_turn(A_ROW + row.len());
             let hash = state.hash_one(row);
             if seen.find(hash, |j| key_at(*j) == row).is_some() {
                 return false;
@@ -2757,12 +3375,135 @@ pub fn project_serialized(plan: &JoinPlan, combined: &Joined<'_>, out: &mut Vec<
         });
     }
 
-    let skip = plan.offset.map_or(0, |o| o as usize);
-    let take = plan.limit.map_or(usize::MAX, |l| l as usize);
-    for i in order.into_iter().skip(skip).take(take) {
-        out.extend_from_slice(row_at(i));
+    Ok((rows, starts, order, room))
+}
+
+/// A joined tuple that may be on the page [`project_page`] makes.
+struct Candidate {
+    /// Its place in scan order, which ties are left in.
+    at: usize,
+    /// Its values of `order_exprs`; empty where a column orders the rows,
+    /// which is read from the tuple.
+    keys: Vec<crate::core::rql::expr::Value>,
+    /// Its output row, when that had to be made to be judged; else empty.
+    row: Vec<u8>,
+}
+
+/// The rows of [`ordered_rows`], and where each starts, of a statement whose
+/// page is its first `keep` rows in order, fewer than there are, `OFFSET`
+/// counted in: only so many are
+/// held at a time (twice as many, so that each round of dropping the rest
+/// pays for itself), with their keys. The page is the one a stable sort of
+/// every row begins with.
+///
+/// Every key is still computed, and every output row whose items compute
+/// something: one that fails fails the statement wherever its row sorts, and
+/// a volatile function is called as often as before.
+fn project_page(
+    plan: &JoinPlan,
+    combined: &Joined<'_>,
+    mut projector: Projector<'_>,
+    sort_keys: &[(usize, bool, DbType)],
+    keep: usize,
+    room: &mut crate::core::large_memory::Growth,
+) -> Result<(Vec<u8>, Vec<usize>), String> {
+    use crate::core::rql::expr;
+    let copies = projector.only_copies();
+    let directions: Vec<(bool, Option<bool>)> =
+        plan.order_exprs.iter().map(|(_, descending, nulls)| (*descending, *nulls)).collect();
+    // (Terms with no layout to compute them over leave the scan's order.)
+    let by_expression = if plan.order_exprs.is_empty() { None } else { plan.order_layout.as_ref() };
+    let computed = by_expression.map(|layout| {
+        let wide: Vec<bool> = plan.order_exprs.iter().map(|(e, _, _)| expr::output_is_wide(e)).collect();
+        (layout, Companions::new(plan, &layout.columns), wide)
+    });
+    let by_column = plan.order_exprs.is_empty();
+
+    let mut held: Vec<Candidate> = Vec::new();
+    let weight = |c: &Candidate| {
+        let key = |k: &expr::Value| {
+            std::mem::size_of::<expr::Value>() + if let expr::Value::Data { bytes, .. } = k { bytes.len() } else { 0 }
+        };
+        (std::mem::size_of::<Candidate>() + c.row.len() + c.keys.iter().map(key).sum::<usize>()) as u64
+    };
+    let mut bytes = 0u64;
+    let mut key_failure: Option<String> = None;
+    // The last row that would be on the page if there were no more: one that
+    // does not sort before it is dropped at once.
+    let mut last: Option<usize> = None;
+    {
+        let compare = |projector: &Projector<'_>, a: &Candidate, b: &Candidate| {
+            let ord = if by_column {
+                let (ta, tb) = (combined.tuple(a.at), combined.tuple(b.at));
+                sort_keys
+                    .iter()
+                    .map(|(idx, descending, ty)| {
+                        compare_projected_cells(Some(projector.cell(*idx, ta)), Some(projector.cell(*idx, tb)), ty, *descending)
+                    })
+                    .find(|ord| *ord != std::cmp::Ordering::Equal)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            } else {
+                expr::compare_key_values(&a.keys, &b.keys, &directions)
+            };
+            ord.then(a.at.cmp(&b.at))
+        };
+        for (at, tuple) in combined.iter().enumerate() {
+            stop_if_cancelled(at)?;
+            let made = if copies { None } else { Some(projector.row(tuple)) };
+            let mut keys = Vec::new();
+            if let Some((layout, companions, wide)) = &computed {
+                let synthetic = combined_row_with(plan, &layout.columns, companions, tuple);
+                keys.reserve_exact(plan.order_exprs.len());
+                for ((term, _, _), wide) in plan.order_exprs.iter().zip(wide) {
+                    match expr::eval_output_planned(term, *wide, &synthetic, &layout.schema) {
+                        Ok(value) => keys.push(value),
+                        Err(e) => {
+                            key_failure.get_or_insert(e);
+                            keys.push(expr::Value::Null);
+                        }
+                    }
+                }
+            }
+            if keep == 0 || key_failure.is_some() || projector.expression_failure.is_some() {
+                continue;
+            }
+            let mut candidate = Candidate { at, keys, row: Vec::new() };
+            if last.is_some_and(|last| compare(&projector, &candidate, &held[last]).is_ge()) {
+                continue;
+            }
+            if let Some(row) = made {
+                row.extend_serialized(&mut candidate.row);
+            }
+            bytes += weight(&candidate);
+            room.reach(bytes)?;
+            held.push(candidate);
+            if held.len() >= keep.saturating_mul(2).max(64) {
+                held.select_nth_unstable_by(keep - 1, |a, b| compare(&projector, a, b));
+                held.truncate(keep);
+                bytes = held.iter().map(weight).sum();
+                last = Some(keep - 1);
+            }
+        }
+        // As the whole sort did: the select list's failure before a key's.
+        projector.finish()?;
+        if let Some(e) = key_failure {
+            return Err(e);
+        }
+        held.sort_unstable_by(|a, b| compare(&projector, a, b));
     }
-    Ok(())
+
+    let (mut rows, mut starts) = (Vec::new(), Vec::with_capacity(held.len().min(keep)));
+    for candidate in held.into_iter().take(keep) {
+        starts.push(rows.len());
+        if copies {
+            projector.row(combined.tuple(candidate.at)).extend_serialized(&mut rows);
+        } else {
+            rows.extend_from_slice(&candidate.row);
+        }
+        room.reach(bytes + rows.capacity() as u64)?;
+    }
+    projector.finish()?;
+    Ok((rows, starts))
 }
 
 /// Orders `order` by `cmp`, ties left in scan order — or, when a page without
@@ -2774,7 +3515,10 @@ fn sort_or_select(
     plan: &JoinPlan,
     cmp: impl Fn(u32, u32) -> std::cmp::Ordering,
 ) {
-    let total = |a: &u32, b: &u32| cmp(*a, *b).then(a.cmp(b));
+    let total = |a: &u32, b: &u32| {
+        must_turn(2 * A_PAIR);
+        cmp(*a, *b).then(a.cmp(b))
+    };
     let keep = match (plan.distinct, plan.limit) {
         (false, Some(limit)) => plan.offset.unwrap_or(0).saturating_add(limit) as usize,
         _ => usize::MAX,
@@ -2800,7 +3544,8 @@ pub fn fold_joined(
 ) -> Result<(), String> {
     let mut projector = Projector::new(plan);
     let mut folder = crate::core::rql::aggregate::Folder::new(agg);
-    for tuple in combined.iter() {
+    for (t, tuple) in combined.iter().enumerate() {
+        stop_if_cancelled(t)?;
         folder.push(&projector.row(tuple))?;
     }
     projector.finish()?;
@@ -2820,7 +3565,8 @@ pub fn fold_joined_groups(
 ) -> Result<(), String> {
     let mut projector = Projector::new(plan);
     let mut folder = crate::core::rql::aggregate::Folder::new(agg);
-    for tuple in combined.iter() {
+    for (t, tuple) in combined.iter().enumerate() {
+        stop_if_cancelled(t)?;
         let Some(group) = tuple.slots.get(fold.fact).filter(|at| **at != NO_ROW) else { continue };
         folder.absorb(&projector.row(tuple), groups, *group as usize)?;
     }
@@ -2902,6 +3648,9 @@ pub struct RelationRef {
     pub table: String,
     pub label: String,
     pub join: Option<RawJoin>,
+    /// Its place in the `FROM` clause as written, which `*` follows
+    /// ([`planning_order`] may join the relations in another).
+    pub written: usize,
 }
 
 /// The relation that `name` before a column's dot means: the one called so,
@@ -3008,6 +3757,7 @@ pub fn parse_from_clause(from_clause: &str) -> Result<Vec<RelationRef>, String> 
             }
             out.extend(refs);
         }
+        number_as_written(&mut out);
         return Ok(out);
     }
 
@@ -3095,6 +3845,8 @@ pub fn parse_from_clause(from_clause: &str) -> Result<Vec<RelationRef>, String> 
                 return Err(format!("JOIN of '{}' is missing its ON condition", table));
             }
             (Some(kind), Some(on)) => {
+                // `(a.x, a.y) = (b.x, b.y)`: a condition for each pair.
+                let on = crate::core::tokenizer::predicate_rewrite::expand_row_value_comparisons(&on)?;
                 let (l, r, extra) = split_on_condition(&on)?;
                 Some(RawJoin {
                     kind,
@@ -3105,11 +3857,79 @@ pub fn parse_from_clause(from_clause: &str) -> Result<Vec<RelationRef>, String> 
             }
         };
 
-        out.push(RelationRef { table, label, join });
+        let written = out.len();
+        out.push(RelationRef { table, label, join, written });
     }
 
     if out.is_empty() {
         return Err("FROM clause names no relation".to_string());
+    }
+    Ok(out)
+}
+
+fn number_as_written(relations: &mut [RelationRef]) {
+    for (at, relation) in relations.iter_mut().enumerate() {
+        relation.written = at;
+    }
+}
+
+fn cross_join() -> RawJoin {
+    RawJoin { kind: JoinKind::Cross, extra: Vec::new(), left_qualified: String::new(), right_qualified: String::new() }
+}
+
+/// The relations of a `FROM` clause in an order that joining them one after
+/// the other answers as SQL reads it.
+///
+/// A comma binds more loosely than JOIN: `a, b RIGHT JOIN c ON …` is `a`
+/// with every row of `(b RIGHT JOIN c)`. Joined left to right it was `(a, b)
+/// RIGHT JOIN c`, and a row of `c` with no match came out once, without `a`,
+/// not once for each row of `a`. A comma's sides may change places, so an
+/// item holding a `RIGHT` or `FULL` join goes first. One place is first: of
+/// several such items the others are turned round (`x RIGHT JOIN y` is `y
+/// LEFT JOIN x`), and refused where that cannot be done.
+pub(crate) fn planning_order(from_clause: &str) -> Result<Vec<RelationRef>, String> {
+    let relations = parse_from_clause(from_clause)?;
+    let nulls_earlier = |r: &RelationRef| r.join.as_ref().is_some_and(|j| j.kind.nulls_earlier());
+    if !relations.iter().any(nulls_earlier) || find_top_level_comma(from_clause).is_none() {
+        return Ok(relations);
+    }
+    let mut items: Vec<Vec<RelationRef>> = Vec::new();
+    let mut written = 0;
+    for part in split_top_level_commas(from_clause) {
+        let mut item = parse_from_clause(&part)?;
+        for relation in &mut item {
+            relation.written = written;
+            written += 1;
+        }
+        items.push(item);
+    }
+    let outer: Vec<usize> = (0..items.len()).filter(|&i| items[i].iter().any(nulls_earlier)).collect();
+    if outer == [0] {
+        return Ok(relations);
+    }
+    // `x RIGHT JOIN y …` with no other RIGHT or FULL join after it.
+    let turns = |item: &[RelationRef]| {
+        item.get(1).is_some_and(|r| r.join.as_ref().is_some_and(|j| j.kind == JoinKind::Right))
+            && !item[2..].iter().any(nulls_earlier)
+    };
+    let first = outer.iter().copied().find(|&i| !turns(&items[i])).unwrap_or(outer[0]);
+    for &i in outer.iter().filter(|&&i| i != first) {
+        let item = &mut items[i];
+        if !turns(item) {
+            return Err("more than one comma-separated FROM item with a FULL JOIN, or a RIGHT JOIN after another \
+                        join, is not supported: write one of them as a subquery"
+                .to_string());
+        }
+        item.swap(0, 1);
+        item[1].join = item[0].join.take().map(|j| RawJoin { kind: JoinKind::Left, ..j });
+    }
+    let head = items.remove(first);
+    let mut out = head;
+    for mut item in items {
+        if let Some(relation) = item.first_mut() {
+            relation.join = Some(cross_join());
+        }
+        out.append(&mut item);
     }
     Ok(out)
 }
@@ -3139,7 +3959,43 @@ fn split_relation_alias(text: &str) -> Result<(String, String), String> {
     };
 
     let label = alias.map(str::to_string).unwrap_or_else(|| table.clone());
-    Ok((table, label))
+    match word_past_alias(text) {
+        Some(word) => Err(format!("syntax error at or near \"{word}\"")),
+        None => Ok((table, label)),
+    }
+}
+
+/// The word behind a relation's name and alias when it begins no clause: in
+/// `FROM a, b WHER a.id = b.id` the condition was dropped with it, and every
+/// pair answered.
+fn word_past_alias(text: &str) -> Option<&str> {
+    use crate::core::rql::lock_set::{Tok, is_kw, reserved, tokens_spanned};
+    // (A name and an alias are at most three words.)
+    text.split_whitespace().nth(2)?;
+    let (toks, spans) = tokens_spanned(text);
+    let word = |i: usize| matches!(toks.get(i), Some(Tok::Word { .. }));
+    let clause = |i: usize| {
+        toks.get(i)
+            .is_some_and(|t| reserved(t) || ["INTO", "FROM", "TO", "OF", "AT", "SEMI", "ANTI"].iter().any(|w| is_kw(t, w)))
+    };
+    if !word(0) || clause(0) {
+        return None;
+    }
+    let mut i = 1;
+    while toks.get(i) == Some(&Tok::Punct('.')) && word(i + 1) {
+        i += 2;
+    }
+    if toks.get(i) == Some(&Tok::Punct('*')) {
+        i += 1;
+    }
+    let named = toks.get(i).is_some_and(|t| is_kw(t, "AS"));
+    if named {
+        i += 1;
+    }
+    if !word(i) || (!named && clause(i)) {
+        return None;
+    }
+    (word(i + 1) && !clause(i + 1)).then(|| &text[spans[i + 1].clone()])
 }
 
 /// Each `ON` clause with its bare column names qualified by the one relation
@@ -3179,6 +4035,63 @@ fn qualify_on_clauses(mut relations: Vec<RelationRef>, schemas: &[SmallVec<[Sche
         raw.extra = extra;
     }
     relations
+}
+
+/// The column names, in lower case, that two of `schemas` have in spellings
+/// that differ only by case.
+fn names_apart_by_case(schemas: &[SmallVec<[SchemaField; 20]>]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for (i, schema) in schemas.iter().enumerate() {
+        for field in schema.iter().filter(|f| !f.is_deleted && f.name.bytes().any(|b| b.is_ascii_uppercase())) {
+            let apart = schemas.iter().enumerate().any(|(j, other)| {
+                j != i && other.iter().any(|f| !f.is_deleted && f.name != field.name && f.name.eq_ignore_ascii_case(&field.name))
+            });
+            if apart {
+                out.push(field.name.to_ascii_lowercase());
+            }
+        }
+    }
+    out
+}
+
+/// `text` with each bare name of `names` qualified by the one relation that
+/// has a column spelled so; `None` when there is none. A name written with a
+/// capital and no quotes is left: whether it lost its quotes on the way here
+/// is not known.
+fn qualify_by_case(
+    text: &str,
+    relations: &[RelationRef],
+    schemas: &[SmallVec<[SchemaField; 20]>],
+    names: &[String],
+) -> Option<String> {
+    use crate::core::rql::whole_rows::{Kind, Text};
+    if crate::core::sql_scan::contains_ignore_ascii_case(text, b"select") {
+        return None;
+    }
+    let t = Text::new(text)?;
+    let mut edits: Vec<(usize, usize, String)> = Vec::new();
+    for i in 0..t.t.len() {
+        let name = match t.kind(i) {
+            Some(Kind::Word) => t.text(i).to_string(),
+            Some(Kind::Quoted) => t.name(i)?,
+            _ => continue,
+        };
+        let start = t.t[i].start;
+        let beside = (i > 0 && t.text(i - 1) == ".") || t.text(i + 1) == "." || t.paren(i + 1);
+        if beside
+            || !names.iter().any(|n| n.eq_ignore_ascii_case(&name))
+            || (i > 1 && t.text(i - 1) == ":" && t.text(i - 2) == ":")
+            || follows_as(&text[..start])
+            || crate::core::rql::outer_columns::is_bare_alias(text, start)
+        {
+            continue;
+        }
+        let mut owners = (0..relations.len()).filter(|&r| schemas[r].iter().any(|f| !f.is_deleted && f.name == name));
+        if let (Some(owner), None) = (owners.next(), owners.next()) {
+            edits.push((start, start, format!("{}.", relations[owner].label)));
+        }
+    }
+    (!edits.is_empty()).then(|| crate::core::rql::whole_rows::with_edits(text, edits))
 }
 
 /// Whether the text before a word ends in the keyword `AS`: the word is then
@@ -3554,6 +4467,18 @@ pub(crate) fn follows_distinct(bytes: &[u8], at: usize) -> bool {
         && before.len().checked_sub(9).is_none_or(|p| !(before[p].is_ascii_alphanumeric() || before[p] == b'_'))
 }
 
+/// Whether the `GROUP` at `at` is that of `WITHIN GROUP (…)`, part of a call
+/// and never a clause: a derived table's list was cut there, and its column
+/// named `within`. (`FROM within GROUP BY k` is one: `BY` follows.)
+fn of_an_ordered_call(bytes: &[u8], at: usize) -> bool {
+    let before = bytes[..at].trim_ascii_end();
+    before.len() >= 6
+        && before.len() < at
+        && before[before.len() - 6..].eq_ignore_ascii_case(b"WITHIN")
+        && before.len().checked_sub(7).is_none_or(|p| !(before[p].is_ascii_alphanumeric() || before[p] == b'_'))
+        && bytes[at + "GROUP".len()..].trim_ascii_start().first() == Some(&b'(')
+}
+
 pub fn find_keyword(sql: &str, keyword: &str, start: usize) -> Option<usize> {
     // The text as uppercase, compared byte by byte in place: the same bytes
     // at the same positions (only ASCII letters change), without a copy of
@@ -3580,6 +4505,7 @@ pub fn find_keyword(sql: &str, keyword: &str, start: usize) -> Option<usize> {
         kw.first().is_none_or(|k| bytes[i].to_ascii_uppercase() == *k)
             && bytes[i..i + kw.len()].iter().zip(kw).all(|(b, k)| b.to_ascii_uppercase() == *k)
             && !(kw.eq_ignore_ascii_case(b"FROM") && follows_distinct(bytes, i))
+            && !(kw.eq_ignore_ascii_case(b"GROUP") && of_an_ordered_call(bytes, i))
     };
     let mut quote: Option<u8> = None;
     let mut depth = 0usize;
@@ -3740,7 +4666,14 @@ pub fn split_union(sql: &str) -> Option<Result<UnionParts, String>> {
 /// only from a split that succeeded said `int` for a column the rows were
 /// sent as `bigint`.
 pub fn union_branches(sql: &str) -> Option<Vec<String>> {
-    union_pieces(sql).map(|(branches, _, _, _)| branches)
+    union_operands(sql).map(|(branches, _)| branches)
+}
+
+/// [`union_branches`] with the operator between each two: an `INTERSECT` is
+/// taken first, so which branches a constant takes its type from depends on
+/// them.
+pub fn union_operands(sql: &str) -> Option<(Vec<String>, Vec<SetOp>)> {
+    union_pieces(sql).map(|(branches, _, _, ops)| (branches, ops))
 }
 
 /// The first branch of a set operation, which describes its columns as in
@@ -3834,7 +4767,13 @@ fn union_pieces(sql: &str) -> Option<(Vec<String>, usize, String, Vec<SetOp>)> {
         None => (last.trim(), ""),
     };
     branches.push(body.to_string());
-    let branches = branches.iter().map(|b| unwrap_parentheses(b).to_string()).collect();
+    let branches = branches
+        .iter()
+        .map(|b| {
+            let branch = unwrap_parentheses(b);
+            crate::core::rql::set_ops::bare_constants(branch).unwrap_or_else(|| branch.to_string())
+        })
+        .collect();
     Some((branches, last_distinct.map_or(0, |at| at + 1), tail.to_string(), ops))
 }
 
@@ -3918,16 +4857,64 @@ fn unwrap_parentheses(branch: &str) -> &str {
     text
 }
 
-/// Splits a qualified name into `(qualifier, column)`.
+/// Splits a qualified name into `(qualifier, column)`. A dot inside quotes
+/// is part of the name, and of `schema.table.column` the table qualifies the
+/// column, since every relation here is known by its own name.
 pub fn split_qualified(name: &str) -> (Option<String>, String) {
-    let cleaned = name.trim().trim_matches('"');
-    match cleaned.rsplit_once('.') {
-        Some((q, c)) => (
-            Some(q.trim_matches('"').to_string()),
-            c.trim_matches('"').to_string(),
-        ),
-        None => (None, cleaned.to_string()),
+    let name = name.trim();
+    let clean = |part: &str| part.trim().trim_matches('"').to_string();
+    let Some(dot) = last_dot(name) else {
+        return (None, clean(name));
+    };
+    let qualifier = &name[..dot];
+    let is_name = |part: &str| {
+        let part = part.trim();
+        (part.len() > 2 && part.starts_with('"') && part.ends_with('"'))
+            || (!part.is_empty() && part.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '$'))
+    };
+    let qualifier = match last_dot(qualifier) {
+        Some(at) if is_name(&qualifier[..at]) && is_name(&qualifier[at + 1..]) => &qualifier[at + 1..],
+        _ => qualifier,
+    };
+    (Some(clean(qualifier)), clean(&name[dot + 1..]))
+}
+
+/// The column `name` as PostgreSQL's errors name it, after the table that
+/// `written` gives it: in lower case, unless that is quoted.
+fn named_with_table(written: &str, name: &str) -> String {
+    let written = written.trim();
+    let (Some(table), _) = split_qualified(written) else {
+        return name.to_string();
+    };
+    let quoted = last_dot(written).is_some_and(|dot| written[..dot].trim_end().ends_with('"'));
+    let table = if quoted { table } else { table.to_ascii_lowercase() };
+    // A copy the statement made of it (a column-only table's rows).
+    let table = crate::core::rql::cte::name_in_statement(&table).unwrap_or(&table);
+    format!("{table}.{name}")
+}
+
+/// The last dot outside double quotes. In a text whose quotes are not those
+/// of a name (one end was cut off: `c"."state`), the last dot.
+fn last_dot(name: &str) -> Option<usize> {
+    if !name.contains('"') {
+        return name.rfind('.');
     }
+    let (mut quoted, mut found) = (false, None);
+    for (at, b) in name.bytes().enumerate() {
+        match b {
+            b'"' => {
+                // A name's quote opens at its start or after a dot.
+                let opens = !quoted && name[..at].trim_end().bytes().last().is_some_and(|b| b != b'.' && b != b'"');
+                if opens {
+                    return name.rfind('.');
+                }
+                quoted = !quoted;
+            }
+            b'.' if !quoted => found = Some(at),
+            _ => {}
+        }
+    }
+    if quoted { name.rfind('.') } else { found }
 }
 
 /// Makes a cross join (`FROM a, b`, `a CROSS JOIN b`, an `INNER JOIN` whose
@@ -4902,6 +5889,53 @@ pub fn plan(
             schema_of(&r.table).ok_or_else(|| format!("relation '{}' does not exist", r.table))
         })
         .collect::<Result<_, _>>()?;
+    // `id` of one relation and `"Id"` of another are two names, which nothing
+    // below tells apart unless each is qualified.
+    let mut relations = relations;
+    let mut order_by = order_by;
+    let by_case = names_apart_by_case(&schemas);
+    let told = |text: &str| (!by_case.is_empty()).then(|| qualify_by_case(text, &relations, &schemas, &by_case)).flatten();
+    let told_list = told(select_list);
+    let told_where = told(where_clause);
+    let told_group = group_by_clause.and_then(told);
+    let told_having = having_clause.and_then(told);
+    if !by_case.is_empty() {
+        // One that an item of the select list is called is that item.
+        if let Some(items) = crate::core::rql::outer_columns::select_items(select_list) {
+            for term in order_by.iter_mut() {
+                let own = term.token.trim();
+                let own = own.strip_prefix('"').and_then(|t| t.strip_suffix('"')).unwrap_or(own);
+                if items.iter().any(|(name, _)| name == own) {
+                    continue;
+                }
+                if let Some(text) = told(&term.token) {
+                    term.token = text;
+                }
+            }
+        }
+        let ons: Vec<Option<[Option<String>; 2]>> = relations
+            .iter()
+            .map(|r| r.join.as_ref().map(|raw| [told(&raw.left_qualified), told(&raw.right_qualified)]))
+            .collect();
+        let extras: Vec<Vec<Option<String>>> = relations
+            .iter()
+            .map(|r| r.join.as_ref().map(|raw| raw.extra.iter().map(|t| told(t)).collect()).unwrap_or_default())
+            .collect();
+        for ((relation, on), extra) in relations.iter_mut().zip(ons).zip(extras) {
+            let (Some(raw), Some([left, right])) = (relation.join.as_mut(), on) else { continue };
+            raw.left_qualified = left.unwrap_or_else(|| std::mem::take(&mut raw.left_qualified));
+            raw.right_qualified = right.unwrap_or_else(|| std::mem::take(&mut raw.right_qualified));
+            for (term, text) in raw.extra.iter_mut().zip(extra) {
+                if let Some(text) = text {
+                    *term = text;
+                }
+            }
+        }
+    }
+    let select_list = told_list.as_deref().unwrap_or(select_list);
+    let where_clause = told_where.as_deref().unwrap_or(where_clause);
+    let group_by_clause = told_group.as_deref().or(group_by_clause);
+    let having_clause = told_having.as_deref().or(having_clause);
     // A caller may hand the select list with its `DISTINCT` (`parse_join`):
     // a DISTINCT over a column with a nondeterministic collation is a
     // grouping (below); any other is reported in `JoinPlan::distinct`.
@@ -4935,6 +5969,16 @@ pub fn plan(
     let mut group_by_clause = group_by_clause;
     let mut select_list = select_list;
     let mut order_by = order_by;
+    // `SELECT DISTINCT a.name || 'x', b.y`, and `a.t COLLATE rdb_ci`.
+    let ci_texts: String;
+    if distinct && group_by_clause.is_none() {
+        let labels: Vec<&str> = relations.iter().map(|relation| relation.label.as_str()).collect();
+        if let Some(keys) = distinct_texts(select_list, &labels, &schemas) {
+            ci_texts = keys;
+            group_by_clause = Some(&ci_texts);
+            distinct = false;
+        }
+    }
     if schemas.iter().any(|s| crate::core::rql::collation::any_order(s)) {
         let labelled: Vec<(String, SmallVec<[SchemaField; 20]>)> =
             relations.iter().zip(&schemas).map(|(r, s)| (r.label.clone(), s.clone())).collect();
@@ -5009,7 +6053,7 @@ pub fn plan(
                         nulls_first: term.nulls_first,
                     });
                 }
-                keyed.push(term);
+                keyed.push(sorted_under_its_collation(term, select_list, &relations, &schemas));
             }
             order_by = keyed;
         }
@@ -5080,6 +6124,41 @@ pub fn plan(
         }
     };
 
+    // A bare column of another type than boolean is no condition. Said here,
+    // where the `ON` and the `WHERE` still stand apart.
+    let no_condition = |term: &str| {
+        let bare = strip_enclosing_parens(term);
+        if !is_column_reference(bare) || crate::core::rql::expr::is_value_keyword(bare) {
+            return None;
+        }
+        crate::core::tokenizer::predicate_rewrite::no_condition(&resolve(bare).ok()?.1).filter(|said| *said != "unknown")
+    };
+    for join in relations.iter().filter_map(|r| r.join.as_ref()) {
+        let alone = join.extra.len() == 1 && join.left_qualified.is_empty();
+        if let Some(said) = join.extra.iter().find_map(|t| no_condition(t)) {
+            return Err(format!("argument of {} must be type boolean, not type {said}", if alone { "JOIN/ON" } else { "AND" }));
+        }
+    }
+    let conditions = split_conjuncts(where_clause);
+    if let Some(said) = conditions.iter().find_map(|t| no_condition(t)) {
+        return Err(format!("argument of {} must be type boolean, not type {said}", if conditions.len() == 1 { "WHERE" } else { "AND" }));
+    }
+
+    // A HAVING term over grouping keys alone keeps or drops a group's rows
+    // together, so it filters them before they are grouped, as over one table.
+    let (keyed_where, keyed_having) = match (group_by_clause, having_clause) {
+        (Some(keys), Some(having)) => {
+            let unquoted = unquote_labels(having, relations.iter().map(|r| r.label.as_str()));
+            let having = unquoted.as_deref().unwrap_or(having);
+            let (moved, kept) = having_by_keys(select_list, keys, having, &resolve, &schemas)?;
+            let written = Some(where_clause.trim()).filter(|w| !w.is_empty()).map(str::to_string);
+            let filter: Vec<String> = written.into_iter().chain(moved).collect();
+            (all_of(&filter), Some(kept.join(" AND ")).filter(|kept| !kept.is_empty()))
+        }
+        _ => (where_clause.to_string(), having_clause.map(str::to_string)),
+    };
+    let (where_clause, having_clause) = (keyed_where.as_str(), keyed_having.as_deref());
+
     // --- select list ---------------------------------------------------
     // `(position in `items`, the expression, its alias)` for each select-list
     // item that is not a bare column: a call that turns out not to be an
@@ -5093,10 +6172,12 @@ pub fn plan(
     // declared columns only (`visible_fields`): never a `__null_` companion,
     // never a dropped column. Each used to come out as a column of its own,
     // ten for six, and a client reading by position read the wrong values.
+    let mut as_written: Vec<usize> = (0..relations.len()).collect();
+    as_written.sort_by_key(|&rel| relations[rel].written);
     let star_relations = |item: &str| -> Option<Result<Vec<usize>, String>> {
         let item = item.trim();
         if item == "*" {
-            return Some(Ok((0..relations.len()).collect()));
+            return Some(Ok(as_written.clone()));
         }
         let qualifier = item.strip_suffix(".*")?.trim().trim_matches('"');
         Some(
@@ -5106,8 +6187,8 @@ pub fn plan(
         )
     };
     if select_list.trim() == "*" {
-        for (i, s) in schemas.iter().enumerate() {
-            for f in crate::core::rql::nullable::visible_fields(s) {
+        for &i in &as_written {
+            for f in crate::core::rql::nullable::visible_fields(&schemas[i]) {
                 items.push(JoinSelectItem {
                     rel: i,
                     field: f.clone(),
@@ -5350,13 +6431,11 @@ pub fn plan(
                         on_extra[i].push(term.clone());
                     }
                 }
-                [] => {
-                    return Err(format!(
-                        "ON term '{}' references no column of '{}'",
-                        term.trim(),
-                        r.label
-                    ));
-                }
+                // `ON a.id = b.id AND 5 = 6`: no column at all. It still
+                // decides what matches, so a LEFT join keeps its left rows
+                // when it is false. A name that is no column of either side
+                // is refused where the term is read.
+                [] => match_terms[i].push(term.clone()),
                 // A term spanning this relation and the one it joins to is a
                 // further *equality* of the join key, not a filter — every
                 // junction table is joined on both its columns. Matching on one
@@ -5493,8 +6572,17 @@ pub fn plan(
                 // correlated `EXISTS` whose subquery returned nothing, where the
                 // answer is "true for every row" or "false for every row". The
                 // scan evaluates constants, so it rides along with the first
-                // relation rather than needing a plan-level short circuit.
-                predicates[0].push(conjunct);
+                // relation rather than needing a plan-level short circuit —
+                // the first whose every joined row holds one of its own: with
+                // none read from the null-supplying side of a RIGHT join, the
+                // other side's rows came out padded (`f RIGHT JOIN g … WHERE
+                // false`). A FULL join has no such relation, and the term is
+                // tested on its joined rows.
+                let kinds: Vec<Option<JoinKind>> = joins.iter().map(|j| j.as_ref().map(|j| j.kind)).collect();
+                match (0..relations.len()).find(|rel| !may_be_unmatched(&kinds, *rel)) {
+                    Some(rel) => predicates[rel].push(conjunct),
+                    None => cross_relation.push(conjunct),
+                }
             }
             0 if crate::core::rql::replicated_values::calls_volatile(&conjunct)
                 || crate::core::rql::generated::moves_a_sequence(&conjunct) =>
@@ -5979,7 +7067,7 @@ pub fn plan(
             let schema: Vec<SchemaField> = schemas[i].iter().cloned().collect();
             let cond = crate::core::rql::expr::parse_cond(&text, &schema).map_err(|e| {
                 format!(
-                    "ON term '{}' of the outer join on '{}' could not be read: {}",
+                    "ON term '{}' of the join on '{}' could not be read: {}",
                     written.trim(),
                     r.label,
                     e
@@ -6002,13 +7090,13 @@ pub fn plan(
     }
     for (i, terms) in left_terms.iter().enumerate() {
         if !terms.is_empty() {
-            let filter = build_post_join_filter(terms, &out_relations)?;
+            let filter = build_post_join_filter(terms, &out_relations, &schemas)?;
             out_relations[i].left_condition = Some(filter);
         }
     }
     for (i, terms) in pair_terms.iter().enumerate() {
         if !terms.is_empty() {
-            let filter = build_post_join_filter(terms, &out_relations)?;
+            let filter = build_post_join_filter(terms, &out_relations, &schemas)?;
             out_relations[i].pair_condition = Some(filter);
         }
     }
@@ -6016,7 +7104,7 @@ pub fn plan(
     let post_join = if cross_relation.is_empty() {
         None
     } else {
-        Some(build_post_join_filter(&cross_relation, &out_relations)?)
+        Some(build_post_join_filter(&cross_relation, &out_relations, &schemas)?)
     };
 
     // Parsed here, not with the rest of the ORDER BY: the combined row's schema
@@ -6032,7 +7120,11 @@ pub fn plan(
         // value"). Each such column, and its NULL companion, is also reachable
         // by its own name, at the same write order. A name two relations have
         // gets no alias and stays unresolved, as PostgreSQL's 42702.
-        layout.schema.extend(bare_aliases(&out_relations, &schemas, &layout));
+        let aliases = bare_aliases(&out_relations, &schemas, &layout);
+        let bare_marks = collation_marks_of(&aliases, &out_relations, &schemas);
+        layout.schema.extend(aliases);
+        layout.schema.extend(bare_marks);
+        layout.schema.extend(collation_marks(&out_relations, &schemas));
 
         // A select-list expression, filled into the placeholder holding its
         // position. Paired in order rather than by a recorded index: both lists
@@ -6092,6 +7184,7 @@ pub fn plan(
                             if field.write_order as usize == *position {
                                 field.db_type = db_type.clone();
                                 field.size = db_type.get_size();
+                                field.without_time_zone = without_zone;
                             }
                         }
                         // An expression over the grouping keys, echoed as
@@ -6110,6 +7203,7 @@ pub fn plan(
                                 if field.write_order as usize == *position {
                                     field.db_type = db_type.clone();
                                     field.size = db_type.get_size();
+                                    field.without_time_zone = without_zone;
                                 }
                             }
                         }
@@ -6176,7 +7270,13 @@ pub fn plan(
             for (from, to) in &layout.renames {
                 rewritten = replace_qualified(&rewritten, from, to);
             }
-            let expr = crate::core::rql::expr::parse(&rewritten, &layout.schema).map_err(|e| {
+            // A comparison (`ORDER BY 1` of `SELECT a.x = b.x`) is a value
+            // here as it is in the select list.
+            let expr = match crate::core::rql::expr::parse(&rewritten, &layout.schema) {
+                Ok(expr) => Ok(expr),
+                Err(e) => comparison_value(&rewritten, &layout.schema)?.ok_or(e),
+            }
+            .map_err(|e| {
                 format!(
                     "ORDER BY term '{}' is not a column of this join and could not be read \
                      as an expression: {}",
@@ -6187,6 +7287,8 @@ pub fn plan(
         }
         order_layout = Some(layout);
     }
+
+    refuse_json_keys(&items, aggregate.as_ref(), &order_by, &order_exprs, distinct)?;
 
     Ok(JoinPlan {
         relations: out_relations,
@@ -6202,6 +7304,52 @@ pub fn plan(
         // it and set this themselves).
         distinct,
     })
+}
+
+/// Refuses a `json` value where rows are compared or sorted: the type has no
+/// equality and no order.
+fn refuse_json_keys(
+    items: &[JoinSelectItem],
+    aggregate: Option<&crate::core::rql::aggregate::AggregatePlan>,
+    order_by: &[(usize, SchemaField, bool)],
+    order_exprs: &[(crate::core::rql::expr::Expr, bool, Option<bool>)],
+    distinct: bool,
+) -> Result<(), String> {
+    use crate::core::rql::aggregate::SelectItem;
+    use crate::core::rql::expr::lacks_equality;
+    use crate::core::rql::set_ops::{NO_JSON_EQUALITY, NO_JSON_ORDER};
+    let is_json = |f: &SchemaField| f.literal_type() == DbType::JSONTEXT;
+    let item_is_json = |item: &JoinSelectItem| match &item.expr {
+        Some(expr) => lacks_equality(expr),
+        None => item.reads_column() && is_json(&item.field),
+    };
+    if let Some(plan) = aggregate {
+        // The keys hold the columns a written one determines (`GROUP BY p.id`
+        // with `p.js` selected); a written `json` column is refused where the
+        // clause is read, and a computed one below.
+        crate::core::rql::aggregate::refuse_json_equality(&plan.items, &[], &plan.computed_keys, distinct)?;
+        // A computed argument or key is a projected position, its type there.
+        let at_is_json = |f: &SchemaField| items.get(f.write_order as usize).is_some_and(item_is_json);
+        let counted = |distinct: bool, arg: &Option<SchemaField>| distinct && arg.as_ref().is_some_and(at_is_json);
+        let computed = |f: &SchemaField| items.get(f.write_order as usize).is_some_and(|i| !i.reads_column() && item_is_json(i));
+        let compared = plan.group_by.iter().any(computed)
+            || plan.items.iter().any(|item| match item {
+                SelectItem::Aggregate { arg, distinct, .. } => counted(*distinct, arg),
+                SelectItem::Computed { inputs, .. } => inputs.iter().any(|i| counted(i.distinct, &i.arg)),
+                _ => false,
+            });
+        if compared {
+            return Err(NO_JSON_EQUALITY.to_string());
+        }
+        return Ok(());
+    }
+    if distinct && items.iter().any(item_is_json) {
+        return Err(NO_JSON_EQUALITY.to_string());
+    }
+    if order_by.iter().any(|(_, field, _)| is_json(field)) || order_exprs.iter().any(|(expr, ..)| lacks_equality(expr)) {
+        return Err(NO_JSON_ORDER.to_string());
+    }
+    Ok(())
 }
 
 /// `text` with a leading `keyword` removed, when it is there as a whole word.
@@ -6230,11 +7378,13 @@ fn strip_keyword_prefix<'a>(text: &'a str, keyword: &str) -> Option<&'a str> {
 /// until then.
 /// An expression's text with the spaces outside quotes dropped and the rest
 /// lowercased outside quotes: how a select item is matched to the grouping
-/// key it repeats (`COALESCE(n.name,'?')` is `coalesce(n.name, '?')`).
-fn key_spelling(text: &str) -> String {
+/// key it repeats (`COALESCE(n.name,'?')` is `coalesce(n.name, '?')`), and
+/// without the parentheses around it all: `(a + 1)` is `a + 1`.
+pub(crate) fn key_spelling(text: &str) -> String {
+    let text = crate::core::sql_scan::without_outer_parentheses(text);
     let mut out = String::with_capacity(text.len());
     let mut quote: Option<char> = None;
-    for c in text.trim().chars() {
+    for c in text.chars() {
         match quote {
             Some(q) => {
                 out.push(c);
@@ -6248,6 +7398,31 @@ fn key_spelling(text: &str) -> String {
             }
             None if c.is_whitespace() => {}
             None => out.extend(c.to_lowercase()),
+        }
+    }
+    out
+}
+
+/// Whether `text` is one call, `f(…)`: whatever stands around it reads its
+/// value alone, where `a.x + 1` in `a.x + 1 * 2` is no part of its own.
+fn is_one_call(text: &str) -> bool {
+    let open = text.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(text.len());
+    open > 0 && text[open..].starts_with('(') && crate::core::sql_scan::matching_close(text, open) == Some(text.len() - 1)
+}
+
+/// `expr` with each of `calls`, grouping keys ([`is_one_call`]), as a constant.
+fn without_keys(expr: &str, calls: &[String]) -> String {
+    let mut out = expr.to_string();
+    for call in calls {
+        let mut from = 0;
+        while let Some(at) = out[from..].find(call.as_str()).map(|at| at + from) {
+            // Not the end of another name (`x_coalesce(…)`).
+            if out[..at].ends_with(|c: char| c.is_alphanumeric() || matches!(c, '_' | '.' | '"')) {
+                from = at + 1;
+                continue;
+            }
+            out.replace_range(at..at + call.len(), "0");
+            from = at + 1;
         }
     }
     out
@@ -6306,13 +7481,184 @@ fn computed_argument_type(
         rewritten = replace_qualified(&rewritten, from, to);
     }
     let parsed = crate::core::rql::expr::parse(&rewritten, &schema)
-        .map_err(|e| format!("the HAVING aggregate argument '{}' could not be read over this join: {}", text.trim(), e))?;
+        .map_err(|e| format!("the aggregate argument '{}' could not be read over this join: {}", text.trim(), e))?;
     Ok(crate::core::rql::expr::static_type(&parsed))
+}
+
+/// The nondeterministic collation the text `text` over a join's columns groups
+/// under (`collated::grouped_under`), each column named by its relation and
+/// its name there, as [`computed_argument_type`] names them.
+fn computed_argument_collation(
+    text: &str,
+    resolve: &dyn Fn(&str) -> Result<(usize, SchemaField), String>,
+    schemas: &[SmallVec<[SchemaField; 20]>],
+) -> Option<crate::core::rql::collation::Strength> {
+    use crate::core::rql::collation;
+    let given = crate::core::sql_scan::contains_ignore_ascii_case(text, b"__rdb_ci_");
+    if !given && !schemas.iter().any(|s| collation::any(s)) {
+        return None;
+    }
+    let mut schema: Vec<SchemaField> = Vec::new();
+    let mut marks: Vec<SchemaField> = Vec::new();
+    let mut renames: Vec<(String, String)> = Vec::new();
+    for name in column_references(text) {
+        let Ok((rel, field)) = resolve(&name) else { continue };
+        let unique = match name.split_once('.') {
+            Some((qualifier, column)) => {
+                let unique = format!("{qualifier}__{column}");
+                renames.push((name.clone(), unique.clone()));
+                unique
+            }
+            None => field.name.clone(),
+        };
+        if schema.iter().any(|f| f.name == unique) {
+            continue;
+        }
+        let strength = schemas.get(rel).map(|s| collation::of(&field.name, s));
+        marks.extend(strength.and_then(|s| crate::core::rql::collated::mark(&unique, s)));
+        let mut synthetic = field;
+        synthetic.name = unique;
+        schema.push(synthetic);
+    }
+    if marks.is_empty() && !given {
+        return None;
+    }
+    // Longest first, so `a.bc` is not partly rewritten by a rule for `a.b`.
+    renames.sort_by_key(|(from, _)| std::cmp::Reverse(from.len()));
+    let mut rewritten = text.to_string();
+    for (from, to) in &renames {
+        rewritten = replace_qualified(&rewritten, from, to);
+    }
+    marks.extend(schema);
+    let parsed = crate::core::rql::expr::parse(&rewritten, &marks).ok()?;
+    crate::core::rql::collated::grouped_under(&parsed, &marks)
+}
+
+/// The nondeterministic collation of the text `text` over `relations`, each
+/// its label and its columns.
+pub(crate) fn strength_over(text: &str, relations: &[(&str, &[SchemaField])]) -> Option<crate::core::rql::collation::Strength> {
+    let given = crate::core::sql_scan::contains_ignore_ascii_case(text, b"__rdb_ci_");
+    if !given && !relations.iter().any(|(_, fields)| crate::core::rql::collation::any(fields)) {
+        return None;
+    }
+    let schemas: Vec<SmallVec<[SchemaField; 20]>> = relations.iter().map(|(_, fields)| fields.iter().cloned().collect()).collect();
+    let labels: Vec<&str> = relations.iter().map(|(label, _)| *label).collect();
+    computed_argument_collation(text, &|name| column_among(name, &labels, &schemas), &schemas)
+}
+
+/// The column `name`, qualified or not, of the relations `labels`.
+fn column_among(name: &str, labels: &[&str], schemas: &[SmallVec<[SchemaField; 20]>]) -> Result<(usize, SchemaField), String> {
+    let (label, column) = match name.rsplit_once('.') {
+        Some((label, column)) => (Some(label.trim_matches('"')), column),
+        None => (None, name),
+    };
+    let column = column.trim_matches('"');
+    labels
+        .iter()
+        .zip(schemas)
+        .enumerate()
+        .filter(|(_, (own, _))| label.is_none_or(|label| own.trim_matches('"').eq_ignore_ascii_case(label)))
+        .find_map(|(at, (_, fields))| {
+            fields.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(column)).map(|f| (at, f.clone()))
+        })
+        .ok_or_else(|| format!("column '{name}' not found"))
+}
+
+/// `term` of a join's `ORDER BY`, a text made of a case-insensitive column
+/// (`a.n || 'x'`, or the name or number of such an item), by its key.
+fn sorted_under_its_collation(
+    term: crate::core::rql::order_by::SortTerm,
+    select_list: &str,
+    relations: &[RelationRef],
+    schemas: &[SmallVec<[SchemaField; 20]>],
+) -> crate::core::rql::order_by::SortTerm {
+    let token = term.token.trim();
+    let items = split_top_level(select_list);
+    let of_the_list = |item: &String| {
+        let (expr, alias) = split_expr_alias(item.trim());
+        alias.is_some_and(|alias| alias.trim_matches('"').eq_ignore_ascii_case(token.trim_matches('"'))).then(|| expr.trim().to_string())
+    };
+    let text = match token.parse::<usize>() {
+        Ok(number) => items.get(number.wrapping_sub(1)).map(|item| split_expr_alias(item.trim()).0.trim().to_string()),
+        Err(_) => items.iter().find_map(of_the_list),
+    };
+    let text = text.unwrap_or_else(|| token.to_string());
+    if !text.contains(['(', '|']) && !crate::core::sql_scan::starts_with_keyword(&text, "CASE") {
+        return term;
+    }
+    let labels: Vec<&str> = relations.iter().map(|relation| relation.label.as_str()).collect();
+    let resolve = |name: &str| column_among(name, &labels, schemas);
+    match computed_argument_collation(&text, &resolve, schemas).and_then(|strength| strength.function()) {
+        Some(function) => crate::core::rql::order_by::SortTerm { token: format!("{function}({text})"), ..term },
+        None => term,
+    }
+}
+
+/// What a `SELECT DISTINCT` of `list` groups by, where one of its items is a
+/// text made of a case-insensitive column (`a.n || 'x'`), or given such a
+/// collation: each item but the constants. `None` where there is none, or an
+/// item is an aggregate, a window or a `*`.
+fn distinct_texts(list: &str, labels: &[&str], schemas: &[SmallVec<[SchemaField; 20]>]) -> Option<String> {
+    let items = split_top_level(list);
+    let texts: Vec<&str> = items.iter().map(|item| split_expr_alias(item.trim()).0.trim()).collect();
+    let resolve = |name: &str| column_among(name, labels, schemas);
+    let made = |text: &&str| !is_column_reference(text) && computed_argument_collation(text, &resolve, schemas).is_some();
+    if !texts.iter().any(made) {
+        return None;
+    }
+    let is_grouped_by = |text: &&str| {
+        *text != "*"
+            && !text.ends_with(".*")
+            && find_keyword(text, "OVER", 0).is_none()
+            && crate::core::rql::lexer_query::find_aggregate_calls(text).is_empty()
+    };
+    if !texts.iter().all(is_grouped_by) {
+        return None;
+    }
+    // (A number in a `GROUP BY` is a place in the list.)
+    let is_constant = |text: &&str| {
+        text.parse::<f64>().is_ok()
+            || text.starts_with('\'') && crate::core::sql_scan::skip_quoted(text.as_bytes(), 0) == Some(text.len())
+            || ["null", "true", "false"].iter().any(|word| text.eq_ignore_ascii_case(word))
+    };
+    Some(texts.into_iter().filter(|text| !is_constant(text)).collect::<Vec<_>>().join(", "))
+}
+
+/// The least value of a group of `text`, whose key is that under `strength`.
+fn least_of_group(
+    text: &str,
+    strength: crate::core::rql::collation::Strength,
+    label: String,
+    items: &mut Vec<JoinSelectItem>,
+    expr_arguments: &mut Vec<String>,
+) -> crate::core::rql::aggregate::SelectItem {
+    crate::core::rql::aggregate::SelectItem::Aggregate {
+        distinct: false,
+        func: crate::core::rql::aggregate::AggFunc::Min,
+        arg: Some(project_computed_argument(text, items, expr_arguments)),
+        label,
+        filter: None,
+        arg_expr: None,
+        call: Some(Box::new(crate::core::rql::aggregate::AggCall { collation: Some(strength), ..Default::default() })),
+    }
+}
+
+/// The key `text` groups by: under a nondeterministic collation, its key.
+fn grouping_key_text(text: &str, strength: Option<crate::core::rql::collation::Strength>) -> std::borrow::Cow<'_, str> {
+    match strength.and_then(|s| s.function()) {
+        Some(function) => format!("{function}({text})").into(),
+        None => text.into(),
+    }
 }
 
 /// The synthetic `__agg_N` columns a computed item's expression reads, typed
 /// from its inputs as they are now.
 fn computed_synth_schema(inputs: &[crate::core::rql::aggregate::ComputedInput]) -> Vec<SchemaField> {
+    // (Which of them compare without case: `collated::mark`.)
+    let marks = inputs.iter().enumerate().filter_map(|(slot, input)| {
+        let strength = input.call.as_ref()?.collation?;
+        crate::core::rql::collated::mark(&format!("__agg_{}", slot), strength)
+    });
     inputs
         .iter()
         .enumerate()
@@ -6322,8 +7668,19 @@ fn computed_synth_schema(inputs: &[crate::core::rql::aggregate::ComputedInput]) 
             if ty == DbType::DECIMAL {
                 field.scale = input.func.synthetic_scale(input.arg.as_ref());
             }
+            // `max(coalesce(f.ts, g.ts))::text` is a wall clock's.
+            field.without_time_zone = matches!(input.func, crate::core::rql::aggregate::AggFunc::Min | crate::core::rql::aggregate::AggFunc::Max)
+                && input.arg.as_ref().is_some_and(|f| f.without_time_zone);
+            // And so is the greatest `character(n)` one.
+            if ty == DbType::STRING
+                && let Some(n) =
+                    crate::core::rql::aggregate::picked_character(input.func, input.arg.as_ref(), input.arg_expr.as_ref())
+            {
+                field.set_text_typmod(Some(crate::core::rql::type_modifier::TextTypmod::Bpchar(n)));
+            }
             field
         })
+        .chain(marks)
         .collect()
 }
 
@@ -6337,6 +7694,44 @@ fn ambiguous_in(error: &str, schemas: &[SmallVec<[SchemaField; 20]>]) -> Option<
         .filter(|s| s.iter().any(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(name)))
         .count();
     (holders > 1).then(|| name.to_string())
+}
+
+/// The marks that say which columns of the combined row have a
+/// case-insensitive collation (`collated::mark`), by their names there.
+fn collation_marks(relations: &[Relation], schemas: &[SmallVec<[SchemaField; 20]>]) -> Vec<SchemaField> {
+    let mut out = Vec::new();
+    for (relation, fields) in relations.iter().zip(schemas) {
+        if !crate::core::rql::collation::any(fields) {
+            continue;
+        }
+        for field in &relation.fetch_columns {
+            let strength = crate::core::rql::collation::of(&field.name, fields);
+            out.extend(crate::core::rql::collated::mark(&format!("{}__{}", relation.label, field.name), strength));
+        }
+    }
+    out
+}
+
+/// The same for `aliases` ([`bare_aliases`]), each the one relation's that
+/// has the column.
+fn collation_marks_of(
+    aliases: &[SchemaField],
+    relations: &[Relation],
+    schemas: &[SmallVec<[SchemaField; 20]>],
+) -> Vec<SchemaField> {
+    let mut out = Vec::new();
+    for (relation, fields) in relations.iter().zip(schemas) {
+        if !crate::core::rql::collation::any(fields) {
+            continue;
+        }
+        for alias in aliases {
+            if relation.fetch_columns.iter().any(|f| f.name.eq_ignore_ascii_case(&alias.name)) {
+                let strength = crate::core::rql::collation::of(&alias.name, fields);
+                out.extend(crate::core::rql::collated::mark(&alias.name, strength));
+            }
+        }
+    }
+    out
 }
 
 /// The fields by which an unambiguous column, and its NULL companion, can be
@@ -6531,7 +7926,9 @@ pub fn combined_row_with(
     // and was called once a column and once a companion flag, a fifth of a
     // many-way join's time (TPC-H Q5, Q7, Q14).
     let mut cells: SmallVec<[(u64, &[u8]); 24]> = SmallVec::new();
+    must_turn(A_ROW);
     for (rel, mapping) in columns_map.iter().enumerate() {
+        must_turn(A_PAIR * mapping.len());
         let row = tuple.get(rel);
         // One or two columns of a row (a post-join filter's): found by
         // walking to each, which stops there, rather than reading every cell.
@@ -6585,12 +7982,16 @@ pub fn combined_row_with(
 fn build_post_join_filter(
     terms: &[String],
     relations: &[Relation],
+    schemas: &[SmallVec<[SchemaField; 20]>],
 ) -> Result<PostJoinFilter, String> {
     let CombinedLayout {
         schema,
         columns,
         renames,
     } = combined_layout(relations);
+    // What the evaluator reads the terms with: the row's columns, and which
+    // of them are case-insensitive.
+    let read_as: Vec<SchemaField> = schema.iter().cloned().chain(collation_marks(relations, schemas)).collect();
 
     let schema_sv: smallvec::SmallVec<[SchemaField; 20]> = schema.iter().cloned().collect();
 
@@ -6640,6 +8041,9 @@ fn build_post_join_filter(
         for (from, to) in &renames {
             rewritten = replace_qualified(&rewritten, from, to);
         }
+        // `a.c IN (b.i, b.k)` as its comparisons, before it is asked who can
+        // read it: `a.c = b.i` of two number types is the evaluator's.
+        rewritten = crate::core::tokenizer::predicate_rewrite::expand_expression_in_lists(&rewritten, &schema_sv);
 
         // A term holding what only the evaluator computes goes there whole,
         // as a scan would lift it. The tokenizer can read some such terms
@@ -6653,23 +8057,31 @@ fn build_post_join_filter(
             // `a.d <= b.ts`, a date against a timestamp: the tokenizer
             // compared the two columns' bytes as one type and kept the wrong
             // rows (or refused `b.ts >= a.d` by operand size).
-            || crate::core::tokenizer::predicate_rewrite::compares_date_with_timestamp_columns(&rewritten, &schema_sv);
-        if touches_optional || too_wide_for_tokenizer || needs_evaluator {
-            expr_terms.push(crate::core::rql::expr::parse_cond(&rewritten, &schema)?);
+            || crate::core::tokenizer::predicate_rewrite::compares_date_with_timestamp_columns(&rewritten, &schema_sv)
+            // `a.l = 9007199254740992.5 OR b.k = 1`: the tokenizer compares
+            // the integer column with the number as doubles.
+            || crate::core::tokenizer::predicate_rewrite::mentions_long_decimal(&rewritten);
+        // One of literals alone, over padded rows (`FULL JOIN … WHERE false`).
+        let constant = optional.iter().all(|o| *o) && is_constant_term(&rewritten);
+        if touches_optional || too_wide_for_tokenizer || needs_evaluator || constant {
+            expr_terms.push(crate::core::rql::expr::parse_cond(&rewritten, &read_as)?);
             continue;
         }
 
         match crate::core::tokenizer::predicate_rewrite::rewrite_where(&rewritten, &schema_sv) {
             Ok(clause)
-                if crate::core::tokenizer::query_tokenizer::try_tokenize(&clause, &schema_sv)
-                    .is_ok() =>
+                // (An operand the tokenizer computes, a `timestamp` beside a
+                // `timestamptz` in another zone than UTC, is the evaluator's.)
+                if crate::core::tokenizer::query_tokenizer::try_tokenize(&clause, &schema_sv).is_ok_and(|tokens| {
+                    !tokens.iter().any(|t| matches!(t, crate::core::tokenizer::query_tokenizer::Token::Evaluated(_)))
+                }) =>
             {
                 tokenizer_terms.push(clause);
             }
             _ => {
                 // Refused rather than dropped if this fails too: a join term
                 // silently ignored would widen the result set.
-                expr_terms.push(crate::core::rql::expr::parse_cond(&rewritten, &schema)?);
+                expr_terms.push(crate::core::rql::expr::parse_cond(&rewritten, &read_as)?);
             }
         }
     }
@@ -6688,7 +8100,7 @@ fn build_post_join_filter(
 /// Deliberately generous: a keyword or a function name may come back, and the
 /// caller discards whatever does not resolve to a column. Anything inside a
 /// string literal is skipped, so `WHERE status = 'a.b'` names nothing.
-fn column_references(text: &str) -> Vec<String> {
+pub(crate) fn column_references(text: &str) -> Vec<String> {
     let bytes = text.as_bytes();
     let mut out: Vec<String> = Vec::new();
     let mut i = 0usize;
@@ -6929,6 +8341,12 @@ fn build_aggregate_stage(
             pos as u64,
             false,
         );
+        // What its bytes are said to be: `min(f.ts)` of a `timestamp` was
+        // described as a `timestamptz` and shown with `+00`, and
+        // `json_agg(f.doc)` of a `json` quoted the document.
+        positioned.without_time_zone = field.without_time_zone;
+        positioned.json_text = field.json_text;
+        positioned.cidr = field.cidr;
         // The projected bytes are the column's own, at its declared scale. The
         // fold's `SUM`/`AVG`, `HAVING`'s literal coercion and the rendered
         // scale all read it from here; dropping it compared a `NUMERIC(10,2)`
@@ -6938,21 +8356,30 @@ fn build_aggregate_stage(
     }
 
     /// An `ORDER BY` key inside an aggregate over the join: a column of one
-    /// of its relations, projected as an aggregate's argument is, and read
-    /// from the joined row by position. A computed key is refused (its type
-    /// is only known once the fetch lists are settled).
+    /// of its relations, or an expression over them, projected as an
+    /// aggregate's argument is, and read from the joined row by position. An
+    /// expression is typed here, as HAVING's arguments are
+    /// (`computed_argument_type`).
     fn join_order_key(
         text: &str,
         resolve: &dyn Fn(&str) -> Result<(usize, SchemaField), String>,
+        schemas: &[SmallVec<[SchemaField; 20]>],
         items: &mut Vec<JoinSelectItem>,
+        expr_arguments: &mut Vec<String>,
     ) -> Result<(crate::core::rql::expr::Expr, Vec<SchemaField>), String> {
-        let (rel, field) = resolve(text.trim()).map_err(|_| {
-            format!(
-                "ORDER BY {} inside an aggregate over a join is not supported yet; order by a column",
-                text.trim()
-            )
-        })?;
-        let f = positional(rel, field, items);
+        let keyed = grouping_key_text(text.trim(), computed_argument_collation(text, resolve, schemas));
+        let text: &str = &keyed;
+        let f = match resolve(text.trim()) {
+            Ok((rel, field)) => positional(rel, field, items),
+            Err(e) if is_column_reference(text) => return Err(e),
+            Err(_) => {
+                let ty = computed_argument_type(text, resolve)?;
+                let mut field = project_computed_argument(text, items, expr_arguments);
+                field.size = ty.get_size();
+                field.db_type = ty;
+                field
+            }
+        };
         Ok((crate::core::rql::expr::Expr::Column(f.clone()), vec![f]))
     }
 
@@ -6967,7 +8394,10 @@ fn build_aggregate_stage(
     // Computed grouping keys (`coalesce(n.name, '?')`, `g::date`), by their
     // text with spaces and case set aside, and the projected column holding
     // each. A select item spelled the same reads that column.
-    let mut computed_keys: Vec<(String, SchemaField)> = Vec::new();
+    // (And the collation of one whose column holds its key under it.)
+    let mut computed_keys: Vec<(String, SchemaField, Option<crate::core::rql::collation::Strength>)> = Vec::new();
+    // Those that are one call, as written ([`without_keys`]).
+    let mut key_calls: Vec<String> = Vec::new();
     if let Some(list) = group_by_clause {
         // Split at the commas outside parentheses: `coalesce(n.name, '?')` is
         // one key, and was cut into `coalesce(n.name` and `'?')`.
@@ -6999,15 +8429,22 @@ fn build_aggregate_stage(
                     ));
                 }
                 let spelled = key_spelling(text);
-                if computed_keys.iter().any(|(k, _)| *k == spelled) {
+                if computed_keys.iter().any(|(k, ..)| *k == spelled) {
                     continue;
                 }
-                let field = project_computed_argument(text, items, expr_arguments);
+                let strength = computed_argument_collation(text, resolve, schemas);
+                let field = project_computed_argument(&grouping_key_text(text, strength), items, expr_arguments);
                 group_by.push(field.clone());
-                computed_keys.push((spelled, field));
+                computed_keys.push((spelled, field, strength));
+                if is_one_call(text) {
+                    key_calls.push(text.to_string());
+                }
                 continue;
             }
             let (rel, field) = resolve(name)?;
+            if field.literal_type() == DbType::JSONTEXT {
+                return Err(crate::core::rql::set_ops::NO_JSON_EQUALITY.to_string());
+            }
             if schemas.get(rel).is_some_and(|schema| {
                 crate::core::rql::lexer_query::determines_its_relation(&field, schema)
             }) {
@@ -7041,6 +8478,8 @@ fn build_aggregate_stage(
                             items: &mut Vec<JoinSelectItem>|
      -> Result<crate::core::rql::aggregate::AggregateFilter, String> {
         let mut schema: Vec<SchemaField> = Vec::new();
+        // (Which of them compare without case: `collated::mark`.)
+        let mut marks: Vec<SchemaField> = Vec::new();
         let mut renames: Vec<(String, String)> = Vec::new();
         for name in column_references(text) {
             // Not every identifier is a column — `WHERE status = 'queued'`
@@ -7049,6 +8488,7 @@ fn build_aggregate_stage(
             let Ok((rel, field)) = resolve(&name) else {
                 continue;
             };
+            let strength = schemas.get(rel).map(|s| crate::core::rql::collation::of(&field.name, s));
             let positioned = positional(rel, field.clone(), items);
             // Qualified references get a unique synthetic name, because two
             // relations may both have `id`. An unqualified one already had to
@@ -7067,6 +8507,7 @@ fn build_aggregate_stage(
                 .iter()
                 .any(|f: &SchemaField| f.name == synthetic.name)
             {
+                marks.extend(strength.and_then(|s| crate::core::rql::collated::mark(&synthetic.name, s)));
                 schema.push(synthetic);
             }
         }
@@ -7076,7 +8517,8 @@ fn build_aggregate_stage(
         for (from, to) in &renames {
             rewritten = replace_qualified(&rewritten, from, to);
         }
-        let condition = crate::core::rql::expr::parse_cond(&rewritten, &schema)?;
+        marks.extend(schema.iter().cloned());
+        let condition = crate::core::rql::expr::parse_cond(&rewritten, &marks)?;
         // No NULL companions here, unlike the single-relation path: `project`
         // already types an absent or unmatched value as `NULL`, so the row the
         // fold reads carries its own nullness.
@@ -7177,8 +8619,15 @@ fn build_aggregate_stage(
         if calls.is_empty() && resolve(expr).is_err() && column_references(expr).is_empty() {
             if let Ok(parsed) = crate::core::rql::expr::parse(expr, &[]) {
                 let row = crate::core::row::row::Row::default();
-                if let Ok(value) = crate::core::rql::expr::eval(&parsed, &row, &[]) {
-                    let (bytes, db_type) = match value {
+                let value = crate::core::rql::expr::eval(&parsed, &row, &[]);
+                // Not a key instead: over no rows, there would be no group.
+                if let Err(e) = &value
+                    && e.contains("() is supported only in the select list of a query")
+                {
+                    return Err(e.clone());
+                }
+                if let Ok(value) = value {
+                    let (bytes, db_type) = match crate::core::rql::zoned::kept(value, &parsed) {
                         crate::core::rql::expr::Value::Data { bytes, db_type } => (bytes, db_type),
                         crate::core::rql::expr::Value::Null => (Vec::new(), crate::core::rql::expr::null_constant_type(&parsed)),
                     };
@@ -7190,12 +8639,20 @@ fn build_aggregate_stage(
         }
         if calls.is_empty() && resolve(expr).is_err() {
             let spelled = key_spelling(expr);
-            if let Some((_, field)) = computed_keys.iter().find(|(k, _)| *k == spelled) {
+            if let Some((_, field, strength)) = computed_keys.iter().find(|(k, ..)| *k == spelled) {
                 let label = alias.unwrap_or_else(|| pg_column_name(expr));
+                if let Some(strength) = strength {
+                    fold_items.push(least_of_group(expr, *strength, label, items, expr_arguments));
+                    continue;
+                }
                 fold_items.push(SelectItem::Column { field: field.clone(), label });
                 continue;
             }
-            for name in column_references(expr) {
+            // What it reads beside a whole key (`coalesce(a.id, b.id) + 1`,
+            // `id + 1` over a `FULL JOIN … USING (id)`): the key has one value
+            // in a group, whatever its columns have.
+            let beside_keys = without_keys(expr, &key_calls);
+            for name in column_references(&beside_keys) {
                 let Ok((rel, field)) = resolve(&name) else {
                     continue;
                 };
@@ -7215,6 +8672,12 @@ fn build_aggregate_stage(
                 }
             }
             let label = alias.unwrap_or_else(|| pg_column_name(expr));
+            if let Some(strength) = computed_argument_collation(expr, resolve, schemas) {
+                let key = grouping_key_text(expr, Some(strength));
+                group_by.push(project_computed_argument(&key, items, expr_arguments));
+                fold_items.push(least_of_group(expr, strength, label, items, expr_arguments));
+                continue;
+            }
             let field = project_computed_argument(expr, items, expr_arguments);
             if !group_by.iter().any(|g| g.write_order == field.write_order) {
                 group_by.push(field.clone());
@@ -7232,6 +8695,7 @@ fn build_aggregate_stage(
             let mut cursor = 0usize;
 
             let mut computed_argument = false;
+            let mut marks: Vec<SchemaField> = Vec::new();
             for (start, end) in &calls {
                 // A call inside the previous call's FILTER clause.
                 if *start < cursor {
@@ -7252,7 +8716,7 @@ fn build_aggregate_stage(
                 };
                 let (arg_text, second, order) = crate::core::rql::aggregate::split_call_arguments(inner)?;
                 let extras = crate::core::rql::aggregate::build_call(func, arg_text, second, order, distinct, &mut |key| {
-                    join_order_key(key, resolve, items)
+                    join_order_key(key, resolve, schemas, items, expr_arguments)
                 })?;
 
                 let arg = if arg_text == "*" {
@@ -7261,6 +8725,12 @@ fn build_aggregate_stage(
                     }
                     None
                 } else if let Ok((rel, field)) = resolve(arg_text) {
+                    if matches!(func, AggFunc::Min | AggFunc::Max)
+                        && let Some(fields) = schemas.get(rel)
+                    {
+                        let strength = crate::core::rql::collation::of(&field.name, fields);
+                        marks.extend(crate::core::rql::collated::mark(&format!("__agg_{}", inputs.len()), strength));
+                    }
                     Some(positional(rel, field, items))
                 } else {
                     // Computed: projected as a column, as a lone aggregate's
@@ -7269,7 +8739,18 @@ fn build_aggregate_stage(
                     // with the placeholder, the slot's type was wrong and the
                     // column came back NULL.
                     computed_argument = true;
-                    Some(project_computed_argument(arg_text, items, expr_arguments))
+                    let mut field = project_computed_argument(arg_text, items, expr_arguments);
+                    // (`lower(max(a.n || ''))` is no call on a number.)
+                    if let Ok(ty) = computed_argument_type(arg_text, resolve) {
+                        field.size = ty.get_size();
+                        field.db_type = ty;
+                    }
+                    if matches!(func, AggFunc::Min | AggFunc::Max)
+                        && let Some(strength) = computed_argument_collation(arg_text, resolve, schemas)
+                    {
+                        marks.extend(crate::core::rql::collated::mark(&format!("__agg_{}", inputs.len()), strength));
+                    }
+                    Some(field)
                 };
                 // `COUNT(*) FILTER (WHERE …) * 100.0 / COUNT(*)`: the clause
                 // is this call's.
@@ -7290,12 +8771,16 @@ fn build_aggregate_stage(
                 if ty == DbType::DECIMAL {
                     synth.scale = func.synthetic_scale(arg.as_ref());
                 }
+                // `max(b.p)::text` is a wall clock's, with no offset.
+                synth.without_time_zone = matches!(func, AggFunc::Min | AggFunc::Max)
+                    && arg.as_ref().is_some_and(|f| f.without_time_zone);
                 synth_schema.push(synth);
                 inputs.push(crate::core::rql::aggregate::ComputedInput { func, arg, arg_expr: None, filter, call: extras, distinct });
                 rewritten.push_str(&synth_name);
                 cursor = end;
             }
             rewritten.push_str(&expr[cursor..]);
+            synth_schema.extend(marks);
 
             // A condition over aggregates (`count(*) > 0`) as its CASE
             // (`lexer_query::parse_over_aggregates`); the text that parsed is
@@ -7308,7 +8793,9 @@ fn build_aggregate_stage(
                 expr: parsed,
                 inputs,
                 db_type,
-                label: alias.unwrap_or_else(|| "?column?".to_string()),
+                // PostgreSQL's name for it, as one table's has:
+                // `coalesce(max(b.x), 0)` is `coalesce`.
+                label: alias.unwrap_or_else(|| pg_column_name(expr)),
             });
             continue;
         }
@@ -7337,7 +8824,7 @@ fn build_aggregate_stage(
                 return Err(format!("{}(DISTINCT *) is not valid", func_name.to_uppercase()));
             }
             let call = crate::core::rql::aggregate::build_call(func, arg_text, second, order, distinct, &mut |key| {
-                join_order_key(key, resolve, items)
+                join_order_key(key, resolve, schemas, items, expr_arguments)
             })?;
 
             let arg = if arg_text == "*" {
@@ -7417,9 +8904,11 @@ fn build_aggregate_stage(
                 .iter()
                 .any(|g| g.write_order == synthetic.write_order)
             {
+                // With the table it is written with: beside a merged key
+                // `id`, it is `a.id` that is no key.
                 return Err(format!(
                     "column \"{}\" must appear in the GROUP BY clause or be used in an aggregate function",
-                    label
+                    named_with_table(expr, &synthetic.name)
                 ));
             }
             fold_items.push(SelectItem::Column {
@@ -7479,7 +8968,7 @@ fn build_aggregate_stage(
                     let mut field = project_computed_argument(arg_text, items, expr_arguments);
                     field.size = ty.get_size();
                     field.db_type = ty;
-                    func.check_argument(Some(&field))?;
+                    func.check_argument_as_written(Some(&field), arg_text)?;
                     Some(field)
                 };
                 let filter = match &filter_text {
@@ -7496,9 +8985,18 @@ fn build_aggregate_stage(
                 })
             };
             let split = crate::core::rql::having::parse(text, &mut resolve_call)?;
-            // A term that reads no aggregate would have to move into `WHERE`,
-            // which is already split per relation by the time HAVING is seen.
-            // Refused rather than dropped: dropping it widens the result.
+            // Terms over grouping keys are in the `WHERE` by now, and a column
+            // beside an aggregate is a key (`having_by_keys`); with no GROUP BY
+            // there is none. Refused rather than dropped: dropping a term
+            // widens the result.
+            let read = split.row_terms.iter().flat_map(|t| &t.columns).filter(|c| resolve(c).is_ok());
+            if group_by_clause.is_none()
+                && let Some(column) = split.key_columns.iter().chain(read).next()
+            {
+                return Err(format!(
+                    "column \"{column}\" must appear in the GROUP BY clause or be used in an aggregate function"
+                ));
+            }
             if let Some(term) = split.row_terms.first() {
                 return Err(format!(
                     "HAVING term '{}' over a join must test an aggregate; move it to WHERE",
@@ -7510,23 +9008,73 @@ fn build_aggregate_stage(
     };
 
     // Ordering is by output label: a group has no relation to sort within.
+    // Two items may share one (`f.k, g.k`; `max(f.a), max(g.a)`), so the
+    // item a term means is found by what it reads, its label last: `ORDER BY
+    // g.k` sorted by `f.k`, and a LIMIT then kept the wrong rows.
+    let entries: Vec<String> = if order_by.is_empty() {
+        Vec::new()
+    } else {
+        split_top_level(select_list)
+            .iter()
+            .map(|entry| split_expr_alias(entry.trim()).0.trim().to_string())
+            .filter(|entry| !entry.is_empty())
+            .collect()
+    };
+    let item_read = |token: &str| -> Option<usize> {
+        // (One entry makes one item, in order.)
+        if entries.len() != fold_items.len() {
+            return None;
+        }
+        let token = token.trim();
+        if is_column_reference(token) {
+            // A bare name is an output column before it is an input one.
+            let bare = crate::core::rql::lexer_query::column_name(token);
+            if split_qualified(token).0.is_none()
+                && let Some(at) = fold_items.iter().position(|i| i.label().eq_ignore_ascii_case(bare))
+            {
+                return Some(at);
+            }
+            let (rel, field) = resolve(token).ok()?;
+            return entries.iter().position(|entry| {
+                is_column_reference(entry)
+                    && resolve(entry).is_ok_and(|(r, f)| r == rel && f.write_order == field.write_order)
+            });
+        }
+        let spelled = key_spelling(token);
+        if let Some(at) = entries.iter().position(|entry| key_spelling(entry) == spelled) {
+            return Some(at);
+        }
+        // (A call by the column it reads: `resolve_order_label`.)
+        None
+    };
     let mut fold_order = Vec::with_capacity(order_by.len());
+    let position_of = |argument: &str| -> Option<u64> {
+        let (rel, field) = resolve(argument).ok()?;
+        let at = items.iter().position(|i| i.reads_column() && i.rel == rel && i.field.write_order == field.write_order);
+        // A column the rows do not have is no item's: `sum(b.v)` is not the
+        // `sum(a.v)` of the same name.
+        Some(at.map_or(u64::MAX, |at| at as u64))
+    };
     for term in order_by {
         // `ORDER BY 1`: the first output column, as PostgreSQL reads a
         // position. It was refused over a grouped join.
         let position = term.token.trim().parse::<usize>().ok();
         let label = match position {
-            // By its place where another item has its label: the label finds
-            // the first of them.
-            Some(n) => fold_items
-                .get(n.wrapping_sub(1))
-                .map(|item| match fold_items.iter().filter(|i| i.label() == item.label()).count() {
-                    1 => item.label().to_string(),
-                    _ => crate::core::rql::aggregate::output_position_key(n - 1),
-                })
+            Some(n) => n
+                .checked_sub(1)
+                .filter(|at| *at < fold_items.len())
+                .map(|at| crate::core::rql::aggregate::output_key(at, &fold_items))
                 .ok_or_else(|| format!("ORDER BY position {} is not in the select list, which has {} item(s)", n, fold_items.len()))?,
-            None => crate::core::rql::aggregate::resolve_order_label(&term.token, &fold_items)
-                .ok_or_else(|| format!("ORDER BY term '{}' is not in the SELECT list", term.token))?,
+            None => match item_read(&term.token)
+                .map(|at| crate::core::rql::aggregate::output_key(at, &fold_items))
+                .or_else(|| crate::core::rql::aggregate::resolve_order_label(&term.token, &fold_items, &position_of))
+                .or_else(|| crate::core::rql::aggregate::resolve_order_text(&term.token, select_list, &fold_items))
+            {
+                Some(label) => label,
+                // No GROUP BY: one row, which no aggregate reorders.
+                None if group_by.is_empty() && crate::core::rql::distinct_on::calls_an_aggregate(&term.token) => continue,
+                None => return Err(format!("ORDER BY term '{}' is not in the SELECT list", term.token)),
+            },
         };
         fold_order.push((label, term.descending, term.nulls_first));
     }
@@ -7537,6 +9085,9 @@ fn build_aggregate_stage(
     {
         let strength_at = |arg: &Option<SchemaField>| -> Option<crate::core::rql::collation::Strength> {
             let item = items.get(arg.as_ref()?.write_order as usize)?;
+            if item.pending_expression {
+                return computed_argument_collation(&item.label, resolve, schemas);
+            }
             if !item.reads_column() {
                 return None;
             }
@@ -7610,6 +9161,46 @@ fn split_top_level(list: &str) -> Vec<String> {
         out.push(rest.to_string());
     }
     out
+}
+
+/// The terms of a join's `HAVING` that read its grouping keys and no
+/// aggregate, and the others. Refused when one reads a column that is no key
+/// beside them.
+fn having_by_keys(
+    select_list: &str,
+    group_by: &str,
+    having: &str,
+    resolve: &dyn Fn(&str) -> Result<(usize, SchemaField), String>,
+    schemas: &[SmallVec<[SchemaField; 20]>],
+) -> Result<(Vec<String>, Vec<String>), String> {
+    let mut plain: Vec<(usize, u64)> = Vec::new();
+    // As `build_aggregate_stage` has it: grouped by its key, a relation has
+    // one row in a group.
+    let mut determined = vec![false; schemas.len()];
+    let mut computed: Vec<String> = Vec::new();
+    for raw in split_top_level(group_by) {
+        let key = select_item_for_group_key(select_list, raw.trim(), |name| resolve(name).is_ok())?;
+        match resolve(key.trim()) {
+            Ok((rel, field)) => {
+                determined[rel] |= crate::core::rql::lexer_query::determines_its_relation(&field, &schemas[rel]);
+                plain.push((rel, field.write_order));
+            }
+            Err(_) => computed.push(key),
+        }
+    }
+    let (mut moved, mut kept) = (Vec::new(), Vec::new());
+    for term in crate::core::rql::having::terms(having, &computed)? {
+        let ungrouped = |name: &String| {
+            resolve(name).is_ok_and(|(rel, field)| !determined[rel] && !plain.contains(&(rel, field.write_order)))
+        };
+        if let Some(name) = term.columns.iter().find(|name| ungrouped(name)) {
+            return Err(format!(
+                "column \"{name}\" must appear in the GROUP BY clause or be used in an aggregate function"
+            ));
+        }
+        if term.aggregate { kept.push(term.text) } else { moved.push(term.text) }
+    }
+    Ok((moved, kept))
 }
 
 /// The text a `GROUP BY` key of a join stands for: a position (`1`) names
@@ -7692,9 +9283,7 @@ fn is_column_reference(text: &str) -> bool {
 /// boolean expression it stands for, or `None` when `text` is not one.
 ///
 /// SQL's comparison is three-valued: a NULL on either side makes it NULL, not
-/// false. A condition here evaluates to a plain `bool`, so for a comparison
-/// between two values the NULL cases are stated as arms ahead of it. A null
-/// test is never NULL and needs none.
+/// false (`Expr::Truth`). A null test is never NULL.
 ///
 /// `Err` only for a constant that is not a value of the type it meets
 /// (`n = 'q'`: 22P02), which is the answer rather than a reason to try the
@@ -7703,11 +9292,7 @@ pub(crate) fn comparison_value(
     text: &str,
     schema: &[SchemaField],
 ) -> Result<Option<crate::core::rql::expr::Expr>, String> {
-    use crate::core::rql::expr::{Cmp, Cond, Condition, Expr};
-    let boolean = |value: bool| Expr::Literal {
-        bytes: vec![value as u8],
-        db_type: DbType::BOOL,
-    };
+    use crate::core::rql::expr::{Cond, Expr};
     let condition = match crate::core::rql::expr::parse_condition(text, schema) {
         Ok(condition) => condition,
         // `x [NOT] IN (…)` or `x [NOT] BETWEEN a AND b` as a value: TRUE,
@@ -7729,34 +9314,14 @@ pub(crate) fn comparison_value(
                 Err(e) if crate::core::rql::expr::is_input_error(&e) => return Err(e),
                 Err(_) => return Ok(None),
             };
-            return Ok(Some(Expr::Case {
-                whens: vec![
-                    (cond.clone(), boolean(true)),
-                    (Cond::Not(Box::new(cond)), boolean(false)),
-                ],
-                otherwise: Some(Box::new(Expr::Null)),
-            }));
+            return Ok(Some(Expr::Truth(Box::new(cond))));
         }
         Err(_) => return Ok(None),
     };
-    let is_null = |operand: &Expr| {
-        Cond::Cmp(Condition {
-            left: Box::new(operand.clone()),
-            cmp: Cmp::IsNull,
-            right: None,
-            wide: Default::default(),
-        })
-    };
-    let mut whens = Vec::new();
-    if let Some(right) = condition.right.as_deref() {
-        whens.push((is_null(&condition.left), Expr::Null));
-        whens.push((is_null(right), Expr::Null));
-    }
-    whens.push((Cond::Cmp(condition), boolean(true)));
-    Ok(Some(Expr::Case {
-        whens,
-        otherwise: Some(Box::new(boolean(false))),
-    }))
+    // Its operands are computed once: as a `CASE` that asked first whether
+    // each is NULL, `nextval('s') <= 9` took two numbers and compared the
+    // second.
+    Ok(Some(Expr::Truth(Box::new(Cond::Cmp(condition)))))
 }
 
 /// Whether `text` is one parenthesised whole, `( … )`.
@@ -7801,9 +9366,28 @@ fn figure_name_of(text: &str, single: bool) -> Option<(String, u8)> {
     {
         return figure_name_of(&text[1..text.len() - 1], false);
     }
+    // A subquery has its column's name.
+    if crate::core::sql_scan::starts_with_keyword(text, "SELECT") {
+        let columns = crate::core::rql::join_using::derived_columns(text)?;
+        // A constant's column has no name, and a cast of the subquery none.
+        let constant = |name: &str| {
+            name.starts_with(|c: char| c.is_ascii_digit()) || ["null", "true", "false"].iter().any(|w| name.eq_ignore_ascii_case(w))
+        };
+        return columns.into_iter().next().map(|name| (if constant(&name) { "?column?".to_string() } else { name }, 2));
+    }
     // `ARRAY[…]` is named `array`, as PostgreSQL's `FigureColname` names it.
     if crate::core::rql::expr::array_constructor_body(text).is_some() {
         return Some(("array".to_string(), 2));
+    }
+    // `x AT TIME ZONE z` is a call of `timezone`.
+    if !crate::core::sql_scan::starts_with_keyword(text, "CASE")
+        && let Some((value, zone)) = at_time_zone(text)
+    {
+        return (is_single_operand(value) && is_single_operand(zone)).then(|| ("timezone".to_string(), 2));
+    }
+    // The sign is over the cast: `-1::int` is `-(1::int)`.
+    if text.starts_with(['-', '+']) {
+        return None;
     }
     if let Some((operand, type_name)) = crate::core::rql::expr::trailing_cast(text) {
         // `a + b::int` casts `b` alone, so the item is the sum and unnamed.
@@ -7812,16 +9396,14 @@ fn figure_name_of(text: &str, single: bool) -> Option<(String, u8)> {
         }
         // `(n)::int BETWEEN 2 AND 4` is a comparison of the cast, not a cast:
         // what follows `::` is a type name only when nothing but one could be.
-        let type_like = type_name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b' ' | b'(' | b')' | b'[' | b']' | b',' | b'"'));
-        let operator_word = ["BETWEEN", "IN", "IS", "LIKE", "ILIKE", "SIMILAR", "AND", "OR", "NOT"]
-            .iter()
-            .any(|w| find_keyword(type_name, w, 0).is_some());
-        if !type_like || operator_word {
+        if !is_type_alone(type_name) {
             return None;
         }
         return cast_name(figure_name_of(operand, true), type_name);
+    }
+    // `DATE '2020-01-01'` is a cast of the string.
+    if let Some(type_name) = typed_literal(text) {
+        return Some((pg_type_name(type_name), 1));
     }
     let upper = text.to_ascii_uppercase();
     if upper.starts_with("CASE")
@@ -7841,8 +9423,19 @@ fn figure_name_of(text: &str, single: bool) -> Option<(String, u8)> {
         return Some(named.unwrap_or_else(|| ("case".to_string(), 1)));
     }
     if text.eq_ignore_ascii_case("TRUE") || text.eq_ignore_ascii_case("FALSE") {
-        // PostgreSQL reads a boolean constant as a cast of a string to `bool`.
-        return Some(("bool".to_string(), 1));
+        return None;
+    }
+    // `a[1]` and `(a)[1]` are named after `a`.
+    if let Some(value) = subscripted(text) {
+        return if is_single_operand(value) { figure_column_name(value) } else { None };
+    }
+    // `(row).field` after the field.
+    if let Some((row, field)) = text.rsplit_once('.')
+        && row.ends_with(')')
+        && is_column_reference(field)
+        && is_single_operand(row)
+    {
+        return Some((field.trim_matches('"').to_string(), 2));
     }
     if is_column_reference(text) {
         let (_, column) = split_qualified(text);
@@ -7865,10 +9458,100 @@ fn figure_name_of(text: &str, single: bool) -> Option<(String, u8)> {
                 }
                 return cast_name(figure_column_name(&inside[..last]), &inside[last + 2..]);
             }
-            return Some((function.to_ascii_lowercase(), 2));
+            // `not (x)` calls nothing.
+            if function.eq_ignore_ascii_case("NOT") {
+                return None;
+            }
+            // `trim` is written for one of three functions.
+            if function.eq_ignore_ascii_case("TRIM") {
+                let inside = text[open + 1..].trim_start();
+                let side = |word: &str| crate::core::sql_scan::starts_with_keyword(inside, word);
+                let name = if side("LEADING") { "ltrim" } else if side("TRAILING") { "rtrim" } else { "btrim" };
+                return Some((name.to_string(), 2));
+            }
+            return Some((crate::core::rql::overloads::shown(&function).to_ascii_lowercase(), 2));
         }
     }
     None
+}
+
+/// The type of `DATE '…'`, `TIMESTAMP WITH TIME ZONE '…'` or `INTERVAL '1'
+/// DAY`, one date or time literal and nothing more, as written.
+fn typed_literal(text: &str) -> Option<&str> {
+    const TYPES: &[&str] = &["timestamptz", "timestamp", "timetz", "time", "date", "interval"];
+    let first = text.as_bytes().first()?;
+    if !matches!(first, b't' | b'T' | b'd' | b'D' | b'i' | b'I') || !text.contains('\'') {
+        return None;
+    }
+    let word = TYPES.iter().find(|w| crate::core::sql_scan::starts_with_keyword(text, w))?;
+    let quote = text.find('\'')?;
+    let mut between = text[word.len()..quote].trim();
+    if let Some(rest) = between.strip_prefix('(') {
+        between = rest.split_once(')')?.1.trim();
+    }
+    let zone: Vec<&str> = between.split_whitespace().collect();
+    let zoned = zone.len() == 3
+        && ["WITH", "WITHOUT"].iter().any(|w| zone[0].eq_ignore_ascii_case(w))
+        && zone[1].eq_ignore_ascii_case("TIME")
+        && zone[2].eq_ignore_ascii_case("ZONE")
+        && word.starts_with("time");
+    if !(between.is_empty() || zoned) {
+        return None;
+    }
+    let after = text[crate::core::sql_scan::quoted_end(text.as_bytes(), quote, b'\'')..].trim();
+    const UNITS: &[&str] = &["YEAR", "MONTH", "DAY", "HOUR", "MINUTE", "SECOND", "TO"];
+    let units = *word == "interval" && after.split_whitespace().all(|w| UNITS.iter().any(|u| w.eq_ignore_ascii_case(u)));
+    (after.is_empty() || units).then(|| text[..quote].trim_end())
+}
+
+/// The two sides of the last top-level `AT TIME ZONE` of `text`.
+fn at_time_zone(text: &str) -> Option<(&str, &str)> {
+    if !crate::core::sql_scan::contains_ignore_ascii_case(text, b"zone") {
+        return None;
+    }
+    let mut found = None;
+    let mut from = 0;
+    while let Some(at) = find_keyword(text, "AT", from) {
+        from = at + 2;
+        let rest = text[from..].trim_start();
+        if !crate::core::sql_scan::starts_with_keyword(rest, "TIME") {
+            continue;
+        }
+        let rest = rest[4..].trim_start();
+        if crate::core::sql_scan::starts_with_keyword(rest, "ZONE") {
+            found = Some((text[..at].trim(), rest[4..].trim()));
+        }
+    }
+    found
+}
+
+/// What the subscript ending `text` is of; `None` when it ends in none, or
+/// is an `ARRAY[…]`.
+fn subscripted(text: &str) -> Option<&str> {
+    if !text.ends_with(']') {
+        return None;
+    }
+    let bytes = text.as_bytes();
+    let (mut depth, mut open, mut i) = (0i32, 0, 0);
+    while i < bytes.len() {
+        if let Some(end) = crate::core::sql_scan::skip_quoted(bytes, i) {
+            i = end.max(i + 1);
+            continue;
+        }
+        match bytes[i] {
+            b'[' => {
+                if depth == 0 {
+                    open = i;
+                }
+                depth += 1;
+            }
+            b']' => depth -= 1,
+            _ => {}
+        }
+        i += 1;
+    }
+    let value = text[..open].trim_end();
+    (depth == 0 && !value.is_empty() && !value.eq_ignore_ascii_case("ARRAY")).then_some(value)
 }
 
 /// A cast's name: its operand's when that is a strong one, else the type's.
@@ -7877,6 +9560,17 @@ fn cast_name(operand: Option<(String, u8)>, type_name: &str) -> Option<(String, 
         return Some((name, 2));
     }
     Some((pg_type_name(type_name), 1))
+}
+
+/// Whether what follows a `::` can be a type's name and nothing after it.
+fn is_type_alone(type_name: &str) -> bool {
+    let type_like = type_name
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b' ' | b'(' | b')' | b'[' | b']' | b',' | b'"' | b'.'));
+    let operator_word = ["BETWEEN", "IN", "IS", "LIKE", "ILIKE", "SIMILAR", "AND", "OR", "NOT"]
+        .iter()
+        .any(|w| find_keyword(type_name, w, 0).is_some());
+    type_like && !operator_word
 }
 
 /// Whether `text` is one operand — a name, a constant, a call, a
@@ -7892,17 +9586,35 @@ fn is_single_operand(text: &str) -> bool {
     {
         return true;
     }
-    if let Some((operand, _)) = crate::core::rql::expr::trailing_cast(text) {
-        return is_single_operand(operand);
+    if let Some((operand, type_name)) = crate::core::rql::expr::trailing_cast(text) {
+        // (`'1'::int = '2'` is a comparison: more than a type follows its `::`.)
+        return is_type_alone(type_name) && is_single_operand(operand);
     }
     if is_column_reference(text)
         || text.parse::<f64>().is_ok()
+        // A parameter, `$1`.
+        || text.strip_prefix('$').is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        || typed_literal(text).is_some()
         || ["NULL", "TRUE", "FALSE"]
             .iter()
             .any(|keyword| text.eq_ignore_ascii_case(keyword))
     {
         return true;
     }
+    if at_time_zone(text).is_some_and(|(value, zone)| is_single_operand(value) && is_single_operand(zone)) {
+        return true;
+    }
+    if let Some(value) = subscripted(text) {
+        return is_single_operand(value);
+    }
+    if crate::core::rql::expr::array_constructor_body(text).is_some() {
+        return true;
+    }
+    // `B'1010'`, `E'a'`: the letter is the literal's.
+    let text = match text.as_bytes() {
+        [b'b' | b'B' | b'x' | b'X' | b'e' | b'E' | b'n' | b'N', b'\'', ..] => &text[1..],
+        _ => text,
+    };
     if text.starts_with('\'') && text.ends_with('\'') && text.len() >= 2 {
         // One literal, unless a quote inside it closes it early: `'a' || 'b'`.
         let inner = &text[1..text.len() - 1];
@@ -7921,6 +9633,10 @@ fn is_single_operand(text: &str) -> bool {
 /// name, without a length or precision.
 fn pg_type_name(written: &str) -> String {
     let lower = written.trim().to_ascii_lowercase();
+    // `"char"`, the one-byte type, is not `char`.
+    if lower == "\"char\"" {
+        return "char".to_string();
+    }
     let base = lower
         .split(['(', '['])
         .next()
@@ -7943,6 +9659,9 @@ fn pg_type_name(written: &str) -> String {
         "timestamptz" | "timestamp with time zone" => "timestamptz",
         "time" | "time without time zone" => "time",
         "timetz" | "time with time zone" => "timetz",
+        "bit varying" => "varbit",
+        // `interval day to second`.
+        other if other.starts_with("interval ") => "interval",
         other => other,
     }
     .to_string()
@@ -8140,7 +9859,7 @@ fn plan_statement_now(
             return Err(format!("{clause} is not supported"));
         }
     }
-    let relations = parse_from_clause(after_from[..from_end].trim())?;
+    let relations = planning_order(after_from[..from_end].trim())?;
     // Every qualifier names a relation of the FROM clause, an aliased one by
     // its alias alone (PostgreSQL's 42P01). An unknown one was refused with
     // the wrong words, or — `FROM t a JOIN u b ON b.tid = t.id` — read as the
@@ -8181,7 +9900,7 @@ fn plan_statement_now(
 }
 
 /// The `ON` conditions of a FROM clause, each from its `ON` to the next join.
-fn on_segments(from_text: &str) -> Vec<&str> {
+pub(crate) fn on_segments(from_text: &str) -> Vec<&str> {
     let mut out = Vec::new();
     let mut at = 0;
     while let Some(on) = find_keyword(from_text, "ON", at) {
@@ -8327,6 +10046,38 @@ mod tests {
     /// The join budget is read once: the value in effect can be set again
     /// (two engines in a process asking for the same), another cannot, and
     /// zero is never a budget.
+    /// Breaks when a name is split at a dot inside its quotes, or the schema
+    /// stays in the qualifier.
+    #[test]
+    fn a_qualified_name_splits_outside_quotes() {
+        let split = |name: &str| {
+            let (q, c) = split_qualified(name);
+            (q.unwrap_or_default(), c)
+        };
+        let pair = |q: &str, c: &str| (q.to_string(), c.to_string());
+        assert_eq!(split("state"), pair("", "state"));
+        assert_eq!(split("\"c\".\"state\""), pair("c", "state"));
+        assert_eq!(split("public.c.state"), pair("c", "state"));
+        assert_eq!(split("\"public\".\"c\".\"state\""), pair("c", "state"));
+        assert_eq!(split("\"c\".\"unit.price\""), pair("c", "unit.price"));
+        assert_eq!(split("\"unit.price\""), pair("", "unit.price"));
+        assert_eq!(split("c\".\"state"), pair("c", "state"), "its outer quotes cut off");
+    }
+
+    /// A join's own loops look at the statement's signal. Breaks when they
+    /// run to the end: the scans are over by then.
+    #[tokio::test]
+    async fn a_join_past_its_time_stops() {
+        assert_eq!(stop_if_cancelled(4095), Ok(()), "outside a statement nothing stops it");
+        let signal = std::sync::Arc::new(crate::core::cancel::StatementCancel::new(Some(std::time::Instant::now())));
+        crate::core::cancel::STATEMENT_CANCEL
+            .scope(signal, async {
+                assert_eq!(stop_if_cancelled(0), Ok(()), "asked once in 4096 rows");
+                assert!(stop_if_cancelled(4095).unwrap_err().contains("statement timeout"));
+            })
+            .await;
+    }
+
     #[test]
     fn the_join_budget_is_set_once() {
         let now = join_memory_mb();
@@ -8458,6 +10209,51 @@ mod tests {
                 assert_eq!(found, RowRef::Bytes(&bytes[..cut]).column(id).map(|(b, _)| b), "cut {cut} id {id}");
             }
         }
+    }
+
+    /// A relation whose rows each make their own rows of the result may be
+    /// joined in parts; one an outer join fills with NULLs is asked whole.
+    #[test]
+    fn a_relation_is_read_in_parts_where_its_rows_stand_alone() {
+        use crate::core::rql::join_parts::may_be_read_in_parts;
+        for (kind, first, second) in [
+            (JoinKind::Inner, true, true),
+            (JoinKind::Cross, true, true),
+            (JoinKind::Left, true, false),
+            (JoinKind::Right, false, true),
+            (JoinKind::Full, false, false),
+        ] {
+            let plan = two_relation_plan(kind);
+            assert_eq!((may_be_read_in_parts(&plan, 0), may_be_read_in_parts(&plan, 1)), (first, second), "{kind:?}");
+        }
+        assert!(has_own_share("id > 1"));
+        assert!(has_own_share(&format!("{}id = 0 AND id > 1", crate::core::rql::nullable::NULL_FLAG_PREFIX)));
+        assert!(!has_own_share(&format!("{}id = 0", crate::core::rql::nullable::NULL_FLAG_PREFIX)));
+        assert!(!has_own_share(""));
+    }
+
+    /// What a join makes is on its statement's account once, while it is
+    /// held; and not at all once it is dropped, or refused.
+    #[test]
+    fn the_tuples_of_a_join_are_charged_once_and_given_back() {
+        use crate::core::cancel::{STATEMENT_CANCEL, StatementCancel};
+        let many = |rows: Vec<Row>| rows.iter().cycle().take(600).cloned().collect::<Vec<Row>>();
+        let plan = two_relation_plan(JoinKind::Cross);
+        let scanned = sets(vec![many(users()), many(domains())]);
+        let signal = std::sync::Arc::new(StatementCancel::new(None));
+        STATEMENT_CANCEL.sync_scope(signal.clone(), || {
+            let joined = combine(&plan, &scanned).expect("join");
+            assert_eq!(joined.len(), 360_000);
+            assert_eq!(signal.charged(), 2 * 4 * 360_000);
+            let mut out = Vec::new();
+            project_serialized(&plan, &joined, &mut out).expect("project");
+            assert_eq!(signal.charged(), 2 * 4 * 360_000, "the answer is its caller's");
+        });
+        assert_eq!(signal.charged(), 0);
+        let signal = std::sync::Arc::new(StatementCancel::new(None).with_memory_budget(1 << 20));
+        let refused = STATEMENT_CANCEL.sync_scope(signal.clone(), || combine(&plan, &scanned).err()).expect("3 MB in 1");
+        assert!(refused.contains("statement_memory"), "{refused}");
+        assert_eq!(signal.charged(), 0);
     }
 
     /// users(id, name, domain_id) joined to domain(id, name).
@@ -8654,6 +10450,42 @@ mod tests {
         plan.limit = Some(1);
         let out = project(&plan, combine(&plan, &sets(vec![users(), domains()])).expect("join")).expect("project");
         assert_eq!(rendered(&out), vec!["Bob|Acme"]);
+    }
+
+    /// The rows a page is made of without the others are those the whole
+    /// sorted result has there, ties in scan order.
+    #[test]
+    fn a_page_is_a_slice_of_the_whole_order() {
+        let mut plan = two_relation_plan(JoinKind::Left);
+        let name = plan.relations[0].fetch_columns[1].clone();
+        let domain = plan.relations[1].fetch_columns[1].clone();
+        let people: Vec<Row> = (0..500usize)
+            .map(|i| {
+                // (d3 joins nothing, which sorts last.)
+                row(&[
+                    (0, DbType::STRING, format!("{i}").as_bytes()),
+                    (1, DbType::STRING, format!("n{}", i * 13 % 500).as_bytes()),
+                    (2, DbType::STRING, format!("d{}", i % 3 + 1).as_bytes()),
+                ])
+            })
+            .collect();
+        for order_by in [
+            vec![(0, name.clone(), false)],
+            vec![(1, domain.clone(), true), (0, name.clone(), false)],
+            vec![(1, domain, false)],
+        ] {
+            plan.order_by = order_by;
+            (plan.limit, plan.offset) = (None, None);
+            let scanned = sets(vec![people.clone(), domains()]);
+            let whole = rendered(&project(&plan, combine(&plan, &scanned).expect("join")).expect("project"));
+            assert_eq!(whole.len(), 500);
+            for (limit, offset) in [(0u64, 0u64), (1, 0), (10, 3), (33, 100), (400, 99), (5, 498), (5, 600), (499, 0), (500, 0)] {
+                (plan.limit, plan.offset) = (Some(limit), Some(offset));
+                let page = rendered(&project(&plan, combine(&plan, &scanned).expect("join")).expect("project"));
+                let from = (offset as usize).min(500);
+                assert_eq!(page, whole[from..(from + limit as usize).min(500)], "LIMIT {limit} OFFSET {offset}");
+            }
+        }
     }
 
     #[test]
@@ -8940,6 +10772,52 @@ mod quoted_join_keys {
 }
 
 #[cfg(test)]
+mod planning_order_tests {
+    use super::*;
+
+    fn order(from: &str) -> Vec<(String, usize, Option<JoinKind>)> {
+        planning_order(from).unwrap().into_iter().map(|r| (r.label, r.written, r.join.map(|j| j.kind))).collect()
+    }
+
+    fn expected(rows: &[(&str, usize, Option<JoinKind>)]) -> Vec<(String, usize, Option<JoinKind>)> {
+        rows.iter().map(|(l, w, k)| (l.to_string(), *w, *k)).collect()
+    }
+
+    #[test]
+    fn an_item_with_an_outer_join_is_joined_before_its_comma_siblings() {
+        use JoinKind::*;
+        assert_eq!(
+            order("a, b RIGHT JOIN c ON c.id = b.id"),
+            expected(&[("b", 1, None), ("c", 2, Some(Right)), ("a", 0, Some(Cross))])
+        );
+        // Where the order as written is right, it stays.
+        assert_eq!(
+            order("b FULL JOIN c ON c.id = b.id, a"),
+            expected(&[("b", 0, None), ("c", 1, Some(Full)), ("a", 2, Some(Cross))])
+        );
+        assert_eq!(
+            order("a, b LEFT JOIN c ON c.id = b.id"),
+            expected(&[("a", 0, None), ("b", 1, Some(Cross)), ("c", 2, Some(Left))])
+        );
+    }
+
+    #[test]
+    fn a_second_such_item_is_turned_round_or_refused() {
+        use JoinKind::*;
+        assert_eq!(
+            order("a RIGHT JOIN b ON a.id = b.id, c RIGHT JOIN d ON c.id = d.id"),
+            expected(&[("a", 0, None), ("b", 1, Some(Right)), ("d", 3, Some(Cross)), ("c", 2, Some(Left))])
+        );
+        assert_eq!(
+            order("a RIGHT JOIN b ON a.id = b.id, c FULL JOIN d ON c.id = d.id"),
+            expected(&[("c", 2, None), ("d", 3, Some(Full)), ("b", 1, Some(Cross)), ("a", 0, Some(Left))])
+        );
+        let e = planning_order("a FULL JOIN b ON a.id = b.id, c FULL JOIN d ON c.id = d.id").unwrap_err();
+        assert!(e.contains("is not supported"), "{e}");
+    }
+}
+
+#[cfg(test)]
 mod relation_size_tests {
     use super::*;
 
@@ -8953,6 +10831,7 @@ mod relation_size_tests {
             table: "case".to_string(),
             label: "c".to_string(),
             join: None,
+            written: 0,
         }];
         let schemas = vec![smallvec::smallvec![field("id", 4, 0), field("n", 8, 1)]];
         assert_eq!(
@@ -9303,6 +11182,7 @@ mod packed_key_tests {
                 blank_padded: false,
                 legacy_char: false,
                 number: None,
+                valued: None,
             })
             .collect()
     }
@@ -9382,21 +11262,91 @@ mod packed_key_tests {
         assert!(packed_steps > 200 && refused > 20, "{packed_steps} packed, {refused} refused");
     }
 
-    /// A key that is not matched by its stored bytes is never packed.
+    /// A key that is not matched by bytes of one width is never packed.
     #[test]
     fn keys_read_another_way_are_not_packed() {
         let plain = keys(1);
-        assert!(matched_by_stored_bytes(&plain));
-        for change in 0..4 {
+        assert!(matched_by_fixed_bytes(&plain));
+        for change in 0..5 {
             let mut key = plain.clone();
             match change {
                 0 => key[0].document = true,
                 1 => key[0].blank_padded = true,
                 2 => key[0].legacy_char = true,
+                3 => key[0].valued = Some(DbType::ARRAY.to_byte()),
                 _ => key[0].number = Some(KeyNumber::Exact { scale: 2 }),
             }
-            assert!(!matched_by_stored_bytes(&key), "change {change}");
+            assert!(!matched_by_fixed_bytes(&key), "change {change}");
         }
+    }
+
+    /// Equal intervals and arrays stored as different bytes meet, in every
+    /// join kind, alone and beside a key matched by its bytes; a NULL and a
+    /// tuple with no row on this side meet nothing.
+    #[test]
+    fn a_key_of_equal_values_in_other_bytes_meets() {
+        let interval = |t: &str| {
+            crate::core::pg_types::encode_interval(crate::core::pg_types::parse_interval(t).expect("an interval"))
+        };
+        let array = |t: &str| crate::core::value_codec::parse_array_literal_as(t, 1700).expect("an array");
+        // Three classes of `=`, in other bytes on each side; row 3 is NULL.
+        let sides: [[(Vec<u8>, Vec<u8>); 4]; 2] = [
+            [
+                (interval("1 day"), array("{1.0}")),
+                (interval("1 mon"), array("{2}")),
+                (interval("5 days"), array("{}")),
+                (interval("0"), array("{}")),
+            ],
+            [
+                (interval("24:00:00"), array("{1.00}")),
+                (interval("30 days"), array("{2.0}")),
+                (interval("6 days"), array("{NULL}")),
+                (interval("0"), array("{}")),
+            ],
+        ];
+        let relation = |side: &[(Vec<u8>, Vec<u8>)]| -> Vec<Row> {
+            side.iter()
+                .enumerate()
+                .map(|(i, (a, b))| {
+                    let mut columns: crate::core::row::row::RowColumns = SmallVec::new();
+                    for (c, bytes) in [a, b].into_iter().enumerate() {
+                        columns.push(Column { schema_id: c as u32, data: mb(bytes), column_type: DbType::STRING });
+                        columns.push(Column {
+                            schema_id: 10 + c as u32,
+                            data: mb(&[u8::from(i == 3)]),
+                            column_type: DbType::BOOL,
+                        });
+                    }
+                    Row { position: 0, columns, length: 0 }
+                })
+                .collect()
+        };
+        let scanned = sets(vec![relation(&sides[0]), relation(&sides[1])]);
+        let combined = [0, NO_ROW, 1, NO_ROW, 2, NO_ROW, 3, NO_ROW, NO_ROW, NO_ROW];
+        let mut both = keys(2);
+        both[0].valued = Some(DbType::INTERVAL.to_byte());
+        both[1].valued = Some(DbType::ARRAY.to_byte());
+        let mut mixed = both.clone();
+        mixed[1].valued = None;
+        let pairs = |kind: JoinKind, anti: bool, keys: &[KeyColumn]| -> Vec<(u32, u32)> {
+            let made = keyed_step(kind, 1, 0, 2, &scanned, &combined, None, None, anti, keys, keys, true).unwrap();
+            let mut pairs: Vec<(u32, u32)> = made.chunks_exact(2).map(|t| (t[0], t[1])).collect();
+            pairs.sort_unstable();
+            pairs
+        };
+        const NO: u32 = NO_ROW;
+        for keys in [&both[..1], &both[1..], &both[..]] {
+            assert_eq!(pairs(JoinKind::Inner, false, keys), [(0, 0), (1, 1)]);
+            assert_eq!(pairs(JoinKind::Left, false, keys), [(0, 0), (1, 1), (2, NO), (3, NO), (NO, NO)]);
+            assert_eq!(pairs(JoinKind::Left, true, keys), [(2, NO), (3, NO), (NO, NO)]);
+            assert_eq!(pairs(JoinKind::Right, false, keys), [(0, 0), (1, 1), (NO, 2), (NO, 3)]);
+            assert_eq!(
+                pairs(JoinKind::Full, false, keys),
+                [(0, 0), (1, 1), (2, NO), (3, NO), (NO, 2), (NO, 3), (NO, NO)]
+            );
+        }
+        // The array by its bytes: `{1.0}` is not `{1.00}`.
+        assert!(pairs(JoinKind::Inner, false, &mixed).is_empty());
     }
 }
 
@@ -9831,6 +11781,17 @@ mod outer_join_reference {
                             let want = project_reference(&p, &joined);
                             let mut bytes = Vec::new();
                             project_serialized(&p, &joined, &mut bytes).expect("project");
+                            // And some at a time.
+                            let mut pieces = Pieces::of(&p, &joined).expect("pieces");
+                            let mut parts: Vec<u8> = Vec::new();
+                            let mut room = crate::core::large_memory::Growth::in_engine();
+                            loop {
+                                let size = parts.len() + 100;
+                                if !pieces.fill(&joined, &mut parts, size, &mut room).expect("fill") {
+                                    break;
+                                }
+                            }
+                            assert!(parts == bytes);
                             let got = crate::core::row::row::vec_into_rows(&bytes).expect("rows");
                             assert_eq!(exact(&got), exact(&want), "round {}: {}", round, sql);
                             checked += 1;
@@ -10259,6 +12220,64 @@ mod replace_qualified_tests {
 }
 
 #[cfg(test)]
+mod column_name_tests {
+    use super::pg_column_name;
+
+    #[test]
+    fn a_refused_column_is_named_after_its_table_in_lower_case() {
+        for (written, told) in [("X", "x"), ("A.X", "a.x"), ("A.\"x\"", "a.x"), ("\"Q r\".X", "Q r.x"), ("public.A.X", "a.x"), ("__cte_a_0_6b93394e905b8a9d.X", "a.x")] {
+            assert_eq!(super::named_with_table(written, "x"), told, "{written}");
+        }
+    }
+
+    /// PostgreSQL 18's names for select items without an alias.
+    #[test]
+    fn a_comparison_of_casts_is_not_named_by_the_last_type() {
+        for (item, name) in [
+            ("'1'::int = '2'::int", "?column?"),
+            ("1::int + 2::bigint", "?column?"),
+            ("a::text = b::text", "?column?"),
+            ("'a'::text || 'b'::text", "?column?"),
+            ("a::int IN (1, 2::int)", "?column?"),
+            ("'1'::int", "int4"),
+            ("'1'::text::int", "int4"),
+            ("1::pg_catalog.int4", "int4"),
+            ("('1'::int)", "int4"),
+            ("a::numeric(10,2)", "a"),
+            ("a::text::varchar(3)", "a"),
+            ("(a + 1)::int", "int4"),
+            ("true", "?column?"),
+            ("not (a)", "?column?"),
+            ("NOT a", "?column?"),
+            ("exists (SELECT 1)", "exists"),
+            ("(EXISTS (SELECT 1))::int", "exists"),
+            ("B'1010'::int", "int4"),
+            ("'a'::\"char\"", "char"),
+            ("'20240101'::timestamptz AT TIME ZONE 'UTC'", "timezone"),
+            ("(ts AT TIME ZONE 'UTC')::date", "timezone"),
+            ("a + ts AT TIME ZONE 'UTC'", "?column?"),
+            ("ARRAY[1, 2]", "array"),
+            ("(ARRAY[1, 2])[1]", "array"),
+            ("ia[1]", "ia"),
+            ("t.ia[1:2]", "ia"),
+            ("(ia)[1]", "ia"),
+            ("ia[1] + ia[2]", "?column?"),
+            ("ia[1]::text", "ia"),
+            ("(f(x)).n", "n"),
+            ("trim(a)", "btrim"),
+            ("trim(LEADING 'x' FROM a)", "ltrim"),
+            ("trim(trailing from a)", "rtrim"),
+            ("(SELECT count(*) FROM b)::int", "count"),
+            ("(SELECT a.id FROM a)", "id"),
+            ("CASE WHEN a THEN 1 ELSE b END", "b"),
+            ("CASE WHEN a THEN 1 END", "case"),
+        ] {
+            assert_eq!(pg_column_name(item), name, "{item}");
+        }
+    }
+}
+
+#[cfg(test)]
 mod long_statement_readers {
     use super::*;
 
@@ -10318,6 +12337,7 @@ mod long_statement_readers {
             ("(a)::int::text", "a"),
             ("f(x)::int::text", "f"),
             ("a + b::int::text", "?column?"),
+            ("a::int + b::text", "?column?"),
             ("(a + b)::int::text", "text"),
             ("(a::int + 1)::text::int", "int4"),
         ] {

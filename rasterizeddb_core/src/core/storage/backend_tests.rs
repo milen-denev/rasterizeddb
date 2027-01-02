@@ -1537,3 +1537,81 @@ async fn creating_a_table_on_a_store_that_cannot_open_is_refused() {
     assert!(refused.is_err(), "a table was created on a store that could not open");
     assert!(!db.has_table("ledger"), "the refused table is in the catalogue");
 }
+
+/// One row per store, as text.
+fn structured_text(sql: &str, db: &Arc<Database>) -> Vec<Vec<String>> {
+    let bytes = super::sql::execute_structured(sql, db).unwrap();
+    let kinds = super::sql::structured_fields(sql).unwrap();
+    crate::core::row::row::vec_into_rows(&bytes[1..])
+        .unwrap()
+        .iter()
+        .map(|row| {
+            row.columns
+                .iter()
+                .zip(&kinds)
+                .map(|(column, (_, kind))| {
+                    let data = column.data.into_slice();
+                    match kind {
+                        DbType::I64 => i64::from_le_bytes(data.try_into().unwrap()).to_string(),
+                        _ => String::from_utf8_lossy(data).into_owned(),
+                    }
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// The lease and the disk cache through the statements that set them: a table
+/// already on the store is taken under the lease, a second server is refused
+/// while the first is up, and takes the store over once it is not.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_leased_store_serves_one_server_at_a_time_through_its_disk_cache() {
+    let (first, second, store) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let add = format!("STORAGE ADD STORE shared DIRECTORY WITH (PATH = '{}')", store.path().to_string_lossy());
+    {
+        let db = open(first.path()).await;
+        storage(&db, &add).await;
+        storage(&db, "STORAGE PLACE TABLE events AT 'kv:shared'").await;
+        db.add_table(create_statement("events")).await.unwrap();
+        for id in 0..20 {
+            insert(&db, "events", id, "before the lease").await;
+        }
+        let error = super::sql::execute("STORAGE ALTER STORE shared SET DISK_CACHE_BYTES = '64MiB'", &db).await.unwrap_err();
+        assert!(error.contains("LEASE_SECS"), "{error}");
+        let error = super::sql::execute("STORAGE ALTER STORE shared SET LEASE_SECS = 1", &db).await.unwrap_err();
+        assert!(error.contains("5 to 3600"), "{error}");
+        storage(&db, "STORAGE ALTER STORE shared SET LEASE_SECS = 5, DISK_CACHE_BYTES = '64MiB'").await;
+    }
+
+    let db = open(first.path()).await;
+    assert_eq!(row_count(&db, "events").await, 20);
+    insert(&db, "events", 20, "under it").await;
+    let stores = structured_text("SHOW STORAGE STORES", &db);
+    assert_eq!(stores[0].last().unwrap(), "held (epoch 1)", "{stores:?}");
+    let caches = structured_text("SHOW STORAGE CACHES", &db);
+    assert_eq!((caches.len(), caches[0][0].as_str()), (1, "shared"), "{caches:?}");
+    let error = super::sql::execute("STORAGE ALTER STORE shared SET LEASE_SECS = 0, DISK_CACHE_BYTES = 0", &db).await.unwrap_err();
+    assert!(error.contains("cannot be read without one"), "{error}");
+
+    // Another server, given the same store.
+    let other = open(second.path()).await;
+    storage(&other, &add.replace(")", ", LEASE_SECS = 5)")).await;
+    let started = std::time::Instant::now();
+    for _ in 0..5 {
+        let error = other.kv.family("shared").await.err().unwrap().to_string();
+        assert!(error.contains("holds its writer lease"), "{error}");
+    }
+    assert!(started.elapsed() < std::time::Duration::from_secs(5), "every table waited to be told the same");
+    insert(&db, "events", 21, "not disturbed").await;
+    // A backup's or a branch's read takes no lease.
+    let (view, config) = db.kv.connect("shared").unwrap();
+    let copy = tempfile::tempdir().unwrap();
+    let files = crate::core::storage_providers::kv::export::export(view, config, |_| true, copy.path()).await.unwrap();
+    assert!(!files.is_empty());
+    insert(&db, "events", 22, "nor after it").await;
+
+    drop(db);
+    let db = open(first.path()).await;
+    assert_eq!(row_count(&db, "events").await, 23);
+    assert!(structured_text("SHOW STORAGE STORES", &db)[0].last().unwrap().starts_with("held (epoch "));
+}

@@ -163,7 +163,7 @@ class RdbIntrospector implements DatabaseIntrospector {
  * Kysely's lock table, in a transaction of its own that lasts until the
  * migrator lets the lock go. (Kysely takes the lock outside a transaction,
  * as a session lock; here statements outside transactions share multiplexed
- * connections, and the native protocol has no advisory lock functions.)
+ * connections, on which the server refuses a session lock.)
  */
 class RdbAdapter extends PostgresAdapter {
   private held: Transaction | undefined;

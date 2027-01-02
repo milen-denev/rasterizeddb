@@ -25,11 +25,6 @@ pub fn path() -> Option<PathBuf> {
     Some(dirs::config_dir()?.join("rdb_studio").join("connections.json"))
 }
 
-pub fn load() -> Vec<Connection> {
-    let Some(path) = path() else { return Vec::new() };
-    load_from(&path)
-}
-
 pub fn load_from(path: &Path) -> Vec<Connection> {
     let Ok(text) = std::fs::read_to_string(path) else { return Vec::new() };
     serde_json::from_str(&text).unwrap_or_default()
@@ -39,18 +34,16 @@ pub fn load_from(path: &Path) -> Vec<Connection> {
 ///
 /// The blanking happens here rather than at the call site so that no path can
 /// persist a password by forgetting to.
-pub fn save(profiles: &[Connection]) -> Result<(), String> {
-    let Some(path) = path() else {
-        return Err("no configuration directory on this platform".to_string());
-    };
-    save_to(&path, profiles)
+pub fn save_to(path: &Path, profiles: &[Connection]) -> Result<(), String> {
+    let text = serde_json::to_string_pretty(&on_disk(profiles)).map_err(|e| e.to_string())?;
+    write_private(path, &text)
 }
 
-pub fn save_to(path: &Path, profiles: &[Connection]) -> Result<(), String> {
+/// Writes a file only its owner can read, whole or not at all.
+pub fn write_private(path: &Path, text: &str) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    let text = serde_json::to_string_pretty(&on_disk(profiles)).map_err(|e| e.to_string())?;
 
     // Written beside the file and renamed over it, so a crash leaves the old
     // profiles rather than half of the new ones, and created owner-only so

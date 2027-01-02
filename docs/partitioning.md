@@ -572,8 +572,8 @@ point changes. Code: `Table::update_rows_moving` (`core/row/table.rs`),
   depending on the order rows are visited. Never a silent duplicate: every
   landed row is checked against every visible row.
 - **`ON CONFLICT DO UPDATE` still refuses a move**, as PostgreSQL does (0A000,
-  "invalid ON UPDATE specification: the result tuple would appear in a
-  different partition than the original tuple"): the generated `UPDATE` runs
+  "invalid ON UPDATE specification", and as DETAIL "The result tuple would appear
+  in a different partition than the original tuple."): the generated `UPDATE` runs
   marked with its depth (`CONFLICT_UPDATE_DEPTH`), so statements its
   foreign-key actions run one level down are not marked.
 - **Not moved**: a partitioned target of `UPDATE … FROM` changing its key is
@@ -1384,6 +1384,11 @@ the budget it derives with the SIMD line. A unit whose hard limit is low
 proportionally smaller budget; set `LimitNOFILE` to at least 43,008 (or
 size `partition.open_budget` to it).
 
+*Since 1.3.0* an open partition holds four descriptors, and the budget counts
+it as four. The soft limit is still raised for ten each, which leaves room for
+staging files and spills; under a low hard limit the full budget of 4,096
+partitions needs 2,048 + 4,096 × 4 = 18,432, and what plain tables hold.
+
 **The ceiling is a setting.** The 4,096 above is `partition.max_open`'s
 default: `--partition-max-open N`, the `RDB_PARTITION_MAX_OPEN` environment
 variable, or `SET CONFIG partition.max_open = N` (saved, applied at the
@@ -1764,6 +1769,10 @@ sequence name, the reserved value, CRC-framed and rewritten in place as
 one logged write. `seed_sequences` resumes a partitioned table's sequence
 from it, scanning nothing; a sequence with no entry (an older table, a
 renamed sequence) seeds from the maximum once and is reserved from there.
+A member of a Raft group that follows reserves the ids it applies under an
+entry that says only what was *seen* (its name in the file has a `0x01`
+before it, and 1.2.9 prunes it): its first own value is past that and past the
+maximum, which is still read once.
 The write watch covers the counters before any stamp: a counter past its
 reservation raises it to the counter plus 1024, logged in the root log
 before the row that took the value, so a committed value is never above a
@@ -1784,8 +1793,9 @@ a TO b` the counter runs on as `b_id_seq`, and an `a_id_seq` entry kept
 for a later `RENAME b TO a` would resume below values handed out
 meanwhile, a silent duplicate (review round 2's repro, now pinned). As in
 PostgreSQL, **an explicit value in a `SERIAL` column does not advance the
-counter**, so a later default can repeat it (a plain table, which reseeds
-from its maximum after a restart, differs there). **A sequence a second
+counter**, so a later default can repeat it (a plain table, which seeds
+after a restart from its own reservation or its maximum, whichever is
+larger, differs there). **A sequence a second
 table shares** through a hand-written `nextval` default is reserved only by
 the table whose defaults this file serves; the other table seeds it by its
 own rules. Whichever table seeds the shared counter in a process, the
@@ -2716,10 +2726,9 @@ as PostgreSQL names a row:
 3. else, as before composite keys counted, a one-column `UNIQUE` that may hold
    NULL.
 
-A row whose key holds a NULL names no row (a unique key admits any number of
-NULLs): `FOR UPDATE` and the write-back refuse it with an error rather than
-name every NULL row by the bytes a NULL travels as, which used to write a
-NULL-keyed row back by `= NULL` and silently skip it. A one-column key locks by
+A key that holds a NULL names no row (a unique key admits any number of
+NULLs). `FOR UPDATE` locks such a row by its other values, so two rows that
+are equal in all of them share a lock. A one-column key locks by
 the column's stored bytes; a composite one by each component's
 `encode_canonical`, which is length-prefixed, so `(1, 23)` and `(12, 3)`
 cannot meet. A decimal is keyed by its value (unscaled with trailing zeros
@@ -3265,8 +3274,7 @@ with a 125-byte name on both kinds:
   - A record an older binary wrote ASCII-filtered (`mykey`) cannot be
     dropped by its original name (`"my key"`: 42704), only by the stored
     one.
-  - `EXCLUDE` is refused with 0A000 (through 1.2.9 it was accepted and not
-    stored).
+  - `EXCLUDE` was accepted and not stored. (Enforced since 1.3.0.)
   - After `RENAME TO`, a one-column primary key is matched as
     `<new>_pkey`, where PostgreSQL keeps the constraint's name
     `<old>_pkey`. A composite one keeps its sidecar name `<old>_pkey`, so
@@ -4532,8 +4540,9 @@ show in `partitions_touched` (`pg_stat_statements` and the statement ring), a
   ([as built](#phase-3-p5a-as-built)): steps of 1024, the exact value
   recorded at a clean shutdown (no gap then), entries a `RENAME` leaves
   unread forgotten. As in PostgreSQL an explicit value written into the
-  column does not advance the counter (a plain table, reseeding from its
-  maximum after a restart, differs there), and a sequence a second table
+  column does not advance the counter (a plain table, seeding after a restart
+  from its own reservation or its maximum, whichever is larger, differs
+  there), and a sequence a second table
   shares through a hand-written `nextval` default is reserved only for the
   table whose `SERIAL` made it.
 - **CHECK, DEFAULT and generated columns** live on the shared sidecars and run

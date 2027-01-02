@@ -298,7 +298,7 @@ fn key_of(database: &Database, table: &str, columns: &[String]) -> Option<Vec<us
     }
     for key in &schema.unique_keys {
         if !key.is_deleted
-            && key.predicate.is_none()
+            && key.is_whole()
             && let Some(found) = position(&key.columns)
         {
             return Some(found);

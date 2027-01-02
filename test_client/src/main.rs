@@ -363,8 +363,6 @@ async fn generate_rows_and_pointers_to_disk() -> std::io::Result<()> {
             rows_io.clone(),
             &last_id,
             &table_length,
-            #[cfg(feature = "enable_long_row")]
-            0,
             &row_write,
         )
         .await

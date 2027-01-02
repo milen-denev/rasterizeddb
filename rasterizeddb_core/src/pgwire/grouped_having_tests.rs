@@ -25,6 +25,8 @@ async fn having_reads_a_grouping_expression() {
         ("SELECT id % 3 AS k, sum(id) FROM gh GROUP BY id % 3 HAVING sum(id) > 600 AND id % 3 <> 2 ORDER BY 1", vec!["0|630"]),
         ("SELECT lower(id::text) AS k FROM gh GROUP BY lower(id::text) HAVING lower(id::text) = '7'", vec!["7"]),
         ("SELECT x * 2 AS v, count(*) FROM gh GROUP BY 1 HAVING x * 2 > 3 ORDER BY 1 LIMIT 2", vec!["5.00|1", "7.50|1"]),
+        // Beside an aggregate, where the term cannot be asked of the rows.
+        ("SELECT id % 3 AS k, count(*) FROM gh GROUP BY id % 3 HAVING id % 3 = 2 OR sum(id) > 1000 ORDER BY 1", vec!["2|20"]),
     ] {
         assert_eq!(texts(pg_rows(&db, &mut s, q).await), want, "{q}");
     }
@@ -33,6 +35,9 @@ async fn having_reads_a_grouping_expression() {
         "SELECT id % 3 AS k, count(*) FROM gh GROUP BY id % 3 HAVING id > 5",
         "SELECT id % 3 AS k, count(*) FROM gh GROUP BY id % 3 HAVING (id % 3) + id > 5",
         "SELECT id % 3 AS k, count(*) FROM gh GROUP BY id % 3 HAVING pid % 3 > 0",
+        "SELECT id % 3 AS k, count(*) FROM gh GROUP BY id % 3 HAVING id % 3 = 1 OR x = 5",
+        "SELECT id, count(*) FROM gh GROUP BY id HAVING id = 1 OR x = 5",
+        "SELECT id, count(*) FROM gh GROUP BY id HAVING count(*) > 5 OR x = 5",
     ] {
         let e = send(&db, &mut s, q).await.expect_err(q);
         assert!(e.contains("must appear in the GROUP BY clause") || e.contains("does not exist"), "{q}: {e}");

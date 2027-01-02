@@ -7,8 +7,10 @@
 //! to provide. `docs/kv-storage.md` has the operational side.
 
 pub mod cache;
+pub mod disk_cache;
 pub mod export;
 pub mod layout;
+pub mod leased;
 pub mod overlay;
 pub mod pending;
 pub mod provider;
@@ -17,6 +19,8 @@ pub mod store;
 #[cfg(all(feature = "kv_storage_s3", feature = "s3_backup"))]
 pub mod s3_store;
 
+#[cfg(test)]
+mod leased_tests;
 #[cfg(test)]
 mod tests;
 

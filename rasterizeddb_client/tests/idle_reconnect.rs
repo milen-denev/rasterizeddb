@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use rastcp::server::TcpServerBuilder;
-use rasterizeddb_client::{Client, Options};
+use rasterizeddb_client::{Client, Executor, Options};
 
 /// The setup request the client sends on every connection it opens, asking
 /// for notices (`notice::NOTICES_REQUEST`): not a statement.
@@ -140,6 +140,84 @@ async fn without_the_reconnect_a_closed_connection_is_still_reopened() {
         client.run("SELECT 1").await.unwrap();
         tokio::time::sleep(Duration::from_millis(900)).await;
         assert!(client.run("SELECT 1").await.is_ok());
+    })
+    .await
+}
+
+/// A server that acknowledges everything and counts the connections opened
+/// to it, by the setup request each sends once.
+async fn counting_connections(idle_limit: Duration) -> (String, Arc<AtomicUsize>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let opened = Arc::new(AtomicUsize::new(0));
+    let counter = opened.clone();
+    let server = TcpServerBuilder::from_listener(listener)
+        .unwrap()
+        .request_timeout(idle_limit)
+        .build()
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        server
+            .run(move |request| {
+                if request == NOTICES_SETUP {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                }
+                async move { vec![0] }
+            })
+            .await
+            .unwrap();
+    });
+    (format!("127.0.0.1:{port}"), opened)
+}
+
+/// Catches a transaction's connection kept with a session lock or a prepared
+/// statement on it: the server keeps a connection's session, so the next
+/// transaction's caller would hold the lock and find the statement.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_transaction_that_changed_its_session_does_not_pass_it_on() {
+    bounded(async {
+        let (addr, opened) = counting_connections(Duration::from_secs(30)).await;
+        let client = Client::connect(&addr, options(None)).await.unwrap();
+        for (sql, dials) in [
+            ("SELECT pg_advisory_xact_lock(1)", 0),
+            ("SELECT pg_advisory_lock(1)", 1),
+            ("PREPARE p AS SELECT 1", 1),
+            ("SET LOCAL search_path = a", 0),
+        ] {
+            // One transaction leaves a connection behind for the next.
+            client.begin().await.unwrap().commit().await.unwrap();
+            let before = opened.load(Ordering::SeqCst);
+            let tx = client.begin().await.unwrap();
+            tx.run(sql).await.unwrap();
+            tx.commit().await.unwrap();
+            client.begin().await.unwrap().commit().await.unwrap();
+            assert_eq!(opened.load(Ordering::SeqCst) - before, dials, "{sql}");
+        }
+    })
+    .await
+}
+
+/// Catches a session quietly replaced after a quiet spell when it held a
+/// role: its next statement ran with the rights the user had given up.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_changed_session_is_not_replaced_unnoticed() {
+    bounded(async {
+        let (addr, opened) = counting_connections(Duration::from_secs(30)).await;
+        let idle = Duration::from_millis(100);
+        let client = Client::connect(&addr, options(Some(idle))).await.unwrap();
+        let session = client.simple_session().await.unwrap();
+        // The server above does not know the simple form, so its answers are
+        // errors; what matters is what is sent, and on which connection.
+        let _ = session.query("SET ROLE reader").await;
+        tokio::time::sleep(idle * 3).await;
+        let before = opened.load(Ordering::SeqCst);
+        let lost = session.query("DELETE FROM t").await.expect_err("the role is gone");
+        assert!(lost.is_transport() && lost.to_string().contains("role"), "{lost}");
+        assert_eq!(opened.load(Ordering::SeqCst), before, "nothing was sent");
+        // Said once; the next call has a new connection.
+        let _ = session.query("SELECT 1").await;
+        assert_eq!(opened.load(Ordering::SeqCst), before + 1);
     })
     .await
 }

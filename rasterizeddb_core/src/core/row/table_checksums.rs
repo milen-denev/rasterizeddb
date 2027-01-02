@@ -7,6 +7,7 @@ use super::Table;
 use crate::core::index_store::gate;
 use crate::core::mvcc::Visibility;
 use crate::core::mvcc::transaction::FROZEN_TX;
+use crate::core::row::gate_turns::GateTurns;
 use crate::core::row::row_pointer::{ROW_POINTER_RECORD_LEN, RowPointerIterator};
 use crate::core::row_checksums::{Verdict, check};
 use crate::core::storage_providers::traits::StorageIO;
@@ -139,6 +140,9 @@ impl<S: StorageIO> Table<S> {
     /// checksums too: a sector the disk can no longer read is found then
     /// (counted `unreadable`), not by the query that next needs it. What the
     /// background scrub runs (`core::scrub`).
+    ///
+    /// Takes turns with compactions (`gate_turns`): one that ran between two
+    /// moved the rows and cut the files, and the scan starts over.
     pub async fn scan_checksums(
         &self,
         mut pacer: Option<&mut crate::core::scrub::Pacer>,
@@ -152,93 +156,105 @@ impl<S: StorageIO> Table<S> {
         if sums.is_none() && !read_unkept {
             return report;
         }
-        report.enabled = sums.is_some();
-        let visibility = self
-            .versions
-            .load_full()
-            .map(|manager| Visibility::for_snapshot(manager.snapshot(FROZEN_TX), manager));
         let _read = d.readers.enter();
-        let Ok(mut iterator) = RowPointerIterator::new(d.io_pointers.clone()).await else {
-            report.examples.push("the pointers could not be read".to_string());
-            report.unreadable += 1;
-            return report;
-        };
-        let mut buffer = Vec::new();
-        let mut seen = 0u64;
-        loop {
-            let next = match iterator.next_row_pointer_with_offset().await {
-                Ok(Some(next)) => next,
-                Ok(None) => break,
-                Err(e) => {
-                    report.examples.push(format!("the pointers could not be read: {e:?}"));
-                    report.unreadable += 1;
-                    break;
-                }
-            };
-            let (offset, pointer) = next;
-            let visible = match &visibility {
-                Some(v) => v.visible(pointer.deleted, pointer.xmin, pointer.xmax),
-                None => !pointer.deleted,
-            };
-            if !visible {
-                continue;
-            }
-            seen += 1;
-            if seen % 4096 == 0 {
-                tokio::task::yield_now().await;
-            }
-            let slot = offset / ROW_POINTER_RECORD_LEN as u64;
-            let length = pointer.length as usize;
-            buffer.clear();
-            buffer.resize(length, 0);
-            let mut at = pointer.position;
-            if let Some(p) = pacer.as_deref_mut() {
-                p.pace(length).await;
-            }
-            if let Err(e) = d.io_rows.read_data_into_buffer(&mut at, &mut buffer).await {
+        let mut turns = GateTurns::start(Some(&self.compaction_gate)).await;
+        'scan: loop {
+            report = ChecksumReport { enabled: sums.is_some(), ..Default::default() };
+            let layout = d.free_space.layout();
+            let visibility = self
+                .versions
+                .load_full()
+                .map(|manager| Visibility::for_snapshot(manager.snapshot(FROZEN_TX), manager));
+            let Ok(mut iterator) = RowPointerIterator::new(d.io_pointers.clone()).await else {
+                report.examples.push("the pointers could not be read".to_string());
                 report.unreadable += 1;
-                if report.examples.len() < 8 {
-                    report.examples.push(format!("slot {slot} (row at {}, {length} bytes) could not be read: {e:?}", pointer.position));
-                }
-                continue;
-            }
-            let Some(sums) = sums.as_ref() else {
-                report.unchecked += 1;
-                continue;
+                return report;
             };
-            match check(sums, slot, pointer.position, &buffer) {
-                Verdict::Match => report.matched += 1,
-                Verdict::Unchecked => report.unchecked += 1,
-                Verdict::Mismatch { stored, found } => {
-                    // Confirmed against the pointer as it is now: a row an
-                    // update relocated after the iterator read its record is
-                    // not damage.
-                    let mut rec = vec![0u8; ROW_POINTER_RECORD_LEN];
-                    let mut at = offset;
-                    let still = d.io_pointers.read_data_into_buffer(&mut at, &mut rec).await.is_ok() && {
-                        let p = crate::core::row::row_pointer::RowPointer::from_slice_unknown(&rec);
-                        p.position == pointer.position && p.length == pointer.length
-                    };
-                    if !still {
-                        report.unchecked += 1;
-                        continue;
+            let mut buffer = Vec::new();
+            let mut seen = 0u64;
+            loop {
+                if turns.next().await && d.free_space.layout() != layout {
+                    continue 'scan;
+                }
+                let next = match iterator.next_row_pointer_with_offset().await {
+                    Ok(Some(next)) => next,
+                    Ok(None) => return report,
+                    Err(e) => {
+                        report.examples.push(format!("the pointers could not be read: {e:?}"));
+                        report.unreadable += 1;
+                        return report;
                     }
-                    report.mismatched += 1;
-                    if report.damaged.len() < DAMAGED_KEPT {
-                        report.damaged.push(DamagedRow { slot, position: pointer.position, length: pointer.length, crc: stored });
+                };
+                let (offset, pointer) = next;
+                let visible = match &visibility {
+                    Some(v) => v.visible(pointer.deleted, pointer.xmin, pointer.xmax),
+                    None => !pointer.deleted,
+                };
+                if !visible {
+                    continue;
+                }
+                seen += 1;
+                if seen % 4096 == 0 {
+                    tokio::task::yield_now().await;
+                }
+                let slot = offset / ROW_POINTER_RECORD_LEN as u64;
+                let length = pointer.length as usize;
+                buffer.clear();
+                buffer.resize(length, 0);
+                let mut at = pointer.position;
+                if let Some(p) = pacer.as_deref_mut() {
+                    // Not while it sleeps.
+                    turns.pause();
+                    p.pace(length).await;
+                    turns.again().await;
+                    if d.free_space.layout() != layout {
+                        continue 'scan;
                     }
-                    let line = format!(
-                        "slot {slot} (row at {}, {length} bytes): checksum {stored:08x} written, {found:08x} read",
-                        pointer.position
-                    );
-                    error!("{}: row checksum mismatch: {line}", self.schema.name);
+                }
+                if let Err(e) = d.io_rows.read_data_into_buffer(&mut at, &mut buffer).await {
+                    report.unreadable += 1;
                     if report.examples.len() < 8 {
-                        report.examples.push(line);
+                        report.examples.push(format!("slot {slot} (row at {}, {length} bytes) could not be read: {e:?}", pointer.position));
+                    }
+                    continue;
+                }
+                let Some(sums) = sums.as_ref() else {
+                    report.unchecked += 1;
+                    continue;
+                };
+                match check(sums, slot, pointer.position, &buffer) {
+                    Verdict::Match => report.matched += 1,
+                    Verdict::Unchecked => report.unchecked += 1,
+                    Verdict::Mismatch { stored, found } => {
+                        // Confirmed against the pointer as it is now: a row an
+                        // update relocated after the iterator read its record is
+                        // not damage.
+                        let mut rec = vec![0u8; ROW_POINTER_RECORD_LEN];
+                        let mut at = offset;
+                        let still = d.io_pointers.read_data_into_buffer(&mut at, &mut rec).await.is_ok() && {
+                            let p = crate::core::row::row_pointer::RowPointer::from_slice_unknown(&rec);
+                            p.position == pointer.position && p.length == pointer.length
+                        };
+                        if !still {
+                            report.unchecked += 1;
+                            continue;
+                        }
+                        report.mismatched += 1;
+                        if report.damaged.len() < DAMAGED_KEPT {
+                            report.damaged.push(DamagedRow { slot, position: pointer.position, length: pointer.length, crc: stored });
+                        }
+                        let line = format!(
+                            "slot {slot} (row at {}, {length} bytes): checksum {stored:08x} written, {found:08x} read",
+                            pointer.position
+                        );
+                        error!("{}: row checksum mismatch: {line}", self.schema.name);
+                        if report.examples.len() < 8 {
+                            report.examples.push(line);
+                        }
                     }
                 }
             }
         }
-        report
     }
 
     /// Rows visible now whose bytes have one of `wanted`'s (length, CRC), at
@@ -246,53 +262,64 @@ impl<S: StorageIO> Table<S> {
     /// (`replication::repair`). Reads the whole table; only rows of a wanted
     /// length are hashed.
     pub async fn rows_with_checksums(&self, wanted: &[(u32, u32)], per: usize) -> Vec<Vec<Vec<u8>>> {
-        let mut found: Vec<Vec<Vec<u8>>> = vec![Vec::new(); wanted.len()];
+        let nothing: Vec<Vec<Vec<u8>>> = vec![Vec::new(); wanted.len()];
         let Ok(d) = self.data() else {
-            return found;
+            return nothing;
         };
         let lengths: std::collections::HashSet<u32> = wanted.iter().map(|w| w.0).collect();
         let mut by_key: std::collections::HashMap<(u32, u32), Vec<usize>> = std::collections::HashMap::new();
         for (i, w) in wanted.iter().enumerate() {
             by_key.entry(*w).or_default().push(i);
         }
-        let visibility = self
-            .versions
-            .load_full()
-            .map(|manager| Visibility::for_snapshot(manager.snapshot(FROZEN_TX), manager));
         let _read = d.readers.enter();
-        let Ok(mut iterator) = RowPointerIterator::new(d.io_pointers.clone()).await else {
-            return found;
-        };
-        let mut buffer = Vec::new();
-        let mut seen = 0u64;
-        while let Ok(Some((_, pointer))) = iterator.next_row_pointer_with_offset().await {
-            let visible = match &visibility {
-                Some(v) => v.visible(pointer.deleted, pointer.xmin, pointer.xmax),
-                None => !pointer.deleted,
+        // Over again after a compaction, as `scan_checksums`.
+        let mut turns = GateTurns::start(Some(&self.compaction_gate)).await;
+        'scan: loop {
+            let mut found = nothing.clone();
+            let layout = d.free_space.layout();
+            let visibility = self
+                .versions
+                .load_full()
+                .map(|manager| Visibility::for_snapshot(manager.snapshot(FROZEN_TX), manager));
+            let Ok(mut iterator) = RowPointerIterator::new(d.io_pointers.clone()).await else {
+                return found;
             };
-            if !visible || !lengths.contains(&pointer.length) {
-                continue;
-            }
-            seen += 1;
-            if seen % 1024 == 0 {
-                tokio::task::yield_now().await;
-            }
-            buffer.clear();
-            buffer.resize(pointer.length as usize, 0);
-            let mut at = pointer.position;
-            if d.io_rows.read_data_into_buffer(&mut at, &mut buffer).await.is_err() {
-                continue;
-            }
-            let crc = crate::core::row_checksums::crc(&buffer);
-            if let Some(indexes) = by_key.get(&(pointer.length, crc)) {
-                for &i in indexes {
-                    if found[i].len() < per {
-                        found[i].push(buffer.clone());
+            let mut buffer = Vec::new();
+            let mut seen = 0u64;
+            loop {
+                if turns.next().await && d.free_space.layout() != layout {
+                    continue 'scan;
+                }
+                let Ok(Some((_, pointer))) = iterator.next_row_pointer_with_offset().await else {
+                    return found;
+                };
+                let visible = match &visibility {
+                    Some(v) => v.visible(pointer.deleted, pointer.xmin, pointer.xmax),
+                    None => !pointer.deleted,
+                };
+                if !visible || !lengths.contains(&pointer.length) {
+                    continue;
+                }
+                seen += 1;
+                if seen % 1024 == 0 {
+                    tokio::task::yield_now().await;
+                }
+                buffer.clear();
+                buffer.resize(pointer.length as usize, 0);
+                let mut at = pointer.position;
+                if d.io_rows.read_data_into_buffer(&mut at, &mut buffer).await.is_err() {
+                    continue;
+                }
+                let crc = crate::core::row_checksums::crc(&buffer);
+                if let Some(indexes) = by_key.get(&(pointer.length, crc)) {
+                    for &i in indexes {
+                        if found[i].len() < per {
+                            found[i].push(buffer.clone());
+                        }
                     }
                 }
             }
         }
-        found
     }
 
     /// Writes a peer's copy of a damaged row back over it.

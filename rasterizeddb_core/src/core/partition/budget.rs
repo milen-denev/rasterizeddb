@@ -62,8 +62,13 @@ pub const MAX_OPEN_LIMIT: usize = 1_000_000;
 pub const MIN_OPEN: usize = 16;
 /// Descriptors reserved for everything that is not a partition.
 const RESERVE: u64 = 2048;
-/// Descriptors per open partition.
-pub const PER_PARTITION: u64 = 10;
+/// Descriptors an open partition holds: two files, two handles each. Its
+/// staging files are open only while they hold bytes.
+pub const PER_PARTITION: u64 = 4;
+/// Descriptors the soft limit is raised by for each partition the largest
+/// budget allows: more than one holds, for staging files, spills and
+/// connections. The limit costs nothing until it is used.
+const RAISED_PER_PARTITION: u64 = 10;
 /// Partitions an open closes to make room, at most; the board rounds trim
 /// the rest of an overrun.
 pub const CLOSES_PER_OPEN: usize = 2;
@@ -485,6 +490,8 @@ static COUNTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::
 /// thousand descriptors and 58 ms at fifty thousand (review B of P5b-2b);
 /// 0 where it cannot be read.
 fn count_now() -> u64 {
+    // Before the listing: a file opened during it is asked about again.
+    FILES_AT_COUNT.store(crate::core::storage_providers::handles::open_files(), Ordering::Relaxed);
     #[cfg(test)]
     {
         LISTINGS.fetch_add(1, Ordering::Relaxed);
@@ -554,7 +561,7 @@ pub fn descriptors_in_use() -> u64 {
 /// thread. A scheduler's board round calls it, off every statement's path;
 /// a caller meanwhile reads the previous count.
 pub(crate) async fn refresh_descriptors() {
-    if claim_due() {
+    if worth_counting() && claim_due() {
         recount().await;
     }
 }
@@ -572,6 +579,47 @@ async fn recount() -> bool {
         store_count(n);
     }
     true
+}
+
+/// Catalogues opening now ([`opening`]).
+static OPENING: AtomicUsize = AtomicUsize::new(0);
+/// The table files open when the descriptors were last counted.
+static FILES_AT_COUNT: AtomicU64 = AtomicU64::new(0);
+/// While a catalogue opens, the count waits for this many more table files:
+/// half the reserve that stands for what the last count did not see, so the
+/// other half is left for what opens until the new count has landed, and for
+/// the logs and files that are not counted as tables'.
+const RECOUNT_FILES: u64 = RESERVE / 2;
+
+/// Held while a catalogue opens its databases. A server that opens thousands
+/// of tables listed its descriptors every second meanwhile, each listing
+/// longer than the last; while this is held it does so once per
+/// [`RECOUNT_FILES`] files, and once when the last one is dropped.
+pub(crate) fn opening() -> Opening {
+    OPENING.fetch_add(1, Ordering::AcqRel);
+    Opening(())
+}
+
+pub(crate) struct Opening(());
+
+impl Drop for Opening {
+    fn drop(&mut self) {
+        if OPENING.fetch_sub(1, Ordering::AcqRel) == 1 && RAISE_AS_TABLES_OPEN.load(Ordering::Relaxed) {
+            *COUNTED_AT.lock() = None;
+            note_plain_open();
+        }
+    }
+}
+
+/// Whether a due recount is made now: always, except on a server whose
+/// catalogue is opening and has not opened many files since the last.
+fn worth_counting() -> bool {
+    let opening = OPENING.load(Ordering::Acquire) > 0 && RAISE_AS_TABLES_OPEN.load(Ordering::Relaxed);
+    enough_opened(opening, FILES_AT_COUNT.load(Ordering::Relaxed), crate::core::storage_providers::handles::open_files())
+}
+
+fn enough_opened(opening: bool, at_count: u64, now: u64) -> bool {
+    !opening || now.abs_diff(at_count) >= RECOUNT_FILES
 }
 
 /// Clears [`COUNTING`] when the refresh that set it ends, by any path.
@@ -631,7 +679,7 @@ static RAISE_AS_TABLES_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::
 pub(crate) fn note_plain_open() {
     // No runtime, no refresh: nothing is claimed that would not follow.
     let rt = tokio::runtime::Handle::try_current().ok();
-    let Some(rt) = rt.filter(|_| claim_due()) else {
+    let Some(rt) = rt.filter(|_| worth_counting() && claim_due()) else {
         if RAISE_AS_TABLES_OPEN.load(Ordering::Relaxed) {
             raise_to_target();
         }
@@ -718,7 +766,7 @@ pub fn target_under(soft: u64, hard: u64, plain: u64, max_open: usize) -> Option
 /// The descriptors `max_open` open partitions need over the reserve, with no
 /// plain table open: what a start raises the soft limit toward.
 pub fn descriptors_for(max_open: usize) -> u64 {
-    RESERVE + max_open as u64 * PER_PARTITION
+    RESERVE + max_open as u64 * RAISED_PER_PARTITION
 }
 
 /// The hard `RLIMIT_NOFILE`, the most the soft limit can be raised to; `None`
@@ -773,13 +821,30 @@ pub fn raise_descriptor_limit() -> (u64, u64, usize) {
 mod tests {
     use super::*;
 
+    /// While a server's catalogue opens, a recount waits for the files the
+    /// reserve covers; at any other time a due one is made.
+    #[test]
+    fn a_count_while_a_catalogue_opens_waits_for_files() {
+        assert!(enough_opened(false, 100, 100));
+        assert!(!enough_opened(true, 100, 100));
+        assert!(!enough_opened(true, 100, 99 + RECOUNT_FILES));
+        assert!(enough_opened(true, 100, 100 + RECOUNT_FILES));
+        assert!(enough_opened(true, 100 + RECOUNT_FILES, 100), "files closed count as well");
+        // Held by one catalogue and another: the last to go ends it.
+        let (one, two) = (opening(), opening());
+        assert!(OPENING.load(Ordering::Acquire) >= 2);
+        drop(one);
+        assert!(OPENING.load(Ordering::Acquire) >= 1);
+        drop(two);
+    }
+
     /// A stock systemd unit (soft 1,024) under a high hard limit is raised to
     /// what the largest budget needs; a soft limit already there, or a hard
     /// limit at it, is left alone; a hard limit below the target caps it.
     #[test]
     fn the_descriptor_target_reaches_the_largest_budget_within_the_hard_limit() {
         let max = DEFAULT_MAX_OPEN;
-        let wanted = RESERVE + max as u64 * PER_PARTITION;
+        let wanted = RESERVE + max as u64 * RAISED_PER_PARTITION;
         assert_eq!(target_under(1024, 524_288, 0, max), Some(wanted));
         assert_eq!(target_under(1024, 4096, 0, max), Some(4096));
         assert_eq!(target_under(wanted, 524_288, 0, max), None);
@@ -799,7 +864,8 @@ mod tests {
         assert_eq!(target_under(1024, 524_288, 0, max), Some(RESERVE + 51_200));
         // The hard limit caps the target, and the budget follows the cap.
         assert_eq!(target_under(1024, 40_000, 0, max), Some(40_000));
-        assert_eq!(limit_under(40_000, 0, max), ((40_000 - RESERVE) / PER_PARTITION) as usize);
+        assert_eq!(limit_under(40_000, 0, max), max);
+        assert_eq!(limit_under(20_000, 0, max), ((20_000 - RESERVE) / PER_PARTITION) as usize);
         assert_eq!(limit_under(524_288, 0, max), max);
         assert_eq!(limit_under(524_288, 0, DEFAULT_MAX_OPEN), DEFAULT_MAX_OPEN);
         // A ceiling under the floor is the floor.
@@ -906,12 +972,12 @@ mod tests {
     /// off the partitions' share, within the floor and the ceiling.
     #[test]
     fn open_plain_tables_shrink_the_derived_budget() {
-        assert_eq!(limit_for(20_000, 0), ((20_000 - RESERVE) / PER_PARTITION) as usize);
+        assert_eq!(limit_for(10_000, 0), ((10_000 - RESERVE) / PER_PARTITION) as usize);
         assert_eq!(limit_for(20_000, 12_000), ((20_000 - RESERVE - 12_000) / PER_PARTITION) as usize);
         assert_eq!(limit_under(524_288, 60_000, DEFAULT_MAX_OPEN), DEFAULT_MAX_OPEN);
         assert_eq!(limit_for(2_256, 400), MIN_OPEN);
         // Review B's case: 500 indexed tables (60 descriptors each) under a
-        // soft limit of 43,008 leave room for about 1,100 partitions, not
+        // soft limit of 43,008 leave room for about 2,700 partitions, not
         // the 4,096 the old charge of 25 a table claimed.
         assert_eq!(limit_for(43_008, 500 * 60), ((43_008 - RESERVE - 500 * 60) / PER_PARTITION) as usize);
     }

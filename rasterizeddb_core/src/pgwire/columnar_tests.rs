@@ -75,7 +75,35 @@ async fn failed(db: &Arc<Database>, s: &mut Session, sql: &str) -> String {
     send(db, s, sql).await.expect_err(sql)
 }
 
-async fn one(db: &Arc<Database>, s: &mut Session, sql: &str) -> String {
+/// Long texts an expression makes are charged as they are made: those only
+/// measured pass a budget a part at a time, and those kept go to files or are
+/// refused, with the session going on.
+#[tokio::test(flavor = "multi_thread")]
+async fn long_texts_are_made_in_parts_and_charged() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE few (id BIGINT NOT NULL, pad TEXT NOT NULL) USING columnar").await;
+    let values: Vec<String> = (0..1000).map(|i| format!("({i}, 'x')")).collect();
+    ok(&db, &mut s, &format!("INSERT INTO few (id, pad) VALUES {}", values.join(", "))).await;
+    ok(&db, &mut s, "SET statement_memory = '64MB'").await;
+    // 300 MB in all.
+    assert_eq!(one(&db, &mut s, "SELECT sum(length(repeat(pad, 300000))) FROM few").await, "300000000");
+    // 100 MB, of which the longest so far is kept.
+    assert_eq!(one(&db, &mut s, "SELECT length(max(repeat(pad, 100000) || id::text)) FROM few").await, "100003");
+    // An answer of 300 MB is written to a file and sent from there.
+    assert_eq!(send(&db, &mut s, "SELECT id, repeat(pad, 300000) FROM few").await, Ok(1000));
+    // What sorts or groups by them holds them.
+    for sql in [
+        "SELECT id FROM few ORDER BY repeat(pad, 300000) || id::text",
+        "SELECT count(*) FROM (SELECT repeat(pad, 300000) || id::text AS p FROM few GROUP BY 1) q",
+    ] {
+        let err = failed(&db, &mut s, sql).await;
+        assert!(err.contains("53200"), "{sql}: {err}");
+    }
+    assert_eq!(one(&db, &mut s, "SELECT count(*) FROM few").await, "1000");
+}
+
+pub(super) async fn one(db: &Arc<Database>, s: &mut Session, sql: &str) -> String {
     pg_rows(db, s, sql).await[0][0].clone().unwrap_or_default()
 }
 
@@ -137,25 +165,35 @@ async fn columnar_and_column_only_tables_answer_as_a_row_table() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_column_only_table_refuses_what_changes_a_row() {
+async fn a_column_only_table_refuses_what_finds_a_row_by_its_place() {
     let db = crate::replication::test_support::in_memory_database().await;
     let mut s = session(&db);
     fill(&db, &mut s, "rr", 6_000, 3).await;
     copy_of(&db, &mut s, "ro", "rr", "column_only").await;
     for sql in [
-        "UPDATE ro SET qty = 1 WHERE id = 5",
-        "DELETE FROM ro WHERE id = 5 RETURNING id",
         "CREATE INDEX ro_k ON ro (k)",
-        "ALTER TABLE ro ADD COLUMN z INT NOT NULL DEFAULT 4",
-        "ALTER TABLE ro ADD COLUMN z INT DEFAULT 4",
-        "ALTER TABLE ro ADD COLUMN z JSONB",
-        "ALTER TABLE ro DROP COLUMN note",
-        "CREATE TABLE ro_bad (id BIGINT PRIMARY KEY) USING column_only",
-        "CREATE TABLE ro_bad (id BIGINT UNIQUE) USING column_only",
+        "CREATE UNIQUE INDEX ro_u ON ro (id) WHERE id > 5",
     ] {
         let e = failed(&db, &mut s, sql).await;
         assert!(e.contains("0A000") || e.contains("not supported"), "{sql}: {e}");
     }
+    assert_eq!(one(&db, &mut s, "SELECT count(*) FROM ro").await, "6000");
+    // A key is found by its values, one that a foreign key names too.
+    ok(&db, &mut s, "CREATE TABLE ro_up (id BIGINT PRIMARY KEY, up BIGINT REFERENCES ro_up (id)) USING column_only").await;
+    ok(&db, &mut s, "INSERT INTO ro_up VALUES (1, NULL), (2, 1)").await;
+    for (sql, code) in [("INSERT INTO ro_up VALUES (3, 9)", "23503"), ("DELETE FROM ro_up WHERE id = 1", "23503"), ("INSERT INTO ro_up VALUES (2, 1)", "23505")] {
+        let e = failed(&db, &mut s, sql).await;
+        assert!(e.contains(code), "{sql}: {e}");
+    }
+    // Without a key no row is in conflict with another, as in PostgreSQL.
+    let again = "INSERT INTO ro SELECT * FROM rr WHERE id = 5 ON CONFLICT DO NOTHING";
+    ok(&db, &mut s, "BEGIN").await;
+    ok(&db, &mut s, again).await;
+    ok(&db, &mut s, again).await;
+    assert_eq!(one(&db, &mut s, "SELECT count(*) FROM ro WHERE id = 5").await, "3");
+    ok(&db, &mut s, "ROLLBACK").await;
+    let e = failed(&db, &mut s, "INSERT INTO ro SELECT * FROM rr WHERE id = 5 ON CONFLICT (id) DO NOTHING").await;
+    assert!(e.contains("42P10"), "{e}");
     assert_eq!(one(&db, &mut s, "SELECT count(*) FROM ro").await, "6000");
     // A load undone leaves nothing.
     ok(&db, &mut s, "BEGIN").await;
@@ -219,14 +257,23 @@ async fn set_access_method_column_only_keeps_every_row() {
         assert_eq!(one(&db, &mut s, &format!("SELECT a.amname FROM pg_class c JOIN pg_am a ON a.oid = c.relam WHERE c.relname = '{t}'")).await, "column_only");
     }
     alike(&db, &mut s, "sr", &["sh", "sc"], QUERIES).await;
-    let e = failed(&db, &mut s, "UPDATE sh SET qty = 0").await;
+    let e = failed(&db, &mut s, "CREATE INDEX sh_k ON sh (k)").await;
     assert!(e.contains("0A000"), "{e}");
-    // A table with a key keeps its access method.
+    let sql = |t: &str| format!("UPDATE {t} SET qty = qty + 1, note = NULL, price = price / 2 WHERE grp = 4 AND id % 3 = 0");
+    let want = tag(&db, &mut s, &sql("sr")).await.unwrap();
+    for t in ["sh", "sc"] {
+        assert_eq!(tag(&db, &mut s, &sql(t)).await.as_ref(), Ok(&want), "{t}");
+    }
+    alike(&db, &mut s, "sr", &["sh", "sc"], &QUERIES[..8]).await;
+    // A table with a key keeps the key.
     ok(&db, &mut s, "CREATE TABLE sk (id BIGINT PRIMARY KEY, v INT)").await;
-    let e = failed(&db, &mut s, "ALTER TABLE sk SET ACCESS METHOD column_only").await;
-    assert!(e.contains("0A000"), "{e}");
-    ok(&db, &mut s, "INSERT INTO sk VALUES (1, 1)").await;
-    ok(&db, &mut s, "UPDATE sk SET v = 2 WHERE id = 1").await;
+    ok(&db, &mut s, "INSERT INTO sk VALUES (1, 1), (2, 2)").await;
+    ok(&db, &mut s, "ALTER TABLE sk SET ACCESS METHOD column_only").await;
+    assert_eq!(one(&db, &mut s, &AM.replace("{t}", "sk")).await, "column_only");
+    let e = failed(&db, &mut s, "INSERT INTO sk VALUES (1, 3)").await;
+    assert!(e.contains("23505"), "{e}");
+    ok(&db, &mut s, "UPDATE sk SET v = 5 WHERE id = 1").await;
+    assert_eq!(one(&db, &mut s, "SELECT string_agg(id || ':' || v, ',' ORDER BY id) FROM sk").await, "1:5,2:2");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -299,7 +346,14 @@ async fn a_column_only_table_takes_a_nullable_column() {
         ok(&db, &mut s, &format!("ALTER TABLE {t} ADD COLUMN w TEXT")).await;
     }
     assert_eq!(one(&db, &mut s, &AM.replace("{t}", "ao")).await, "column_only");
-    assert!(failed(&db, &mut s, "UPDATE ao SET z = 1 WHERE id = 5").await.contains("not supported"));
+    // A key that is added holds the rows there are, and goes again.
+    ok(&db, &mut s, "ALTER TABLE ao ADD CONSTRAINT ao_u UNIQUE (id)").await;
+    let e = failed(&db, &mut s, &format!("INSERT INTO ao (id, k, grp, price, qty, d, flag, name, note, f) VALUES {}", row(9_500, 3))).await;
+    assert!(e.contains("23505"), "{e}");
+    ok(&db, &mut s, "ALTER TABLE ao DROP CONSTRAINT ao_u").await;
+    for t in ["ar", "ao"] {
+        ok(&db, &mut s, &format!("UPDATE {t} SET z = 1 WHERE id = 5")).await;
+    }
     alike(&db, &mut s, "ar", &["ao"], &["SELECT count(*), count(z), count(w), sum(id) FROM {t}"]).await;
     for t in ["ar", "ao"] {
         ok(&db, &mut s, &format!("INSERT INTO {t} SELECT id + 100000, k, grp, price, qty, d, flag, name, note, f, id * 2, 'w' || id FROM ar WHERE id BETWEEN 0 AND 3999")).await;
@@ -566,6 +620,7 @@ async fn on_disk(name: &str) -> (tempfile::TempDir, Arc<Database>) {
     (dir, db)
 }
 
+#[cfg(feature = "s3_backup")]
 #[tokio::test(flavor = "multi_thread")]
 async fn column_only_tables_and_partitions_live_on_an_s3_store() {
     let s3 = crate::core::backup::fake_s3::start();
@@ -679,7 +734,7 @@ async fn a_settling_table_moves_the_rows_its_rule_names() {
     assert_eq!(one(&db, &mut s, "SELECT count(*) FROM carts").await, "0");
     assert_eq!(one(&db, &mut s, "SELECT count(site) FROM carts_all").await, "299");
     assert!(failed(&db, &mut s, "ALTER SETTLING TABLE carts SETTLE WHEN (nope)").await.contains("SETTLE WHEN"));
-    assert!(failed(&db, &mut s, "CREATE SETTLING TABLE j (id INT, d JSONB) SETTLE WHEN (id > 0)").await.contains("JSON"));
+    assert!(failed(&db, &mut s, "CREATE SETTLING TABLE j (id INT, d JSON) SETTLE WHEN (id > 0)").await.contains("JSON"));
     assert!(failed(&db, &mut s, "SETTLE TABLE plain").await.contains("not a settling table"));
     assert_eq!(one(&db, &mut s, "SELECT count(*) FROM pg_class WHERE relname IN ('j', 'j_settled', 'j_all')").await, "0");
     ok(&db, &mut s, "DROP SETTLING TABLE carts").await;
@@ -799,8 +854,8 @@ async fn replicating(node_id: u64, bound: (std::net::TcpListener, u16), peer: (&
 }
 
 /// On a replicating node a file's rows are sent on as the statements that
-/// write them, and a drain as the one that deletes them: the other node
-/// ends with the same rows.
+/// write them: the other node ends with the same rows. A drain is refused
+/// for a table with no key, by which the peers would find the rows that went.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_file_reaches_a_replica() {
     use crate::replication::test_support::listener;
@@ -817,10 +872,10 @@ async fn a_file_reaches_a_replica() {
     ok(&first, &mut s, &format!("CREATE TABLE ph ({COLUMNS}, tenant BIGINT)")).await;
     ok(&first, &mut s, "IMPORT CRDB INTO pi FROM pp").await;
     ok(&first, &mut s, "IMPORT CRDB INTO ph FROM pp SET (tenant = 4)").await;
-    ok(&first, &mut s, "EXPORT CRDB FROM po INTO pq DRAIN").await;
+    assert!(failed(&first, &mut s, "EXPORT CRDB FROM po INTO pq DRAIN").await.contains("0A000"));
     ok(&first, &mut s, "CREATE TABLE pdone (id BIGINT PRIMARY KEY)").await;
     alike(&first, &mut s, "pr", &["pi", "ph"], QUERIES).await;
-    assert_eq!(one(&first, &mut s, "SELECT count(*) FROM po").await, "0");
+    assert_eq!(one(&first, &mut s, "SELECT count(*) FROM po").await, "6000");
     // The last statement of the first node has arrived: so has all before it.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     while send(&second, &mut t, "SELECT count(*) FROM pdone").await.is_err() {
@@ -828,7 +883,7 @@ async fn a_file_reaches_a_replica() {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
     alike(&second, &mut t, "pr", &["pi", "ph"], QUERIES).await;
-    assert_eq!(one(&second, &mut t, "SELECT count(*) FROM po").await, "0");
+    assert_eq!(one(&second, &mut t, "SELECT count(*) FROM po").await, "6000");
     assert_eq!(pg_rows(&second, &mut t, "SELECT count(*), min(tenant), max(tenant) FROM ph").await[0], ["6000", "4", "4"].map(|v| Some(v.to_string())));
     assert_eq!(one(&second, &mut t, "SELECT count(*) FROM pg_class WHERE relname LIKE 'crdb_stage_%'").await, "0");
 }
@@ -966,10 +1021,11 @@ async fn a_column_only_table_is_changed_back() {
             one(&db, &mut s, "SELECT qty + 1 FROM br WHERE id = 5").await
         );
     }
-    // A block refuses it, and the table is the column-only one it was.
+    // A block takes it back, and the table is the column-only one it was.
     ok(&db, &mut s, "ALTER TABLE br DROP COLUMN later").await;
     ok(&db, &mut s, "BEGIN").await;
-    assert!(failed(&db, &mut s, "ALTER TABLE bb SET ACCESS METHOD heap").await.contains("25001"));
+    ok(&db, &mut s, "ALTER TABLE bb SET ACCESS METHOD heap").await;
+    alike(&db, &mut s, "br", &["bb"], QUERIES).await;
     ok(&db, &mut s, "ROLLBACK").await;
     assert_eq!(one(&db, &mut s, "SELECT amname FROM pg_class c JOIN pg_am a ON a.oid = c.relam WHERE relname = 'bb'").await, "column_only");
     alike(&db, &mut s, "br", &["bb"], QUERIES).await;
@@ -1013,14 +1069,14 @@ async fn a_rolled_back_alter_keeps_a_column_only_tables_rows() {
 /// `ErrorResponse`; the load reports its rows.
 #[tokio::test]
 async fn a_load_whose_commit_fails_is_reported_failed() {
-    let (_dir, db) = on_disk("colcommit").await;
+    let (dir, db) = on_disk("colcommit").await;
     let mut s = session(&db);
     ok(&db, &mut s, "CREATE TABLE lc (id BIGINT NOT NULL, n INT) USING column_only").await;
     ok(&db, &mut s, "INSERT INTO lc VALUES (1, 1)").await;
-    crate::core::wal::test_hooks::FAIL_LOG_SYNC.with(|f| f.set(Some(5)));
+    crate::core::wal::test_hooks::fail_log_sync(dir.path(), 5);
     let answer = send(&db, &mut s, "INSERT INTO lc SELECT g, g FROM generate_series(10, 300) g").await;
-    let armed = crate::core::wal::test_hooks::FAIL_LOG_SYNC.with(|f| f.take());
-    assert!(armed.is_none(), "the sync ran on another thread, so nothing was failed");
+    let armed = crate::core::wal::test_hooks::disarm_log_sync();
+    assert!(!armed, "the sync ran on another thread, so nothing was failed");
     let message = answer.expect_err("a load reported its rows over a COMMIT that failed");
     assert!(message.contains("could not commit"), "{message}");
 }
@@ -1035,9 +1091,8 @@ async fn an_analytics_tables_partitions_are_column_only_from_creation() {
     let columns = "ts TIMESTAMPTZ NOT NULL, v BIGINT, k TEXT";
     // What a column-only table cannot keep is refused when the setting is
     // written, not at the first row.
-    let e = failed(&db, &mut s, &format!("CREATE ANALYTICS TABLE bad (id BIGINT, {columns}, PRIMARY KEY (id, ts)) WITH (column_only_after = '0')")).await;
-    assert!(e.contains("column-only"), "{e}");
-    ok(&db, &mut s, &format!("CREATE ANALYTICS TABLE keyed (id BIGINT, {columns}, PRIMARY KEY (id, ts))")).await;
+    ok(&db, &mut s, &format!("CREATE ANALYTICS TABLE keyed (id BIGINT, {columns})")).await;
+    ok(&db, &mut s, "CREATE INDEX keyed_v ON keyed (v)").await;
     let e = failed(&db, &mut s, "ALTER TABLE keyed SET (column_only_after = '0 days')").await;
     assert!(e.contains("column-only"), "{e}");
 
@@ -1064,11 +1119,15 @@ async fn an_analytics_tables_partitions_are_column_only_from_creation() {
     alike(&db, &mut s, "orr", &["oc"], &queries).await;
     let (all, only) = kinds_of(&db, "oc").await;
     assert!(all == only && all >= 4, "{all} partitions of oc, {only} of them column-only");
+    assert_eq!(one(&db, &mut s, "SELECT string_agg(DISTINCT storage, ',') FROM pg_rdb_columnar_partitions WHERE table_name = 'oc'").await, "column_only");
     // The rows were written into row groups by the loads themselves.
     let rows: i64 = one(&db, &mut s, "SELECT sum(rows_in_columns) FROM pg_rdb_columnar_partitions WHERE table_name = 'oc'").await.parse().unwrap();
     assert!(rows >= 120_000, "{rows} rows in row groups");
-    // No row is changed in place.
-    failed(&db, &mut s, "UPDATE oc SET v = 0 WHERE v = 5").await;
+    failed(&db, &mut s, "CREATE INDEX oc_v ON oc (v)").await;
+    for t in ["oc", "orr"] {
+        ok(&db, &mut s, &format!("UPDATE {t} SET v = 0 WHERE v = 5")).await;
+    }
+    alike(&db, &mut s, "orr", &["oc"], &queries).await;
 
     // Written later: the partitions there are change kind at the next pass.
     ok(&db, &mut s, &format!("CREATE ANALYTICS TABLE ol ({columns}) WITH (partition_interval = '1 month')")).await;
@@ -1077,6 +1136,7 @@ async fn an_analytics_tables_partitions_are_column_only_from_creation() {
     super::declared_partition_statements::analytics::pass_now(&db).await;
     ok(&db, &mut s, &load("ol", 200_000, 200_500)).await;
     ok(&db, &mut s, "INSERT INTO ol VALUES ('2026-01-06 00:00:00+00', -1, 'late')").await;
+    ok(&db, &mut s, "UPDATE ol SET v = 0 WHERE v = 5").await;
     alike(&db, &mut s, "orr", &["ol"], &queries).await;
     let (all, only) = kinds_of(&db, "ol").await;
     assert!(all == only && all >= 4, "{all} partitions of ol, {only} of them column-only");
@@ -1146,8 +1206,8 @@ async fn the_data_platform_reads_of_a_column_only_table_answer_as_a_row_table() 
     // executor.
     let answered = crate::core::columnar::exec::ANSWERED.load(std::sync::atomic::Ordering::Relaxed) - before;
     assert!(answered >= queries.len() as u64, "{answered} of {} answered by the columnar engine", queries.len());
-    // A row of a row comparison that is no comparison stays refused.
-    failed(&db, &mut s, "SELECT (ts, event_id) FROM se").await;
+    // A row of a row comparison that is no comparison is a value.
+    alike(&db, &mut s, "sr", &["se"], &["SELECT (ts, event_id) FROM {t} ORDER BY ts", "SELECT (event_count, message, net_src_ip) FROM {t} WHERE event_count = 3 ORDER BY ts LIMIT 5"]).await;
 }
 
 
@@ -1402,8 +1462,9 @@ async fn a_with_item_named_like_its_own_table_reads_the_table() {
 }
 
 /// What the columnar engine does not run on a column-only table is run by
-/// the row executor over a copy of the columns it reads: the row table's
-/// answers and errors, and over the row limit the refusal.
+/// the row executor over a copy of the columns it reads, or, where the table
+/// has more rows than are copied, over the table itself: the row table's
+/// answers and errors.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_statement_the_engine_declines_on_a_column_only_table_runs_over_a_copy() {
     let db = crate::replication::test_support::in_memory_database().await;
@@ -1457,11 +1518,11 @@ async fn a_statement_the_engine_declines_on_a_column_only_table_runs_over_a_copy
     // PostgreSQL's own error, not the engine's refusal.
     let e = failed(&db, &mut s, "SELECT count(*) FROM fc WHERE message = 5").await;
     assert!(!e.contains("column-only"), "{e}");
-    // Over the limit: refused, saying why.
-    crate::core::columnar::exec::fallback::set_most_rows(100);
-    let e = failed(&db, &mut s, "SELECT x.name, (SELECT count(*) FROM fc g WHERE g.tenant_id = x.tenant_id) FROM ften x").await;
-    assert!(e.contains("RDB_COLUMN_ONLY_FALLBACK_ROWS"), "{e}");
-    crate::core::columnar::exec::fallback::set_most_rows(5_000_000);
+    // Too large to be copied: scanned.
+    crate::core::columnar::exec::fallback::scanned_for_tests().lock().unwrap().insert("fc".into());
+    alike(&db, &mut s, "fr", &["fc"], &own).await;
+    alike(&db, &mut s, "fr", &["fc"], &queries).await;
+    crate::core::columnar::exec::fallback::scanned_for_tests().lock().unwrap().remove("fc");
     assert!(crate::core::columnar::exec::DECLINED.load(std::sync::atomic::Ordering::Relaxed) > before);
 }
 
@@ -1724,8 +1785,8 @@ async fn an_interval_between_timestamps_is_computed_by_the_engine() {
     let columns = "ts TIMESTAMPTZ NOT NULL, tenant_id TEXT NOT NULL, n INT, d DATE";
     ok(&db, &mut s, &format!("CREATE ANALYTICS TABLE ivc ({columns}) WITH (partition_interval = '1 month', partition_by = 'tenant_id', partitions = 2, row_group_size = 1024, column_only_after = '0')")).await;
     ok(&db, &mut s, &format!("CREATE TABLE ivr ({columns})")).await;
-    ok(&db, &mut s, &format!("CREATE TABLE ivo ({columns}) USING column_only")).await;
-    for t in ["ivc", "ivr", "ivo"] {
+    ok(&db, &mut s, &format!("CREATE TABLE ivo_alone ({columns}) USING column_only")).await;
+    for t in ["ivc", "ivr", "ivo_alone"] {
         ok(&db, &mut s, &format!(
             "INSERT INTO {t} SELECT TIMESTAMPTZ '2026-12-12 00:00:00+00' + (i * 613 || ' seconds')::interval + (i % 9 || ' microseconds')::interval, \
              't' || (i % 2), i, DATE '2026-12-01' + (i % 40) FROM generate_series(1, 3000) i")).await;
@@ -1743,8 +1804,8 @@ async fn an_interval_between_timestamps_is_computed_by_the_engine() {
         "SELECT count(*) FROM {t} WHERE ts - TIMESTAMPTZ '2026-12-12 00:00:00+00' < (SELECT max(ts) - min(ts) FROM {t} WHERE n < 200)",
     ];
     // Of ivo, the engine answers or the statement fails.
-    crate::core::columnar::exec::fallback::refused_for_tests().lock().unwrap().insert("ivo".into());
-    alike(&db, &mut s, "ivr", &["ivc", "ivo"], &queries).await;
+    crate::core::columnar::exec::fallback::refused_for_tests().lock().unwrap().insert("ivo_alone".into());
+    alike(&db, &mut s, "ivr", &["ivc", "ivo_alone"], &queries).await;
     // (The row executor's HAVING compares aggregates themselves, not
     // expressions of them.)
     let having = "SELECT count(*) FROM (SELECT tenant_id FROM ivc GROUP BY 1 \
@@ -1755,7 +1816,7 @@ async fn an_interval_between_timestamps_is_computed_by_the_engine() {
     // A sum of intervals adds days and times apart: left to the row executor.
     let sum = "SELECT tenant_id, sum(ts - TIMESTAMPTZ '2026-12-12 00:00:00+00') FROM {t} GROUP BY 1 ORDER BY 1";
     alike(&db, &mut s, "ivr", &["ivc"], &[sum]).await;
-    let e = failed(&db, &mut s, &sum.replace("{t}", "ivo")).await;
+    let e = failed(&db, &mut s, &sum.replace("{t}", "ivo_alone")).await;
     assert!(e.contains("does not run it"), "{e}");
 }
 
@@ -1767,8 +1828,8 @@ async fn a_digest_is_computed_by_the_engine() {
     let mut s = session(&db);
     let columns = "tenant_id TEXT NOT NULL, n INT, message TEXT";
     ok(&db, &mut s, &format!("CREATE TABLE dgr ({columns})")).await;
-    ok(&db, &mut s, &format!("CREATE TABLE dgo ({columns}) USING column_only")).await;
-    for t in ["dgr", "dgo"] {
+    ok(&db, &mut s, &format!("CREATE TABLE dgo_alone ({columns}) USING column_only")).await;
+    for t in ["dgr", "dgo_alone"] {
         ok(&db, &mut s, &format!(
             "INSERT INTO {t} SELECT 't' || (i % 3), i, CASE WHEN i % 7 = 0 THEN NULL ELSE 'Alert ' || i || CASE WHEN i % 4 = 0 THEN ' \\\\x41' ELSE ' ok' END END \
              FROM generate_series(1, 600) i")).await;
@@ -1785,10 +1846,10 @@ async fn a_digest_is_computed_by_the_engine() {
         "SELECT json_build_object('o', json_build_object('k', n), 'a', json_build_array(n, n * 2)) FROM {t} WHERE n < 3 ORDER BY n",
         "SELECT json_build_object('half', round(n / 2.0, 2), 'p', n * 1.50, 'h', sha256(tenant_id::bytea)) FROM {t} WHERE n < 4 ORDER BY n",
     ];
-    crate::core::columnar::exec::fallback::refused_for_tests().lock().unwrap().insert("dgo".into());
-    alike(&db, &mut s, "dgr", &["dgo"], &queries).await;
+    crate::core::columnar::exec::fallback::refused_for_tests().lock().unwrap().insert("dgo_alone".into());
+    alike(&db, &mut s, "dgr", &["dgo_alone"], &queries).await;
     // Text that is no bytea: PostgreSQL's error.
-    let e = failed(&db, &mut s, "SELECT count(*) FROM dgo WHERE ('\\q' || message)::bytea IS NOT NULL").await;
+    let e = failed(&db, &mut s, "SELECT count(*) FROM dgo_alone WHERE ('\\q' || message)::bytea IS NOT NULL").await;
     assert!(e.contains("22P02") && e.contains("bytea"), "{e}");
 }
 
@@ -1828,7 +1889,7 @@ async fn sorts_and_windows_past_the_room_answer_as_a_row_table() {
     let mut s = session(&db);
     fill(&db, &mut s, "sr", 8_000, 3).await;
     copy_of(&db, &mut s, "sc", "sr", "columnar").await;
-    copy_of(&db, &mut s, "so", "sr", "column_only").await;
+    copy_of(&db, &mut s, "so_alone", "sr", "column_only").await;
     let queries = [
         "SELECT id FROM {t} ORDER BY price DESC, note, id",
         "SELECT id, left(note, 6), right(name, 2) FROM {t} ORDER BY note NULLS FIRST, id DESC",
@@ -1837,15 +1898,15 @@ async fn sorts_and_windows_past_the_room_answer_as_a_row_table() {
         "SELECT id, grp, row_number() OVER (PARTITION BY grp ORDER BY id), sum(qty) OVER (PARTITION BY grp ORDER BY id) FROM {t} ORDER BY id",
         "SELECT id, rank() OVER (PARTITION BY flag, grp % 4 ORDER BY price DESC), lag(price) OVER (PARTITION BY flag, grp % 4 ORDER BY price DESC, id) FROM {t} ORDER BY id",
     ];
-    for t in ["sc", "so"] {
+    for t in ["sc", "so_alone"] {
         crate::core::columnar::exec::room::forced_for_tests().lock().unwrap().insert(t.to_string());
     }
     // A column-only table's statement the engine declined would fail.
-    crate::core::columnar::exec::fallback::refused_for_tests().lock().unwrap().insert("so".to_string());
+    crate::core::columnar::exec::fallback::refused_for_tests().lock().unwrap().insert("so_alone".to_string());
     for q in queries {
         let want: Rows = pg_rows(&db, &mut s, &q.replace("{t}", "sr")).await;
         assert_eq!(want.len() > 1000, true, "{q}");
-        for t in ["sc", "so"] {
+        for t in ["sc", "so_alone"] {
             let before = crate::core::columnar::exec::room::SPILLED.load(std::sync::atomic::Ordering::Relaxed);
             let got = pg_rows(&db, &mut s, &q.replace("{t}", t)).await;
             assert_eq!(got, want, "{t}: {q}");
@@ -1856,7 +1917,7 @@ async fn sorts_and_windows_past_the_room_answer_as_a_row_table() {
 }
 
 /// Runs `sql` and gives its CommandComplete tag, or the error.
-async fn tag(db: &Arc<Database>, s: &mut Session, sql: &str) -> Result<String, String> {
+pub(super) async fn tag(db: &Arc<Database>, s: &mut Session, sql: &str) -> Result<String, String> {
     use tokio::io::AsyncReadExt;
     Box::pin(execute_recorded(db, &mut s.state, &mut s.server, sql, &[], false, None)).await.unwrap();
     loop {
@@ -1914,7 +1975,11 @@ async fn a_delete_with_a_condition_takes_its_rows_out_of_a_column_only_table() {
     let want = tag(&db, &mut s, "DELETE FROM dr AS x WHERE x.grp = 5 AND x.note IS NOT NULL").await.unwrap();
     assert_eq!(tag(&db, &mut s, "DELETE FROM do_ x WHERE x.grp = 5 AND x.note IS NOT NULL").await.unwrap(), want);
     alike(&db, &mut s, "dr", &["do_"], &QUERIES[..8]).await;
-    assert!(failed(&db, &mut s, "DELETE FROM do_ WHERE id = 5 RETURNING id").await.contains("not supported"));
+    let some = "WHERE id % 500 = 5 RETURNING id, k, price, name, note, flag, d";
+    let (mut want, mut got) = (pg_rows(&db, &mut s, &format!("DELETE FROM dr {some}")).await, pg_rows(&db, &mut s, &format!("DELETE FROM do_ {some}")).await);
+    (want.sort(), got.sort());
+    assert!(!want.is_empty() && want == got, "{want:?} {got:?}");
+    alike(&db, &mut s, "dr", &["do_"], &QUERIES[..8]).await;
 
     let columns = "ts TIMESTAMPTZ NOT NULL, tenant_id UUID NOT NULL, class_uid INT, n INT";
     ok(&db, &mut s, &format!("CREATE ANALYTICS TABLE eb ({columns}) WITH (partition_interval = '1 month', column_only_after = '0')")).await;
@@ -2215,28 +2280,27 @@ async fn column_only_after_is_refused_where_no_partition_could_become_one() {
     let db = crate::replication::test_support::in_memory_database().await;
     let mut s = session(&db);
     let columns = "id BIGINT NOT NULL, ts TIMESTAMPTZ NOT NULL";
-    for (body, with) in [
-        (format!("{columns}, PRIMARY KEY (id, ts)"), "'2 days'"),
-        (format!("{columns}, UNIQUE (id, ts)"), "'2 days'"),
-    ] {
-        let e = failed(&db, &mut s, &format!("CREATE ANALYTICS TABLE bad ({body}) WITH (column_only_after = {with})")).await;
-        assert!(e.contains("0A000") && e.contains("column_only_after"), "{body}: {e}");
-        assert!(!db.has_table("bad"), "{body}");
-    }
     // (A JSON column is no obstacle, but in a shadow table.)
     ok(&db, &mut s, &format!("CREATE ANALYTICS TABLE js ({columns}, j JSONB) WITH (column_only_after = '1 month')")).await;
     ok(&db, &mut s, &format!("CREATE ANALYTICS TABLE kd ({columns}, PRIMARY KEY (id, ts)) WITH (columnar_after = '1 day')")).await;
-    let e = failed(&db, &mut s, "ALTER TABLE kd SET (column_only_after = '2 days')").await;
-    assert!(e.contains("0A000") && e.contains("column_only_after"), "{e}");
+    // A key is none, nor another table that references it, whichever comes
+    // first.
+    let child = "CREATE TABLE kd_child (id BIGINT, ts TIMESTAMPTZ, FOREIGN KEY (id, ts) REFERENCES kd (id, ts))";
+    ok(&db, &mut s, child).await;
+    ok(&db, &mut s, "ALTER TABLE kd SET (column_only_after = '2 days')").await;
+    ok(&db, &mut s, "DROP TABLE kd_child").await;
+    ok(&db, &mut s, child).await;
+    ok(&db, &mut s, "INSERT INTO kd VALUES (1, now())").await;
+    ok(&db, &mut s, "INSERT INTO kd_child SELECT id, ts FROM kd").await;
+    let e = failed(&db, &mut s, "INSERT INTO kd_child SELECT 2, ts FROM kd").await;
+    assert!(e.contains("23503"), "{e}");
     ok(&db, &mut s, "ALTER TABLE kd SET (retention = '1 year')").await;
     ok(&db, &mut s, "ALTER TABLE kd RESET (column_only_after)").await;
     // The other way round: the setting first, then the key, or the index.
     ok(&db, &mut s, &format!("CREATE ANALYTICS TABLE ag ({columns}, v INT) WITH (partition_interval = '1 day', column_only_after = '2 days')")).await;
     ok(&db, &mut s, "INSERT INTO ag VALUES (1, now(), 1)").await;
-    for sql in ["ALTER TABLE ag ADD PRIMARY KEY (id, ts)", "CREATE INDEX agv ON ag (v)"] {
-        let e = failed(&db, &mut s, sql).await;
-        assert!(e.contains("0A000") && e.contains("column_only_after"), "{sql}: {e}");
-    }
+    let e = failed(&db, &mut s, "CREATE INDEX agv ON ag (v)").await;
+    assert!(e.contains("0A000") && e.contains("column_only_after"), "{e}");
     ok(&db, &mut s, "ALTER TABLE ag ADD COLUMN w INT").await;
     ok(&db, &mut s, "ALTER TABLE ag RESET (column_only_after)").await;
     ok(&db, &mut s, "ALTER TABLE ag ADD PRIMARY KEY (id, ts)").await;
@@ -2245,6 +2309,134 @@ async fn column_only_after_is_refused_where_no_partition_could_become_one() {
     let e = failed(&db, &mut s, "CREATE ANALYTICS TABLE nt (ts BIGINT NOT NULL, v INT)").await;
     assert!(e.contains("42P16") && e.contains("USING columnar"), "{e}");
     assert!(!db.has_table("nt"));
+}
+
+/// Joins whose keys repeat on both sides make far more pairs than either side
+/// has rows, and hand them on a lot at a time (`keys::PAIRS`): no row is lost
+/// or made twice where a lot ends, of any kind of join. The tables have
+/// 180,000 and more pairs.
+#[tokio::test(flavor = "multi_thread")]
+async fn joins_with_many_pairs_answer_as_a_row_table() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE pr (id INT NOT NULL, a INT, v TEXT)").await;
+    ok(&db, &mut s, "INSERT INTO pr SELECT g, CASE WHEN g % 50 = 0 THEN NULL ELSE g % 2 END, 'v' || g % 5 FROM generate_series(1, 600) g").await;
+    for (t, using) in [("pc", "columnar"), ("po_alone", "column_only")] {
+        ok(&db, &mut s, &format!("CREATE TABLE {t} (id INT NOT NULL, a INT, v TEXT) USING {using}")).await;
+        ok(&db, &mut s, &format!("INSERT INTO {t} SELECT * FROM pr ORDER BY id")).await;
+    }
+    crate::core::columnar::exec::fallback::refused_for_tests().lock().unwrap().insert("po_alone".into());
+    alike(
+        &db,
+        &mut s,
+        "pr",
+        &["pc", "po_alone"],
+        &[
+            "SELECT count(*), sum(x.id), sum(y.id) FROM {t} x JOIN {t} y ON x.a = y.a",
+            "SELECT count(*), sum(x.id + y.id) FROM {t} x JOIN {t} y ON x.a = y.a AND x.id < y.id",
+            "SELECT count(*), sum(x.id), sum(y.id), count(y.id) FROM {t} x LEFT JOIN {t} y ON x.a = y.a AND x.id < y.id - 100",
+            "SELECT count(*), sum(x.id), sum(y.id), count(x.id), count(y.id) FROM {t} x FULL JOIN (SELECT * FROM {t} WHERE id < 500) y ON x.a = y.a",
+            "SELECT x.v, count(*), sum(y.id) FROM {t} x JOIN {t} y ON x.v = y.v GROUP BY x.v ORDER BY x.v",
+            "SELECT count(*), sum(id) FROM {t} x WHERE EXISTS (SELECT 1 FROM {t} y WHERE y.a = x.a AND y.id > x.id + 400)",
+            "SELECT count(*), sum(id) FROM {t} x WHERE NOT EXISTS (SELECT 1 FROM {t} y WHERE y.a = x.a AND y.id > x.id + 400)",
+            "SELECT count(*), sum(id) FROM {t} x WHERE EXISTS (SELECT 1 FROM {t} y WHERE y.a = x.a AND y.id < 20)",
+            "SELECT count(*) FROM {t} x WHERE a NOT IN (SELECT a FROM {t} y WHERE y.id % 2 = 1 AND y.a IS NOT NULL)",
+            "SELECT count(*), sum(x.id), min(y.id) FROM {t} x, {t} y WHERE x.id < y.id",
+            "SELECT count(*), sum(x.id), min(y.id) FROM {t} x JOIN {t} y ON x.id > y.id + 250",
+            "SELECT count(*), sum(x.id - y.m) FROM {t} x CROSS JOIN (SELECT max(id) AS m FROM {t}) y",
+            "SELECT x.id, y.id FROM {t} x JOIN {t} y ON x.a = y.a AND x.id < y.id ORDER BY 1 DESC, 2 LIMIT 30",
+        ],
+    )
+    .await;
+    // As many as asked for, of many more.
+    for t in ["pc", "po_alone"] {
+        assert_eq!(pg_rows(&db, &mut s, &format!("SELECT x.id FROM {t} x, {t} y LIMIT 7 OFFSET 70000")).await.len(), 7);
+        assert_eq!(pg_rows(&db, &mut s, &format!("SELECT x.id FROM {t} x JOIN {t} y ON x.a = y.a LIMIT 5")).await.len(), 5);
+        assert_eq!(pg_rows(&db, &mut s, &format!("SELECT id FROM {t} LIMIT 10 OFFSET 595")).await.len(), 5);
+    }
+    // Two thousand rows to a key: six million pairs, of which one side is
+    // never whole in memory.
+    ok(&db, &mut s, "CREATE TABLE pm (id INT NOT NULL, a INT) USING column_only").await;
+    ok(&db, &mut s, "INSERT INTO pm SELECT g, g FROM generate_series(1, 6000) g").await;
+    assert_eq!(one(&db, &mut s, "SELECT count(*) FROM pm x JOIN pm y ON x.a % 3 = y.a % 3 AND x.id < y.id").await, "5997000");
+}
+
+/// A window whose frame's start moves takes the rows that leave it out of
+/// what it added up, and answers as a row table does: sums, averages, counts,
+/// the least and the greatest, of whole numbers, decimals of one and of many
+/// scales, and doubles, with NULLs among them.
+#[tokio::test(flavor = "multi_thread")]
+async fn moving_window_frames_answer_as_a_row_table() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    let columns = "id INT NOT NULL, g INT NOT NULL, a INT, p NUMERIC(10,2), n NUMERIC, f DOUBLE PRECISION, t TEXT";
+    ok(&db, &mut s, &format!("CREATE TABLE wr ({columns})")).await;
+    let n = |i: i64| match i % 6 {
+        0 => "NULL".to_string(),
+        1 => format!("{i}"),
+        2 => format!("{i}.5"),
+        3 => format!("-{i}.1250"),
+        4 => format!("{i}.000001"),
+        _ => format!("0.{i}"),
+    };
+    let rows: Vec<String> = (1..=700i64)
+        .map(|i| {
+            let or_null = |k: i64, v: String| if i % k == 0 { "NULL".to_string() } else { v };
+            format!(
+                "({i}, {}, {}, {}, {}, {}, {})",
+                i % 3,
+                or_null(7, format!("{}", (i * 7919) % 1000 - 500)),
+                or_null(11, format!("{}.{:02}", (i * 31) % 97, i % 100)),
+                n(i),
+                or_null(13, format!("{}.1", (i * 17) % 83)),
+                or_null(5, format!("'t{}'", (i * 13) % 41)),
+            )
+        })
+        .collect();
+    ok(&db, &mut s, &format!("INSERT INTO wr VALUES {}", rows.join(", "))).await;
+    for (t, using) in [("wc", "columnar"), ("wo_alone", "column_only")] {
+        ok(&db, &mut s, &format!("CREATE TABLE {t} ({columns}) USING {using}")).await;
+        ok(&db, &mut s, &format!("INSERT INTO {t} SELECT * FROM wr ORDER BY id")).await;
+    }
+    crate::core::columnar::exec::fallback::refused_for_tests().lock().unwrap().insert("wo_alone".into());
+    for frame in [
+        "ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING",
+        "ROWS BETWEEN 5 PRECEDING AND CURRENT ROW",
+        "ROWS BETWEEN 2 PRECEDING AND 3 FOLLOWING",
+        "ROWS BETWEEN 4 FOLLOWING AND 9 FOLLOWING",
+        "ROWS BETWEEN 9 PRECEDING AND 4 PRECEDING",
+        "ROWS BETWEEN 1 FOLLOWING AND UNBOUNDED FOLLOWING",
+    ] {
+        for over in ["ORDER BY id", "PARTITION BY g ORDER BY id"] {
+            let w = format!("OVER ({over} {frame})");
+            let q = format!(
+                "SELECT id, count(*) {w}, count(a) {w}, sum(a) {w}, min(a) {w}, max(a) {w}, sum(p) {w}, max(p) {w}, sum(n) {w}, \
+                 min(n) {w}, sum(f) {w}, avg(f) {w}, min(t) {w}, max(t) {w} FROM {{t}} ORDER BY id"
+            );
+            let avg = format!("SELECT id, avg(a) {w}, avg(p) {w}, avg(n) {w}, first_value(a) {w}, last_value(a) {w} FROM {{t}} ORDER BY id");
+            alike(&db, &mut s, "wr", &["wc", "wo_alone"], &[q.as_str(), avg.as_str()]).await;
+        }
+    }
+}
+
+/// In a block that failed, a query over columnar tables is refused as any
+/// other is, whichever engine would have answered it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_block_answers_no_columnar_query() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    for (t, using) in [("bc", "columnar"), ("bo", "column_only")] {
+        ok(&db, &mut s, &format!("CREATE TABLE {t} (id INT NOT NULL, v INT) USING {using}")).await;
+        ok(&db, &mut s, &format!("INSERT INTO {t} SELECT g, g FROM generate_series(1, 100) g")).await;
+        ok(&db, &mut s, "BEGIN").await;
+        failed(&db, &mut s, "SELECT 1 / 0").await;
+        for q in ["SELECT count(*) FROM {t}", "SELECT * FROM {t} WHERE id = 1", "WITH x AS (SELECT * FROM {t}) SELECT sum(v) FROM x"] {
+            let e = failed(&db, &mut s, &q.replace("{t}", t)).await;
+            assert!(e.contains("current transaction is aborted"), "{t}: {q}: {e}");
+        }
+        ok(&db, &mut s, "ROLLBACK").await;
+        assert_eq!(one(&db, &mut s, &format!("SELECT count(*) FROM {t}")).await, "100");
+    }
 }
 
 /// How many NULLs a column holds is told to who may read the column.

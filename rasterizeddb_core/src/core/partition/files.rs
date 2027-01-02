@@ -292,9 +292,11 @@ pub(crate) fn require_existing(dir: &Path, names: &[String]) -> io::Result<()> {
     Ok(())
 }
 
-/// Too many open files in this process, and in the system.
-pub(crate) const EMFILE: i32 = 24;
-pub(crate) const ENFILE: i32 = 23;
+/// Too many open files in this process, and in the system. Windows counts
+/// its errors otherwise, where 23 and 24 are a bad sector and a bad length:
+/// ERROR_TOO_MANY_OPEN_FILES and ERROR_NO_SYSTEM_RESOURCES.
+pub(crate) const EMFILE: i32 = if cfg!(windows) { 4 } else { 24 };
+pub(crate) const ENFILE: i32 = if cfg!(windows) { 1450 } else { 23 };
 
 /// Test-only: makes [`require_existing`] fail with EMFILE under a directory.
 #[cfg(test)]
@@ -1084,10 +1086,9 @@ impl MapLogFile {
     /// `SWEPT`s are one call (`PinBoard::sweep_all`), a `CREATE`'s three
     /// records one, a compaction's opening records one.
     ///
-    /// Without a log (a directory with `wal_enabled = false`) an in-place
-    /// write lands at once and does not move the provider's length, so the
-    /// records are appended directly, flushed, as before: there is no log
-    /// for a record to be written ahead of.
+    /// Without a log (a directory with `wal_enabled = false`) there is
+    /// nothing for a record to be written ahead of, so the records are
+    /// appended directly, flushed.
     ///
     /// A failure leaves the file as it was, and nothing is aborted here:
     /// `commit_durable` ends a transaction it refuses before attempting the

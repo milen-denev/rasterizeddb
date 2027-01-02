@@ -320,6 +320,11 @@ impl ExpressPlan {
     /// client wrote them, by parameter number. `None` when the lane cannot
     /// answer it for certain: the caller runs the statement.
     pub(crate) fn run(&self, database: &Database, literals: &[&str]) -> Option<Vec<u8>> {
+        // A replica that must first confirm it leads cannot wait here.
+        #[cfg(feature = "sharding_raft")]
+        if !crate::core::shard::raft_apply::read_confirmed() {
+            return Why::Declined.left();
+        }
         let mut bound: SmallVec<[(u32, DbType, SmallVec<[u8; 16]>); 3]> = SmallVec::new();
         for slot in &self.slots {
             let value = key_value_bytes(literals.get(slot.param)?, &slot.db_type)?;

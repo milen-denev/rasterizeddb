@@ -11,9 +11,9 @@
 use std::io;
 use std::sync::Arc;
 
-use crate::core::backup::s3::{Credentials, Endpoint, S3Client, S3Config};
+use crate::core::backup::s3::{Condition, Credentials, Endpoint, S3Client, S3Config};
 
-use super::store::{BoxFuture, KvStore, ObjectInfo};
+use super::store::{BoxFuture, KvStore, ObjectInfo, PutIf};
 
 /// A single PUT above this is split into parts.
 ///
@@ -159,6 +159,20 @@ impl KvStore for S3KvStore {
                 .into_iter()
                 .map(|(key, size)| ObjectInfo { key, size })
                 .collect())
+        })
+    }
+
+    fn get_tagged<'a>(&'a self, key: &'a str) -> BoxFuture<'a, io::Result<Option<(Vec<u8>, String)>>> {
+        Box::pin(async move { self.client.get_object_tagged(key).await })
+    }
+
+    fn put_if<'a>(&'a self, key: &'a str, body: Vec<u8>, condition: PutIf<'a>) -> BoxFuture<'a, io::Result<Option<String>>> {
+        Box::pin(async move {
+            let condition = match condition {
+                PutIf::Absent => Condition::Absent,
+                PutIf::Tag(tag) => Condition::Etag(tag),
+            };
+            self.client.put_object_if(key, &body, condition).await
         })
     }
 

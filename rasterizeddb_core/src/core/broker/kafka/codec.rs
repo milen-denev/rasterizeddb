@@ -420,7 +420,11 @@ fn encode_batch(b: &BatchView<'_>, out: &mut Vec<u8>) {
     let at = out.len();
     let base_ms = b.base_time() / 1000;
     let max_ms = b.max_time() / 1000;
-    let producer = b.producer_id();
+    // A SQL transaction's message id is no producer a Kafka client knows.
+    let producer = match b.producer_id() {
+        id if id & rasterizeddb_mq::batch::TRANSACTION_PRODUCER != 0 => 0,
+        id => id,
+    };
     out.extend_from_slice(&(b.base_offset() as i64).to_be_bytes());
     out.extend_from_slice(&[0; 4]); // batch length, below
     out.extend_from_slice(&0i32.to_be_bytes()); // partition leader epoch

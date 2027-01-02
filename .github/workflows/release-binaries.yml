@@ -67,8 +67,9 @@ jobs:
     runs-on: ${{ matrix.p.runner }}
     # Five release builds with fat LTO (the server and the gateway each
     # instrumented and optimised, plus the training driver) and four
-    # training runs.
-    timeout-minutes: 300
+    # training runs. The enterprise builds on Windows passed five hours with
+    # 1.3.0; six is the most a GitHub-hosted runner allows.
+    timeout-minutes: 360
     strategy:
       fail-fast: false
       matrix:
@@ -79,9 +80,8 @@ jobs:
         #               (rasterizeddb_gateway_enterprise), under
         #               LICENSE-POLYFORM-SB
         # Each with every feature that belongs in a release: the defaults
-        # plus sharding_raft and sharding_2pc. Never enable_long_row (a
-        # different on-disk row pointer: existing databases would not open)
-        # or enable_data_verification, nor the test-only test_tokens and
+        # plus sharding_raft and sharding_2pc. Never
+        # enable_data_verification, nor the test-only test_tokens and
         # index_store_failpoints (a server refuses to start with them).
         edition: [gpl, enterprise]
         p:
@@ -101,7 +101,9 @@ jobs:
 
       # The server's last link holds the whole program. A runner that runs out
       # of memory in it is shut down (exit code 143) or goes silent, with no
-      # error from the compiler: all four linux-arm64 builds of 1.2.9 did.
+      # error from the compiler: all four linux-arm64 builds of 1.2.9 did. On
+      # ARM the instrumented server's link took 23 GB for 1.2.10 and more than
+      # 30 GB, all there was, for 1.3.0.
       # Never so large that the build is left without disk.
       - name: Swap space
         if: runner.os == 'Linux'
@@ -109,7 +111,7 @@ jobs:
         run: |
           free -m; df -h /
           free_gb=$(df --output=avail -BG / | tail -1 | tr -dc 0-9)
-          size=$((free_gb - 30)); [ "$size" -gt 12 ] && size=12
+          size=$((free_gb - 30)); [ "$size" -gt 40 ] && size=40
           if [ "$size" -ge 4 ]; then
             sudo fallocate -l "${size}G" /release-build.swap
             sudo chmod 600 /release-build.swap
@@ -238,7 +240,14 @@ jobs:
       # (ledger, ledger_s3) are the features it needs.
       - name: Build rdb-ledger-verify (release profile)
         if: matrix.edition == 'enterprise'
-        run: cargo build --locked --release --target ${{ matrix.p.target }} -p rasterizeddb_enterprise --bin rdb-ledger-verify
+        shell: bash
+        run: |
+          # On Windows, the slowest builds: without the link-time optimisation
+          # over the whole program, to stay well inside the job's time.
+          if [ "${{ runner.os }}" = Windows ]; then
+            export CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
+          fi
+          cargo build --locked --release --target ${{ matrix.p.target }} -p rasterizeddb_enterprise --bin rdb-ledger-verify
 
       # The key service (kms+https://), for the enterprise archive. Unix-only.
       - name: Build rasterizeddb_kms (release profile)

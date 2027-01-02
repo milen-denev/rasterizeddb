@@ -1,5 +1,237 @@
 # Releases
 
+## 1.3.0 (2027-01-01)
+
+This section says what is new since 1.2.10. **If you come from 1.2.9 or earlier, read the notes of [1.2.10](#1210-2026-12-26) as well** and do its steps before and after the update: they are not repeated here.
+
+### Changed behaviour: check before you update
+
+**Time zones, values and names**
+
+- **A session's time zone takes effect.** A `TIMESTAMPTZ` written without an offset is read and shown in the zone of `SET TIME ZONE` or the one the client sends when it connects, as in PostgreSQL. Many drivers send the zone of their machine (the PostgreSQL JDBC driver does): to go on in UTC, have the client send `UTC` or write the offset.
+- **A value or a `DEFAULT` of another type is refused** (`42804`): a boolean for a number, a written `0` or `1` for a boolean, `text` for an enum, an array of another element type. Write a cast, and change a default such as `int DEFAULT true` before you dump the table.
+- **Digits in quotes are a date**: `'20240101'` is that day for a `date` or a `timestamp`, since 1.2.10. Drop and create again a `CHECK`, a generated column or a partial index with such a constant that an earlier version made.
+- **A quoted name is exactly the column it spells**, and a name without quotes is lower case everywhere: `"A"` is no column of a table that has `a` (`42703`). A plain view that an earlier version made as `CREATE VIEW Mv` is named `"Mv"`, with its quotes.
+- **`json` columns are refused in `GROUP BY`, `DISTINCT`, `ORDER BY` and `UNION`** (`42883`), as in PostgreSQL. Use `jsonb`, or cast: `GROUP BY js::jsonb`.
+- **More is refused as in PostgreSQL**: a `UNION`, `INTERSECT` or `EXCEPT` of queries with different numbers of columns (`42601`), a number added to a timestamp, and `sum` or `avg` of dates, timestamps, UUIDs or bytes (`42883`). Look for such expressions in your views.
+- **A statement with words that belong to no clause is refused** (`42601`), as in PostgreSQL: `INSERT`, `UPDATE`, `DELETE`, `MERGE`, `DROP`, `ALTER`, `TRUNCATE`, commas with nothing beside them, a `WHERE` or `ON` without a condition, and a `/*` comment that is never closed. One name for two tables in the `FROM` of an `UPDATE` or the `USING` of a `DELETE` is `42712`. Test scripts that were never run on PostgreSQL.
+- **A `WITH` that changes rows stands only at the top level of a statement** (`0A000`), as in PostgreSQL, and `COPY (…) TO STDOUT` takes only statements that return rows. A view that holds such a `WITH` is refused when it is read: write it as a function.
+- **`SET standard_conforming_strings = off` is kept and reported.** While it is off, a backslash in a string without `E` is refused: write `E'…'`, or leave the setting on.
+- **Results and parameters are described with PostgreSQL's types**: `oid`, `regclass` and `xid`, arrays (`int4[]`), scalar subqueries, and parameters sent without a type. A driver may hand your program another type than before, or ask it for a number or a date where it took text.
+- **Columns without a name have PostgreSQL's names**: `count(*) OVER ()` is `count`, `EXISTS (…)` is `exists`, `id::float8` is `id`. A program that reads them by name needs the new one, or an `AS`.
+- **Read the code of an error, not its text.** Messages follow PostgreSQL's wording and do not begin with the SQLSTATE; `DETAIL`, `HINT` and the names of the table and the constraint are fields of their own.
+- **`character(n)` keeps its trailing blanks in every result**, and compares without them. `bit(n)` columns check their length, `inet::text` ends in `/32` for a single host, and the lengths in a function's parameters and results are ignored, all as in PostgreSQL.
+
+**Constraints and tables**
+
+- **`EXCLUDE` constraints are kept and checked** (`23P01`), with `=`, `<>`, `&&` and `-|-`. A table that was made with one by an earlier version must have it added again: `ALTER TABLE booking ADD CONSTRAINT no_overlap EXCLUDE USING gist (room WITH =, during WITH &&)` ([docs/postgres-compatibility.md](docs/postgres-compatibility.md#ddl)).
+- **`DEFERRABLE` works for `UNIQUE` and `PRIMARY KEY`, and `NOT NULL a` as a constraint of the table is kept.** Declare such a key again in a table made by an earlier version, and run `ALTER COLUMN a SET NOT NULL` there.
+- **`ALTER TABLE … DISABLE TRIGGER`, `COPY` with `FORCE_NULL` and `DROP INDEX a, b` are supported.** `ALTER TABLE … INHERIT` and a table constraint of an unknown kind are refused (`0A000`, `42601`).
+- **`COPY` reads its data as PostgreSQL 18 does**, through a gateway too: in text format a line feed behind a backslash belongs to the value, and `\.` that is not alone on its line is refused (`22P04`). In CSV a line of `\.` is a value unless it is the last line, and without `ESCAPE` the escape is the quote: load a file that an earlier version wrote with a `QUOTE` of your own with `ESCAPE '"'`.
+- **`NOT NULL` constraints have names and stand in `pg_constraint`**, as in PostgreSQL 18. A tool that lists constraints will show them.
+- **A `DEFAULT` such as `nextval('s') + 100` is computed whole.** What followed the call was ignored, so rows got the sequence's number alone. Look for such defaults, and for the values they gave, before you update.
+- **`CREATE INDEX` refuses words behind its columns that are none of its clauses** (`42601`), such as `DEFERRABLE`, and a PL/pgSQL function with a wrong cursor argument, option or `ALIAS` is refused when it is created. `SET check_function_bodies = off` keeps such a function.
+- **A PL/pgSQL body with an empty statement (`;;`) or a wrong label behind `END`** is refused when it is created (`42601`), as in PostgreSQL. Functions that are stored already still run.
+- **`CREATE FUNCTION` refuses what PostgreSQL refuses**: a type that does not exist, an option given twice, and a body whose last query gives other columns than are declared (`42P13`). Identity columns and column constraints are held to PostgreSQL's rules too, such as `NULL` beside `PRIMARY KEY`. Try your migrations on a copy first.
+- **A partition takes only rows inside its bound**, also when it is written by its own name (`23514`). `ATTACH PARTITION` needs the parent's `NOT NULL` and `CHECK` constraints on the table (`42804`), so add them first.
+- **What others depend on is kept**: dropping a column that a view reads, a function that a table or a view calls, a collation of a column or a partition that a foreign key points into is refused. `CASCADE` takes along what depends on a column, a function or a collation.
+- **A `CREATE TABLE` whose `DEFAULT` calls a function that reads a table the role may not read is refused** (`42501`). A view over such tables can be created, as in PostgreSQL: it is refused when it is read.
+
+**Statements and transactions**
+
+- **All parts of a `WITH` read what was there when the statement began**, as in PostgreSQL. Hand rows from one part to the next with `RETURNING` ([docs/postgres-compatibility.md](docs/postgres-compatibility.md#writes-in-a-with)).
+- **`INSERT … ON CONFLICT` under `REPEATABLE READ` or `SERIALIZABLE` fails with `40001`** where it meets a row that its snapshot does not show, as in PostgreSQL, with `DO NOTHING` too. Run the transaction again.
+- **An `UPDATE … FROM` or `DELETE … USING` outside a transaction waits for a row that another session holds**, as other writes do. Set a `lock_timeout` where it should not.
+- **`AFTER … FOR EACH ROW` triggers and foreign key actions run once all rows of the statement are written**, and the actions fire the triggers of the tables they write. Check triggers that count or log; `RESTRICT` answers `23001`.
+- **`SET` of a parameter that does not exist is refused** (`42704`), and so is one that only the server's start sets (`55P02`). Look at start scripts and connection strings; names with a dot, such as `myapp.x`, work as before.
+- **`CREATE`, `DROP` and `REINDEX … CONCURRENTLY` are refused in a transaction block** (`25001`), and in a request of several statements. Run each on its own, or leave the word out.
+- **An `ON` names only the tables of its own join** (`42P01`): instead of `FROM a, b JOIN c ON c.x = a.x` write `FROM a CROSS JOIN b JOIN c ON …`. A column that two joined tables have needs its table's name, after a `USING` too (`42702`).
+- **Changes of policies, views and triggers wait for the statements that use the table.** Set a `lock_timeout` in migrations; one that ends with `55P03` can be run again.
+- **`FOR UPDATE` on a row table without a key locks the whole table**, and is refused there with `SKIP LOCKED` or under `REPEATABLE READ` (`0A000`). Give a table that serves as a queue a primary key.
+- **`nextval` waits for a transaction that has changed its sequence** with `ALTER SEQUENCE` or `TRUNCATE … RESTART IDENTITY` until it ends, as in PostgreSQL. Keep such transactions short.
+- **Some statements ask for a privilege** (`42501`): a foreign key for `REFERENCES` on the table it names, `LOCK TABLE` for one that fits its mode, `MERGE` for all that its clauses do. Roles that run migrations may need a `GRANT` first.
+- **A role needs `SELECT` on the columns that its `UPDATE`, `DELETE` or `INSERT … ON CONFLICT DO UPDATE` reads**, in `WHERE`, `SET` or `RETURNING`, and `UPDATE` for `ON CONFLICT DO UPDATE`, as in PostgreSQL. An `INSERT … RETURNING` reads the columns it returns, and `ON CONFLICT (id) DO NOTHING` those it names. Grant them to roles that only write, also behind an ORM that adds `RETURNING`.
+- **A `COPY … FROM` needs `INSERT` on the table also when no rows are sent** (`42501`), and a query in parentheses is no type of a `CREATE DOMAIN` (`42601`).
+- **A `WITH` holds queries, `INSERT`, `UPDATE`, `DELETE` and `MERGE` only** (`42601`). Run other statements on their own.
+- **`COMMIT PREPARED` and `ROLLBACK PREPARED` are for the role that prepared the transaction or a superuser** (`42501`), as in PostgreSQL. A transaction prepared before the upgrade is ended by a superuser.
+- **`PREPARE TRANSACTION` refuses a transaction that changed the schema** (`0A000`): a `ROLLBACK PREPARED` could not take a new or a renamed table back. Run schema changes in a transaction of their own.
+- **A table, view or function whose name holds a tab, a line break or a no-break space is refused** (`0A000`). Columns and aliases may have such names.
+- **A no-break space or another space outside ASCII between the words of a statement is a syntax error** (`42601`) for roles that are not superusers.
+- **Over the MySQL protocol, an account without `SELECT` on the `AUTO_INCREMENT` column gets no insert id from `ON DUPLICATE KEY UPDATE` or `REPLACE`.** Grant `SELECT` on that column where a program reads the id.
+- **Text from `unnest` of an array keeps the blanks at its ends.** `unnest($1::text[])`, which many programs load rows with, took tabs, line breaks and no-break spaces off the ends of a value, and a value of such blanks alone became NULL. Rows that were loaded so before have the shorter text; load them again where that matters. Spaces were kept.
+- **An enum column sorts and compares by its declared order in joins, subqueries and views too**, where the spelling of its labels counted before. `ORDER BY`, `min`, `max` and `<` over such queries may answer otherwise.
+- **A view reads its tables under the row-level security policies of its owner**, as in PostgreSQL. Check views over such tables, and use `ALTER VIEW v SET (security_invoker = true)` where the reader's policies should hold.
+- **On a replicated shard, `08007` says that the outcome of a commit is not known.** A program that repeats a transaction on `40001` must look for its rows first when it gets `08007`.
+- **A recursive `WITH` stops at SQL Server's and MySQL's limits** over their protocols: after 100 levels with error 530, or after `OPTION (MAXRECURSION n)` (0 is no limit), and after `cte_max_recursion_depth` iterations (1000) with error 3636. Name a limit where a query needs more. Every recursion ends past 10,000 levels.
+- **SQL Server: a write that names another database is refused**, whether it writes or reads that database's table: `UPDATE other.dbo.t`, `INSERT INTO t SELECT … FROM other.dbo.t`, `DROP TABLE other.dbo.t` (40000; 208 where there is no such database, 7202 for another server). Such names were taken for the session's own tables. Send `USE other` first, and look for old database names in scripts.
+- **MySQL: a `DELETE` of joined tables names its target as the `FROM` or `USING` list does** (1109), as in MySQL: `DELETE z FROM a z JOIN b …`, not `DELETE a FROM a z JOIN b …`, and `DELETE FROM a USING a JOIN b …`, not `DELETE FROM a USING b …`.
+- **Options that had no effect are refused over the SQL Server and MySQL protocols**: `SET` of a name that is no option (195), `CONCAT_NULL_YIELDS_NULL OFF`, another `DATEFIRST` or `LANGUAGE` (40000), `OPTION (…)` in a view (156), and `DEFERRABLE` on a key or an index (102, 1064). Look at connection strings and start scripts.
+- **The calls of a replication slot are read whole**: an option `pg_logical_slot_get_changes` does not know is an error, `upto_nchanges` of 0 is no limit, and `pg_create_logical_replication_slot` and `pg_drop_replication_slot` stand alone in their statement, with constant arguments.
+- **Logical replication sends some values differently**: `character(n)` with its trailing blanks and `timestamptz` in UTC. A consumer that stored such keys from an earlier version compares them as `character(n)` or cuts the blanks.
+
+**Settings and tools**
+
+- **An export that drains a table does not replace a file** (Rust, C# and JavaScript clients). Give each file a new name, or set `replace`.
+- **`statement_memory` counts more**: what joins hold, the rows of large writes and of `COPY TO`. If you set this limit, look at it again; past it a statement ends with `53200`.
+- **`BROKER PUBLISH` and `BROKER SEND` in a transaction send at its commit**, and not at all without one. `SET broker.publish_in_transaction = 'immediate'` sends at the statement.
+- **Settling tables (preview) on nodes that replicate need `SET CONFIG analytics.settle_here = on`, on one node.** Rows settle there only; a Raft group needs no setting ([docs/settling-tables.md](docs/settling-tables.md)).
+- **systemd units of your own need `OOMPolicy=continue` if you use JavaScript functions**, and an application that embeds the server must call `rasterizeddb_embedded::js_worker()` first in `main`. The units we ship have it.
+
+### Servers shared by several customers
+
+- **`ALTER TENANT … SET LIMITS` changes only the limits it names.** To take one away write `storage = default`, or `null` in the gateway's `PATCH`; update the shards before you use it through a gateway.
+
+### New SQL
+
+- **`to_char` of a number takes PostgreSQL's templates**, `RANGE` frames take intervals and fractions (`RANGE BETWEEN INTERVAL '7 days' PRECEDING AND CURRENT ROW`), windows work without a `FROM`, a recursive `WITH` takes `SEARCH` and `CYCLE`, a query in `FROM` needs no name, and `pg_blocking_pids` tells who a session waits for.
+- **Views can be written**: `INSERT`, `UPDATE`, `DELETE` and `MERGE` on a view of one table, with `WITH CHECK OPTION`, defaults of its own, and `INSTEAD OF` triggers for any other view. `security_barrier` and `security_invoker` are supported.
+- **Temporary and recursive views**: `CREATE TEMP VIEW` makes a view for its session, as does a `CREATE VIEW` over a temporary table. `CREATE RECURSIVE VIEW` works too. So do `CREATE TEMP SEQUENCE`, and `GRANT`, policies and triggers on temporary tables.
+- **SQL cursors**: `DECLARE`, `FETCH` and `MOVE` in every direction, `WITH HOLD`, and `UPDATE` or `DELETE … WHERE CURRENT OF`. `pg_dump --inserts` works through them ([docs/postgres-compatibility.md](docs/postgres-compatibility.md#cursors)).
+- **`RETURNING old.x, new.x`** gives a row as it was and as it is, also from `MERGE`. `MERGE` works on tables without a key, into views, in a `WITH` and with a join as its source.
+- **`RETURNING` takes subqueries**, in every kind of write. They read the tables as they were when the statement began, also where triggers, policies or `INSTEAD OF` triggers take part.
+- **`CHECK` and `FOREIGN KEY` constraints may be `NOT ENFORCED`**, as in PostgreSQL 18: they are listed and dumped, and no row is held to them. `EXCLUDE` constraints may be `DEFERRABLE`.
+- **`ON CONFLICT` takes the expressions of a unique index**, such as `(lower(email))`, and works on tables with triggers and with row-level security. `UNIQUE NULLS NOT DISTINCT` is supported.
+- **Rows are values**: `ROW(a, b)` and `SELECT t FROM t` can be selected, compared and grouped, and `row_to_json(t)`, `to_jsonb(t)` and `json_agg(t)` take whole rows.
+- **Correlated subqueries work in many more places**, with `GROUP BY`, `LIMIT`, window functions, `UNION`, and as `(a, b) = (SELECT …)` in a `SET`. Set-returning functions work in the select list and with `WITH ORDINALITY`.
+- **`FETCH FIRST n ROWS WITH TIES`** works over `*`, expressions, `GROUP BY`, `DISTINCT`, `DISTINCT ON` and `UNION`, and with `FOR UPDATE`. A row may be compared with the one a subquery gives, `(a, b) = (SELECT x, y …)` or `(max(a), 1) > (SELECT * …)`, `GROUP BY ()` is one group, any function of one value may stand in a `FROM`, and `pg_prepared_statements` lists the session's statements.
+- **Joins take more**: `USING (id) AS u`, `RIGHT` and `FULL JOIN LATERAL`, a column list over a `*` of several tables. `pg_sleep` works in the select list of a query over rows and waits for each of them.
+- **Assign to elements**: `UPDATE t SET js['k'][0] = …, a[2] = …`. Arrays may start at any index and have slices in every dimension.
+- **`LIKE`, `ILIKE` and regular expressions work with `ANY` and `ALL`** over array columns, computed arrays and subqueries.
+- **Dates take `infinity`, `'today'`, zone names and `AM`/`PM`.** `date_trunc` takes a time zone, and `AT LOCAL` works.
+- **`CREATE COLLATION` gives the case-insensitive collations names of your own**, and `COLLATE` works in conditions, sorting, grouping, joins and views ([docs/collations.md](docs/collations.md)).
+- **Columns may be `oid`, `name`, `regclass`, `regtype`, `regproc`, `regprocedure`, `regrole` or `regnamespace`.** The `reg` types show the object's name and follow its rename. Arrays may be of `oid` and `name`.
+- **`ALTER TABLE` does more**: `ADD COLUMN` of `SERIAL` and identity columns, the options of an identity column (`INCREMENT`, `START`, `CYCLE` and the rest), `REPLICA IDENTITY` in all its forms, `SET EXPRESSION` and `DROP EXPRESSION`, and `NOT VALID` with `VALIDATE CONSTRAINT`. Several changes in one statement are applied whole or not at all.
+- **A `DEFAULT`, a `CHECK` and a generated column call their function as it is now.** It may read tables. Declare one from an earlier version that calls a `LANGUAGE sql` function again, so that it follows the function.
+- **`pg_prepared_xacts` lists the prepared transactions** of the database it is read in.
+- **`pg_cancel_backend(pid)` and `pg_terminate_backend(pid)`** end another session's statement or the session ([docs/postgres-compatibility.md](docs/postgres-compatibility.md)).
+- **`EXPLAIN EXECUTE`, `tableoid`, `GROUPING SETS` over more types, `DISTINCT ON` of expressions and `pg_locks` with table locks** are supported, and names in quotes may hold any punctuation. asyncpg, SQLAlchemy, psycopg, Hasura and PostgREST are served in more of the forms they send.
+- **`pg_dump` keeps more**: privileges, also those of columns and the default ones, `INCLUDE` columns, `COLLATE "C"`, and `COST`, `ROWS` and `PARALLEL` of functions. Defaults are shown with their type, as PostgreSQL prints them.
+
+### Functions and triggers
+
+- **PL/pgSQL has cursors, labels, every form of `RAISE`, `ASSERT`, `GET DIAGNOSTICS`, `%TYPE` and `%ROWTYPE`**, `RETURN NEXT` and `RETURN QUERY`, and settings, locks and `ANALYZE` in a body. An error in a body names the function, the line and the statement (`CONTEXT`).
+- **Functions take what PostgreSQL's take**, in `LANGUAGE sql` and PL/pgSQL: parameters with a `DEFAULT`, calls by name (`f(a => 1)`), `OUT`, `INOUT` and `VARIADIC` parameters. `CREATE OR REPLACE` refuses a renamed parameter or a default taken away (42P13), as PostgreSQL does. An older server reads such a function's row, but does not run it.
+- **Functions may have the same name with other parameter types**, and take and return `anyelement`, `anyarray` and `anycompatible`. They are chosen, dropped and granted by their signature, and what a view, a policy, a trigger's `WHEN`, an index or a table keeps goes on calling the function it was made with. An older server refuses to run such functions.
+- **Notices of a function reach the client from every run**, also where it is called for each row. A function that raises them is run for each different set of arguments, which is slower than before; take a `RAISE NOTICE` for debugging out of functions that are called for many rows.
+- **A `LANGUAGE sql` function that returns one value gives the first row of its query**, and `BEGIN ATOMIC` bodies work in scripts. `CREATE FUNCTION pg_temp.f()` makes a function for the session alone.
+- **A quoted parameter is not taken for a column in another case** in a `LANGUAGE sql` function or procedure: with a parameter `"ID"`, `WHERE id = "ID"` compared the column `id` with itself, so a query read, and an `UPDATE` or a `DELETE` wrote, every row.
+- **A generated column is computed from the value that its row holds**, rounded and typed as the column is.
+- **An `INSERT … SELECT` without a `FROM` stores what its items give**, also where the first of them begins with a call such as `now()` or `gen_random_uuid()` and goes on with an operator or a cast.
+- **A `DO` block or a function that fails, or that a timeout or a cancel request ends, leaves nothing behind**, also outside a transaction. What it had written before the error was kept.
+- **A table dropped in a `DO` block or a function comes back** when the transaction around it is rolled back.
+- **A function with loops, writes, exception handlers or a call of itself takes columns as arguments.** One that writes is run once for each row, in their order, where its call is a whole item of the select list. One that does not write is run wherever a call stands, once for each different set of arguments, however many there are. A `LANGUAGE sql` function may call itself. Calls nest at most 400 deep (54001). What stays refused is in `docs/postgres-compatibility.md`.
+- **Procedures have `OUT` and `INOUT` parameters**, and `CALL` takes named arguments, from a client and from PL/pgSQL. A `LANGUAGE sql` body may be several statements, and DDL.
+- **A `VOLATILE` function in a `SET` or in the list of an `INSERT … SELECT` sees the rows that the statement has written before**, and one that writes may be called in `SET` and `RETURNING`: it runs once for each row.
+- **`CREATE FUNCTION … SET name TO value`** holds a setting for the call, as does `ALTER FUNCTION … SET`. `pg_dump` keeps it.
+- **Triggers can read the rows of their statement** with `REFERENCING OLD TABLE AS o NEW TABLE AS n`, and tables without a key take row triggers.
+- **Declare a function `STABLE` or `IMMUTABLE` where it is.** A subquery that calls a `VOLATILE` one is run for each row, also where rows are alike and beside joins, as in PostgreSQL, which can be much slower.
+- **JavaScript functions (preview) run in worker processes** beside the server. `js.workers` sets how many there may be ([docs/javascript-functions.md](docs/javascript-functions.md#worker-processes)).
+
+### Faster, with less memory
+
+- **A large result is sent while it is read**, over the PostgreSQL, MySQL and SQL Server protocols, so the first rows come sooner. An error may follow rows already sent, as in PostgreSQL; `RDB_RESULT_STREAMING=0` turns it off ([docs/postgres-compatibility.md](docs/postgres-compatibility.md#large-results-are-sent-while-they-are-read)).
+- **A large `COPY … FROM STDIN` into a table without triggers, foreign keys, policies or generated columns is loaded on every core.** `RDB_COPY_LANE=0` turns it off.
+- **A large `INSERT … SELECT` or `CREATE TABLE … AS` into such a table stores its rows many at a time** too (`RDB_INSERT_LANE=0` turns it off), and a large `UPDATE` or `DELETE` writes its rows many at a time (`RDB_WRITE_RUNS=0`).
+- **The rows of `INSERT … SELECT` and of an `INSERT` of many rows are also stored together** in partitioned tables, beside foreign keys and generated columns, and with `RETURNING` or `ON CONFLICT DO NOTHING`. `UPDATE … FROM` and `MERGE` write their rows in batches.
+- **Correlated subqueries that look rows up by a key ask for many at once**, also by text and by keys of several columns.
+- **`k = ANY (ARRAY[5, 7])` and `k <> ALL (ARRAY[5, 7])`** over a whole-number or text column are read as `k IN (5, 7)` and `NOT IN`, by the key or an index, also in an `EXECUTE` with an array parameter.
+- **`ORDER BY … LIMIT` over a join or a `UNION` keeps only the rows that can be on the page**, and a subquery runs only for the rows the statement keeps.
+- **`CREATE TABLE … AS` and `CREATE MATERIALIZED VIEW` over a partitioned table read only the partitions and rows they ask for.** They read the whole table into memory before, which could end a server on a large one.
+- **Large results wait in temporary files, not in memory**: those of cursors, those read in pages (JDBC's `setFetchSize`), and the rows of most large `INSERT … SELECT` and `CREATE TABLE AS`.
+- **A table needs about a third of the open files**, and the files of idle tables are closed when there are too many. The limit is `SET CONFIG storage.max_open_files` ([docs/open-files.md](docs/open-files.md)).
+- **Clean-up after a large `DELETE` or `TRUNCATE` no longer holds up readers for minutes** where an index has many rows for each of its values: rows leave an index in batches, not one at a time.
+
+### Columnar tables (preview)
+
+The guides are [docs/columnar-tables.md](docs/columnar-tables.md), [docs/settling-tables.md](docs/settling-tables.md) and [docs/crdb-files.md](docs/crdb-files.md).
+
+- **Column-only tables take `UPDATE`, `DELETE`, `MERGE` and `FOR UPDATE` as row tables do**, with triggers, `RETURNING` and row-level security. `VACUUM FULL` gives back the space of deleted rows at once.
+- **They have primary keys, unique constraints and foreign keys**, and `ON CONFLICT` works with them. A lookup by the whole key reads only the row groups that may hold it.
+- **They take most of `ALTER TABLE`**: columns with defaults, generated and identity columns, new types, `DROP COLUMN` and `ADD CHECK`. Some of these write the table again and need free disk space for a second copy.
+- **More queries**: `time`, `interval`, arrays, `JSONB` and ranges in conditions, joins without an equality, and `SERIALIZABLE` transactions. What the column engine does not compute is read row group by row group, at any size.
+- **Analytics tables take a `bigint` as their time column** (`time_unit`), and continuous views `count`, `sum` and `avg` of `DISTINCT` values. Settling tables can be altered, `SETTLE TABLE` works in a transaction and is undone by `ROLLBACK`, and `UNSETTLE TABLE name WHERE (condition)` takes settled rows back so that they can be changed.
+- **`.crdb` files**: `COPY … (FORMAT crdb)` takes a column list and the options of `EXPORT CRDB` and `IMPORT CRDB`. An import is held to constraints, triggers and partition bounds.
+- **Large queries use temporary files** (`RDB_COLUMNAR_TEMP_BYTES`), and one that holds far more than its share of memory is refused with `53200`.
+
+### Partitioned tables and ids
+
+- **A foreign key may reference a partitioned table, and keys may be `numeric`, `double precision`, `time` or `bytea`.** A generated column (`42P17`) or a case-insensitive one (`0A000`) cannot be a key.
+- **`SERIAL` and identity columns are numbered from one sequence for all partitions.** Partitions of an earlier version join it with the next partition you create ([docs/declarative-partitioning.md](docs/declarative-partitioning.md#ids-across-partitions)).
+- **`RESTART` of a `SERIAL` or identity column is undone by `ROLLBACK`**, also on partitioned tables. The counter stayed where the restart had put it, and the next ids could be those of rows. Other sessions that need an id wait for the transaction (`lock_timeout`). `PREPARE TRANSACTION` refuses such a transaction (`0A000`).
+- **The ids a transaction takes of a sequence are on disk before it commits.** A crash right after an `INSERT` of many rows could give some of them again.
+
+### Replication, shards and the gateway
+
+- **A whole cluster is backed up and restored at one point** with `rdb-shard backup --mark NAME` and `rdb-shard restore --mark NAME` ([docs/s3-backup.md](docs/s3-backup.md#81-marks)). A mark goes with the last snapshot it can be restored from (`--s3-retain-snapshots`).
+- **A shard that runs a Raft group, of one member or more, can be split by cloning it**: `rdb-shard split --clone` stops writes of the moved half for a few seconds, whatever its size. Every member must run 1.3.0.
+- **Schema changes, `TRUNCATE` and `VACUUM` work on tables spread over shards**, sent to each shard by `rdb-shard ddl`. Through a gateway each needs a route key and runs on that shard alone, and so does one inside a `DO` block, a function or a request of several statements (`RDB02` without it). A database that only the home shard has needs no route key.
+- **Transactions over several shards have one commit timestamp**, and `SET rdb.consistent_fanout = hlc` reads all shards at one timestamp without holding up commits. In a shard with a Raft group, start every member with `--commit-timestamps on` for this, once all of them run 1.3.0: an older member stops at the first such commit. The leader of a replicated shard answers reads under a lease; use `--raft-reads quorum` on machines whose clock may stop.
+- **The gateway checks each statement against the shard's schema** and routes it again after a change. New settings limit logins and memory; where many clients come through one address, look at `max_logins_per_address` ([docs/gateway.md](docs/gateway.md)).
+- **Changes in what a gateway answers**: after a restart of its shard, a session that had a temporary table, a session advisory lock or a `WITH HOLD` cursor is ended with `57P01`; `session_state_lost = keep` lets it go on without them, as before.
+- **Transactions of any size can be committed beside a durable replication slot.** Creating a slot waits for the transactions that have written, and a consumer that stops reading is disconnected after 60 seconds.
+- **`pg_logical_slot_get_changes` and `pg_logical_slot_peek_changes` work in any `FROM`**, with `WHERE`, `LIMIT`, joins and `INSERT … SELECT`, and `upto_lsn` is honoured. The changes are consumed once the statement has succeeded ([docs/logical-replication.md](docs/logical-replication.md)).
+- **Nodes that replicate send the numbers of `SERIAL` and identity columns and of `nextval` with the row.** An `UPDATE` that calls `nextval` or `setval` is refused there unless it names one row by its primary key.
+- **While a peer runs an older version, `UPDATE`, `INSERT … ON CONFLICT` and most forms of `ALTER TABLE` are refused for column-only tables**, and so are keys and `REPLICA IDENTITY` until every peer has said that it runs 1.3.0.
+- **Logical replication sends `regclass`, `regtype` and the other `reg` types as the object's name**, as a `SELECT` shows them.
+- **The next leader of a Raft group goes on after every id that was given out**, also by `nextval`, by `setval` and in a prepared transaction. A statement whose id cannot be recorded with the group fails with `57P03`: run it again. This holds once every member runs 1.3.0.
+- **An `ALTER TABLE` that gives way to another member's write keeps its table until it is undone** (certified groups). That member could stop with "this shard replica halted", or miss the row the other member had written.
+- **An `ALTER TABLE` of a column-only table no longer stops the server** when the table's row files are compacted in the background at that moment (SIGBUS, rare).
+- **`ALTER TABLE … OWNER TO` no longer copies the rows** of a partitioned table, or of any table in a transaction.
+- **`pg_get_serial_sequence` inside a quoted text stays as written.** It was replaced there, and another session's statement with it could make `pg_stat_activity` unreadable from another database (`42P01`).
+- **`psql` 16 and 17 show foreign keys** in `\d`.
+- **On Windows, a ledger whose last entry was cut off by a crash opens and takes new entries.**
+- **On Windows, a statement over MySQL or SQL Server's protocol ends when its client goes away**, as it does elsewhere. It ran on until it was finished.
+- **On Windows, a JavaScript function's local time is UTC**, as it is elsewhere. It was the machine's own.
+
+### Backups and updates
+
+- **Backups on S3 can be sealed and copied to a second bucket**: `--s3-encryption-key` and `--s3-copy-bucket`. A sealed backup cannot be restored without its key, so keep the key away from the server ([docs/s3-backup.md](docs/s3-backup.md)). Tables on S3 can be held to one writer (`LEASE_SECS`) and have a cache on local disk ([docs/kv-storage.md](docs/kv-storage.md)).
+- **From 1.3.0 on, a single server updates without refusing a connection**: on `SIGUSR2` it hands its sockets to the new version. The running server must already be 1.3.0, so this update is a restart ([docs/zero-downtime.md](docs/zero-downtime.md)). A gateway that hands over keeps the sessions it has for up to an hour (`handover_linger_secs`; 0 drains at once), and `POST /v1/handover/drain` ends them earlier.
+
+### Studio, search and other clients
+
+- **Studio has pages for analytics, sessions, functions and search**, and a new query screen with tabs, completion and plans. It asks before a `DROP`, a `TRUNCATE` or an `UPDATE` without `WHERE`.
+- **A search for `c++`, `c#` or `.net` finds those words** ([docs/search.md](docs/search.md)), and `SELECT … FROM broker_read('topic')` reads a topic of the message broker.
+- **`search(...)` works for a role held to row-level security policies**, where it was an error, and finds the rows the policies let the role see. Its scores weigh every word the same, without the figures of the whole table. Index the column a policy compares ([docs/search.md](docs/search.md#row-level-security)).
+- **A search by meaning beside another condition finds every row that matches both.** Only the nearest 100 or so rows of the table were looked at before, so `search(body, 'change password') AND tenant_id = 2` could miss rows. Without an index on the other column every vector is compared. A search by meaning alone and without a `LIMIT` still gives the nearest 100, and `count(*)` counts no more.
+- **Partitioned tables can be searched**, and views and derived tables that are the rows of one table. A search over rows without search data (a `WITH` query, a view that groups or renames) is refused with `0A000`.
+- With `--enable-cache true`, a page of a search is no longer kept as the answer of the whole search. `search(, 'text')`, without a column, is an error and does not end the connection.
+- **MySQL's `SHOW PROCESSLIST` and `KILL` reach the sessions of every protocol**, `DIV` has the rank of `*` and `/`, and `WAITFOR TIME` works over the SQL Server protocol.
+- **SQL Server: a `WITH` stands before `INSERT`, `UPDATE`, `DELETE` and `MERGE`**, and may be what an `UPDATE` or a `DELETE` writes (`WITH c AS (SELECT *, ROW_NUMBER() OVER (…) AS rn FROM t) DELETE FROM c WHERE rn > 1`) where its table has a key. A write that keeps meeting changes of other sessions ends with error 1205.
+- **SQL Server: `UPDATE` and `DELETE` over a join write the joined rows and no others**, also with an outer join, a join in parentheses or a target that is not first in the `FROM`. `DELETE t FROM (t JOIN n ON …)` deleted every row of the table before.
+- **MySQL: a statement that names a table of another database runs there** (`UPDATE other.t SET …`), where the login may; 1.2.10 refused such a write. A statement over tables of two databases is refused (1235).
+- **MySQL: `INTERVAL 1 DAY` at the end of a selected value** is part of the value; its unit was taken for the column's name and the statement refused.
+- **SQL Server: `INSERT … SELECT` of one row without a `FROM`** writes `datetime2`, `datetimeoffset` and `time` columns with their seventh digit, also with a `WHERE NOT EXISTS (…)`; it was refused.
+- **MySQL: `UPDATE a JOIN b … SET b.x = …` writes `b`**; it wrote a column of `a` with that name. Assigning columns of both tables is refused, as is `USING (col)` in a `DELETE` of several tables. A `WITH` before `UPDATE` and `DELETE` takes joins, `ORDER BY` and `LIMIT`.
+- **Ledger (enterprise)**: `VERIFY LEDGER` runs beside writers and checks the history of versioned tables, and a new branch has the chain of its parent.
+
+### Known limits
+
+- **Not supported yet** (`0A000`): a materialized view over a temporary table. `pg_dump -j` does not work; dump with one job. `COPY … FROM` is refused for a role that row-level security policies hold.
+- `DEFERRABLE` keys are refused in Raft groups, hash-partitioned tables and column-only tables. Column-only tables take no `EXCLUDE` constraint and only unique indexes over plain columns.
+- A statement may nest 6,000 levels, 1,000 with a tenancy policy (`54001`). Lists, and conditions joined by `AND` or `OR`, do not count.
+- In a Raft group with certified writes, run schema changes and `TRUNCATE` on one member at a time, with no writes to that table on the others ([docs/certified-replication.md](docs/certified-replication.md#10-not-done-yet)).
+
+### Upgrading and going back
+
+- **Make two kinds of unique index again after the update**, with `DROP INDEX` and `CREATE UNIQUE INDEX`. Until then a duplicate can get in, or a row be refused that is none. This query lists the unique indexes to look at:
+
+  ```sql
+  SELECT indexname, indexdef FROM pg_indexes
+  WHERE indexdef LIKE 'CREATE UNIQUE INDEX%' AND (indexdef LIKE '%WHERE%' OR indexdef LIKE '%/%');
+  ```
+
+  One is an index over a division whose result is cast to `double precision` or `real`, such as `((a / 7.0)::float8)`: the result is now the nearest value, as in PostgreSQL, and the index has the rounded ones of the earlier version. The other is an index whose `WHERE` was written with `now()` or a subquery: an earlier version kept the value of that moment, which `indexdef` shows, and 1.3.0 refuses such a condition. Write the constant you mean.
+- **A table partitioned by a case-insensitive column goes on working**, but spellings such as `x` and `X` may lie in different partitions, so a unique key of the table does not compare them. Move such a table to another key.
+- **Numbers that an earlier version stored stay as they are**: a column added with a default such as `numeric(40,5) DEFAULT 1.5` shows `1.5` in the rows it had then, and `1.50000` in rows from now on. `UPDATE t SET v = v` stores them again.
+- **End prepared transactions before you update, and before you go back**: `SHOW PREPARED TRANSACTIONS`, then `COMMIT PREPARED` or `ROLLBACK PREPARED`, or `rdb-shard resolve`.
+- **Update gateways and shards one kind after the other**, in either order; with clients that use pipelines, the shards first. Go back in the opposite order, and take new settings out of the gateway's file and stored settings first: an older gateway does not start with them ([docs/gateway.md](docs/gateway.md#gateways-and-shards-of-different-versions)). Run no schema changes in `DO` blocks or functions through a gateway until both kinds are updated: a 1.3.0 shard refuses them from an older gateway, with a route key too (`RDB02`).
+- **Update `rdb-shard` together with the shards**: `backup` and `restore` of an older one do not read a 1.3.0 shard's list of backups.
+- **Update every member of a replicated group before you use what is new or run migrations.** Until then a Raft group refuses many new statements (`0A000`). Replication by statements refuses most schema changes that an older node does not know, but its stream can stop at an `UPDATE` of a column-only table, and such a node reads times without an offset as UTC ([docs/replication.md](docs/replication.md#98-nodes-of-different-releases)).
+- **1.2.10 does not open a data directory that has had** a view, policy, default, check or index that calls one of several functions of a name, an `EXCLUDE` constraint, `UNIQUE NULLS NOT DISTINCT`, a key on a column-only table, a `time_unit`, a continuous view with `DISTINCT` aggregates, or a partition key of a new type. Nor does a member of a Raft group go back after the first `UPDATE` or `DELETE` of a column-only table.
+- **Before you go back to 1.2.10**, ask with `rasterizeddb --data-dir-oldest DIR` which version opens the directory ([docs/zero-downtime.md](docs/zero-downtime.md#going-back-to-an-older-version)). Drop defaults whose function reads a table, and take the settings off functions with `ALTER FUNCTION f(int) RESET ALL`. 1.2.10 fires a trigger that is switched off, and checks a `DEFERRABLE` key at once.
+- **Column-only tables, before you go back**: run `SET CONFIG analytics.delete_marks = off` in the `postgres` database, and then `VACUUM FULL` of each that has changed or deleted rows or was given a column with a `DEFAULT` ([docs/columnar-tables.md](docs/columnar-tables.md#deleting-rows-and-disk-space)).
+
 ## 1.2.10 (2026-12-26)
 
 A release of corrections. It repairs faults that could lose or change stored data, checks the rights of roles in more places, and keeps the customers of a shared server further apart.
@@ -69,7 +301,7 @@ On a server with a tenancy policy:
 - **`UPDATE … FROM` and `DELETE … USING` outside a transaction block are kept or lost as one** in a crash. They write in groups of rows, and the first group could count for the whole.
 - **A prepared transaction is committed whole after a restart**, with its savepoints, its ledger entries and what a Raft group or replication peers need of it.
 - **A server starts while a prepared transaction has made or renamed a relation.** The start waited for that transaction without end. The relation now has its owner once the transaction is committed.
-- **Statements answer after a restart while a prepared transaction has changed, dropped or renamed a sequence.** Each one waited for the transaction. The sequence goes on past every value given meanwhile, whichever way the transaction ends.
+- **Statements answer after a restart while a prepared transaction has changed, dropped or renamed a sequence.** Each one waited for the transaction. Now only a call on that very sequence waits (`lock_timeout`), and the sequence goes on past every value it gave, whichever way the transaction ends.
 - **Privileges that a prepared transaction granted count as soon as it is committed after a restart.** They were read again only after another change of privileges.
 - **A row lock no longer waits for a transaction that a crash cut off.**
 - **`ALTER SEQUENCE` in a transaction block answers**, and a `ROLLBACK` gives the sequence back its counter. The statement waited for its own block without end.

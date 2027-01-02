@@ -14,7 +14,7 @@
  * ```
  */
 import { createHash, randomBytes } from 'node:crypto';
-import { open, rename, rm } from 'node:fs/promises';
+import { lstat, open, rename, rm } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import type { Client, Transaction } from './core/client.js';
 import { RasterizedDbError } from './core/errors.js';
@@ -27,8 +27,14 @@ const PIECES_AT_ONCE = 4;
 const MAGIC = Uint8Array.from([0x43, 0x52, 0x44, 0x42, 0x01, 0x0d, 0x0a, 0x00]);
 
 export interface CrdbExport {
-  /** Delete the rows from the table once the file is safely on disk. */
+  /**
+   * Delete the rows from the table once the file is safely on disk. The file
+   * may then be the only copy of them, so a drain does not replace a file
+   * already at the path: it fails and deletes nothing.
+   */
   drain?: boolean;
+  /** Let a `drain` replace a file already at the path. Any other export always does. */
+  replace?: boolean;
   /** Bytes of the caller's own kept in the file's header (at most 1 MiB). */
   meta?: Uint8Array;
   /** The file's id, sixteen bytes; the server makes one when this is not given. */
@@ -156,6 +162,20 @@ export async function crdbVerify(path: string): Promise<string> {
   }
 }
 
+/** Refuses a path something is at: what a drain wrote may be nowhere else. */
+async function nothingAt(path: string): Promise<void> {
+  try {
+    await lstat(path);
+  } catch (e) {
+    if ((e as { code?: string }).code === 'ENOENT') return;
+    throw e;
+  }
+  throw new RasterizedDbError(
+    'usage',
+    `${path}: there is a file already, and a drain does not replace one: it may be the only copy of its rows (nothing was deleted; allow it with \`replace\`)`,
+  );
+}
+
 const piecesName = () => `rdb_crdb_pieces_${randomBytes(8).toString('hex')}`;
 
 async function within<T>(client: Client, fn: (tx: Transaction) => Promise<T>): Promise<T> {
@@ -176,7 +196,7 @@ async function within<T>(client: Client, fn: (tx: Transaction) => Promise<T>): P
 
 /**
  * Writes every row of `table` to a `.crdb` file at `path`, replacing a file
- * already there.
+ * already there unless it drains the table (`replace` allows that too).
  *
  * Runs in one transaction on a connection of its own. The file is written
  * beside `path` under another name, checked against the hash it ends with,
@@ -185,6 +205,8 @@ async function within<T>(client: Client, fn: (tx: Transaction) => Promise<T>): P
  * the table as it was and no file.
  */
 export async function exportCrdb(client: Client, table: string, path: string, options: CrdbExport = {}): Promise<CrdbExported> {
+  const keep = !!options.drain && !options.replace;
+  if (keep) await nothingAt(path);
   const pieces = piecesName();
   let text = `EXPORT CRDB FROM ${quoteIdent(table)} INTO ${pieces}`;
   if (options.drain) text += ' DRAIN';
@@ -226,6 +248,8 @@ export async function exportCrdb(client: Client, table: string, path: string, op
         await file.close();
       }
       const { fileId } = await crdbInfo(part);
+      // Again: another export may have put one there meanwhile.
+      if (keep) await nothingAt(path);
       await rename(part, path);
       // The rename itself, where a directory can be synced.
       try {

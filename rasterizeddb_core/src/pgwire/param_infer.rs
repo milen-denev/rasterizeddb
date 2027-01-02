@@ -12,7 +12,8 @@
 //!   `col IN ($1, $2)`, `col BETWEEN $1 AND $2` — and so `UPDATE … SET col = $n`;
 //! * an `INSERT`'s `VALUES` tuples, by position against its column list;
 //! * `LIMIT` / `OFFSET`: `int8`;
-//! * a cast on the placeholder, `$n::type`: that type.
+//! * a cast on the placeholder, `$n::type`: that type;
+//! * an argument of a function or procedure of the database's own.
 //!
 //! A declared OID always wins. Anything else is `text`, which is what
 //! PostgreSQL resolves an unknown-typed parameter to.
@@ -29,6 +30,9 @@ use crate::core::database::Database;
 use crate::core::db_type::DbType;
 use crate::core::sql_scan;
 
+mod context;
+use context::{Context, Place};
+
 const TEXT: i32 = 25;
 const INT8: i32 = 20;
 
@@ -37,12 +41,12 @@ const INT8: i32 = 20;
 fn decodable(oid: i32) -> bool {
     matches!(
         oid,
-        16 | 17 | 20 | 21 | 23 | 25 | 114 | 700 | 701 | 1042 | 1043 | 1114 | 1184 | 1700 | 2950 | 3802
+        24 | 2202 | 2205 | 2206 | 4089 | 4096 | 16 | 17 | 19 | 20 | 21 | 23 | 25 | 26 | 28 | 29 | 5069 | 114 | 700 | 701 | 1042 | 1043 | 1114 | 1184 | 1700 | 2950 | 3802
             | 1000 | 1005 | 1007 | 1009 | 1016 | 1021 | 1022 | 1231 | 2951
             // Date and time, and the types stored in PostgreSQL's wire layout.
             | 1082 | 1083 | 1266 | 1186 | 869 | 650 | 829 | 774 | 790 | 1560 | 1562
             | 600 | 601 | 602 | 603 | 604 | 628 | 718
-            | 3904 | 3906 | 3908 | 3910 | 3912 | 3926
+            | 3904 | 3906 | 3908 | 3910 | 3912 | 3926 | 3614
     ) || crate::pg_params::array_element_oid(oid).is_some()
 }
 
@@ -52,7 +56,14 @@ fn array_of(element: i32) -> Option<i32> {
         23 => 1007,
         20 => 1016,
         21 => 1005,
-        25 | 1043 => 1009,
+        25 => 1009,
+        1043 => 1015,
+        1042 => 1014,
+        19 => 1003,
+        26 => 1028,
+        28 => 1011,
+        29 => 1012,
+        5069 => 271,
         16 => 1000,
         17 => 1001,
         2950 => 2951,
@@ -69,8 +80,32 @@ fn array_of(element: i32) -> Option<i32> {
         1186 => 1187,
         114 => 199,
         3802 => 3807,
+        829 => 1040,
+        774 => 775,
+        790 => 791,
+        1560 => 1561,
+        1562 => 1563,
+        600 => 1017,
+        601 => 1018,
+        602 => 1019,
+        603 => 1020,
+        604 => 1027,
+        628 => 629,
+        718 => 719,
+        3904 => 3905,
+        3906 => 3907,
+        3908 => 3909,
+        3910 => 3911,
+        3912 => 3913,
+        3926 => 3927,
         _ => return None,
     })
+}
+
+/// The type of the array a value of type `element` is compared with, `= ANY
+/// ($1)`: `text[]` for a `varchar`, which compares as text.
+fn compared_array_of(element: i32) -> Option<i32> {
+    array_of(if element == 1043 { TEXT } else { element })
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -83,6 +118,11 @@ enum Tok {
     Open,
     Close,
     Comma,
+    /// `[` and `]`.
+    Bracket,
+    EndBracket,
+    /// A number, by the type PostgreSQL gives it: 23, 20 or 1700.
+    Num(i32),
     Other,
     /// A quoted literal, PostgreSQL's `unknown`.
     Str,
@@ -160,8 +200,29 @@ fn tokenize(sql: &str) -> Vec<Tok> {
             out.push(Tok::Ident(parts.pop(), name));
             continue;
         }
+        if c.is_ascii_digit() || (c == b'.' && bytes.get(i + 1).is_some_and(u8::is_ascii_digit)) {
+            let start = i;
+            while i < bytes.len()
+                && (bytes[i].is_ascii_alphanumeric()
+                    || matches!(bytes[i], b'.' | b'_')
+                    || (matches!(bytes[i], b'+' | b'-')
+                        && matches!(bytes[i - 1], b'e' | b'E')
+                        && bytes.get(i + 1).is_some_and(u8::is_ascii_digit)))
+            {
+                i += 1;
+            }
+            let text = &sql[start..i];
+            out.push(Tok::Num(match (text.parse::<i32>(), text.parse::<i64>()) {
+                (Ok(_), _) => 23,
+                (_, Ok(_)) => 20,
+                _ => 1700,
+            }));
+            continue;
+        }
         match c {
             b'(' => out.push(Tok::Open),
+            b'[' => out.push(Tok::Bracket),
+            b']' => out.push(Tok::EndBracket),
             b')' => out.push(Tok::Close),
             b',' => out.push(Tok::Comma),
             b':' if bytes.get(i + 1) == Some(&b':') => {
@@ -169,12 +230,29 @@ fn tokenize(sql: &str) -> Vec<Tok> {
                 i += 2;
                 continue;
             }
-            b'<' | b'>' | b'=' | b'!' | b'~' | b'+' | b'-' | b'*' | b'/' | b'%' | b'|' | b'&' => {
+            // `days := $1` is `days => $1`.
+            b':' if bytes.get(i + 1) == Some(&b'=') => {
+                out.push(Tok::Op("=>".to_string()));
+                i += 2;
+                continue;
+            }
+            b'<' | b'>' | b'=' | b'!' | b'~' | b'+' | b'-' | b'*' | b'/' | b'%' | b'|' | b'&' | b'@' | b'#' | b'?' | b'^' => {
                 let start = i;
                 while i < bytes.len()
-                    && matches!(bytes[i], b'<' | b'>' | b'=' | b'!' | b'~' | b'+' | b'-' | b'*' | b'/' | b'%' | b'|' | b'&')
+                    && matches!(
+                        bytes[i],
+                        b'<' | b'>' | b'=' | b'!' | b'~' | b'+' | b'-' | b'*' | b'/' | b'%' | b'|' | b'&' | b'@' | b'#' | b'?' | b'^'
+                    )
                 {
                     i += 1;
+                }
+                // `a=-$1`: an operator does not end in a sign unless it holds
+                // one of `~ ! @ # % ^ & | ?` too.
+                while i - start > 1
+                    && matches!(bytes[i - 1], b'+' | b'-')
+                    && !bytes[start..i].iter().any(|b| matches!(b, b'~' | b'!' | b'@' | b'#' | b'%' | b'^' | b'&' | b'|' | b'?'))
+                {
+                    i -= 1;
                 }
                 out.push(Tok::Op(sql[start..i].to_string()));
                 continue;
@@ -192,10 +270,9 @@ fn tokenize(sql: &str) -> Vec<Tok> {
 /// PostgreSQL resolves as text). A parameter that is an operand of any other
 /// expression there (`$1 + 1`, `-$1`) is not: its type is the expression's
 /// to decide, so it is not typed by the column it lands in.
-pub(super) fn whole_value_params(sql: &str, count: usize) -> Vec<bool> {
-    let toks = tokenize(sql);
+fn whole_value_params(toks: &[Tok], count: usize) -> Vec<bool> {
     let mut whole = vec![true; count];
-    let comparison = |t: &Tok| matches!(t, Tok::Op(op) if matches!(op.as_str(), "=" | "<>" | "!=" | "<" | ">" | "<=" | ">=" | "||"));
+    let comparison = |t: &Tok| matches!(t, Tok::Op(op) if matches!(op.as_str(), "=" | "<>" | "!=" | "<" | ">" | "<=" | ">=" | "||" | "@>" | "<@"));
     for (i, t) in toks.iter().enumerate() {
         let Tok::Param(n) = t else { continue };
         let before = i.checked_sub(1).and_then(|j| toks.get(j));
@@ -211,13 +288,315 @@ pub(super) fn whole_value_params(sql: &str, count: usize) -> Vec<bool> {
     whole
 }
 
+/// The type Bind gives an untyped parameter whose text looks like a number,
+/// for each of `$1 … $count`, and 0 for one left the bare number it looks
+/// like (`pg_params::push_text_param_literal`).
+///
+/// PostgreSQL reads an untyped value as the type of what it stands beside,
+/// as it does a quoted literal. A bare number is that for a number's column
+/// (and what a key look-up and an arithmetic operand are read from), and for
+/// nothing else: `iv = $1` bound to `0` compared an interval with an integer,
+/// and `r = $1` a `real` in double precision, where 41.4369 is not equal to
+/// itself.
+///
+/// Only where every place it stands in names the type for certain: beside a
+/// lone column or a cast, never beside an expression of one (`d - e = $1` is
+/// a number of days, not a date).
+pub(super) fn literal_types(database: &Database, sql: &str, count: usize) -> Box<[i32]> {
+    let mut placed = infer_where_placed(database, sql, &[]);
+    let toks = tokenize(sql);
+    let whole = whole_value_params(&toks, count);
+    let encl = enclosing(&toks);
+    let values_at = toks
+        .first()
+        .filter(|t| t.keyword("INSERT"))
+        .and_then(|_| toks.iter().position(|t| t.keyword("VALUES")));
+    let rel = relations(&toks);
+    let context = Context { database, toks: &toks, rel: &rel, scratch: &[], declared: &[] };
+    let mut certain: Vec<Option<Certain>> = vec![None; count];
+    for (i, t) in toks.iter().enumerate() {
+        let Tok::Param(n) = t else { continue };
+        crate::core::cancel::text_read(toks.len());
+        // `$1 IS NULL` takes any type: `r = $1 OR $1 IS NULL`.
+        if is_null_test(&toks, i) {
+            continue;
+        }
+        let Some(slot) = n.checked_sub(1).and_then(|k| certain.get_mut(k)) else { continue };
+        let here = match cast_call_type(&toks, i) {
+            Some(oid) => {
+                if let Some(place) = placed.get_mut(*n - 1).filter(|p| p.is_none()) {
+                    *place = oid;
+                }
+                Certain::Cast
+            }
+            None => match context.literal_beside(i) {
+                Some(oid) => {
+                    // (A boolean's text is quoted, and so typed text.)
+                    if let Some(place) = placed.get_mut(*n - 1).filter(|p| matches!(p, None | Some(16))) {
+                        *place = Some(oid);
+                    }
+                    Certain::Cast
+                }
+                None => match certain_type(&toks, &encl, values_at, i) {
+                    // One of several values of a type, or beside an expression
+                    // that says its own: `nullif(d, $1)`, `max(d) = $1`.
+                    Certain::No if matches!(context.parameter(i), Some((oid, Place::Value)) if placed.get(*n - 1) == Some(&Some(oid))) => {
+                        Certain::Item
+                    }
+                    certain => certain,
+                },
+            },
+        };
+        *slot = Some(slot.map_or(here, |so_far| so_far.min(here)));
+    }
+    (0..count)
+        .map(|k| {
+            let whole = whole.get(k).copied().unwrap_or(false);
+            let certain = certain[k].unwrap_or(Certain::No);
+            match placed.get(k).copied().flatten() {
+                // Only where the parameter is the slot's whole value: an
+                // operand of an expression there (`$1 + 1`, `-$1`) is the
+                // expression's to type, and typed text it made `'007' + 1`
+                // refuse where base and PostgreSQL store 8.
+                Some(25 | 1042 | 1043 | 19) if whole || certain == Certain::Cast => TEXT,
+                // A number, a boolean (`1` is true) and `money`.
+                Some(16 | 20 | 21 | 23 | 26 | 701 | 790 | 1700) | None => 0,
+                // Written `'…'::real`, which an assignment has no need of.
+                Some(700) if whole && certain == Certain::Compared => 700,
+                Some(700) => 0,
+                Some(oid) if crate::pg_params::array_element_oid(oid).is_some() => 0,
+                Some(oid) if certain == Certain::Cast || (whole && certain != Certain::No) => oid,
+                Some(_) => 0,
+            }
+        })
+        .collect()
+}
+
+/// Whether the parameter at token `i` is only tested for NULL there.
+fn is_null_test(toks: &[Tok], i: usize) -> bool {
+    let word = |k: usize, w: &str| toks.get(i + k).is_some_and(|t| t.keyword(w));
+    word(1, "IS") && (word(2, "NULL") || (word(2, "NOT") && word(3, "NULL")))
+}
+
+/// The type `CAST($n AS type)` names for the parameter at token `i`, as
+/// `$n::type` does; `Some(None)` for a cast to a type not known here. As a
+/// bare number, `CAST($1 AS bit(8))` bound to `101` was the bits of 101, and
+/// `CAST($1 AS text)` bound to `007` was `7`.
+fn cast_call_type(toks: &[Tok], i: usize) -> Option<Option<i32>> {
+    let cast = i >= 2 && toks[i - 1] == Tok::Open && toks[i - 2].keyword("CAST");
+    if !(cast && toks.get(i + 1).is_some_and(|t| t.keyword("AS"))) {
+        return None;
+    }
+    Some(type_at(toks, i + 2))
+}
+
+/// The OID of the type written at token `at`, all of its name read
+/// (`double precision`, `timestamp(3) with time zone`, `int[]`). An array of
+/// a type not known here is `text[]`: a client can send that, and it is read
+/// as the cast's.
+fn type_at(toks: &[Tok], at: usize) -> Option<i32> {
+    let Some(Tok::Ident(_, name)) = toks.get(at) else { return None };
+    let word = |k: usize, w: &str| toks.get(k).is_some_and(|t| t.keyword(w));
+    let mut end = at + 1;
+    let mut element = cast_oid(name, false);
+    if name.eq_ignore_ascii_case("double") && word(end, "PRECISION") {
+        element = Some(701);
+        end += 1;
+    } else if word(end, "VARYING") {
+        element = Some(if name.eq_ignore_ascii_case("bit") { 1562 } else { 1043 });
+        end += 1;
+    }
+    if toks.get(end) == Some(&Tok::Open) {
+        end = close_after(toks, end)? + 1;
+    }
+    if word(end, "WITH") && word(end + 1, "TIME") {
+        element = match element {
+            Some(1114) => Some(1184),
+            Some(1083) => Some(1266),
+            other => other,
+        };
+        end += 3;
+    } else if word(end, "WITHOUT") && word(end + 1, "TIME") {
+        end += 3;
+    }
+    if matches!(toks.get(end), Some(Tok::Bracket)) || word(end, "ARRAY") {
+        return Some(element.and_then(array_of).unwrap_or(1009));
+    }
+    element
+}
+
+/// How a parameter's place says its type ([`literal_types`]), the least
+/// certain first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Certain {
+    No,
+    /// A value for a column, an item of an `IN` list, or beside
+    /// `coalesce(column, …)`.
+    Item,
+    /// Compared with a lone column or a cast.
+    Compared,
+    /// Under a cast of its own.
+    Cast,
+}
+
+/// What the place of the parameter at token `i` says of its type.
+fn certain_type(toks: &[Tok], encl: &[(usize, usize)], values_at: Option<usize>, i: usize) -> Certain {
+    if toks.get(i + 1) == Some(&Tok::Cast) {
+        return Certain::Cast;
+    }
+    let (lo, hi) = around(toks, i);
+    // The operand ending at `end`.
+    let left = |end: usize| match toks.get(end) {
+        Some(Tok::Ident(..)) if end == 0 || matches!(toks[end - 1], Tok::Open | Tok::Comma | Tok::Ident(..)) => Certain::Compared,
+        _ => match operand_type_before(toks, end) {
+            Some(Operand::Type(_)) => Certain::Compared,
+            Some(Operand::ColumnAt(_)) => Certain::Item,
+            None => Certain::No,
+        },
+    };
+    if let Some(end) = compared_before(toks, lo) {
+        let found = left(end);
+        // `SET column = $1` assigns.
+        return if found == Certain::Compared && is_assigned(toks, encl, lo) { Certain::Item } else { found };
+    }
+    if let Some(at) = compared_after(toks, hi) {
+        let mut end = at + 1;
+        if toks.get(end) == Some(&Tok::Cast) {
+            end += 2;
+        }
+        let lone = matches!(toks.get(at), Some(Tok::Ident(..)))
+            && !matches!(toks.get(end), Some(Tok::Op(_) | Tok::Cast | Tok::Other | Tok::Bracket | Tok::Open));
+        return if lone { Certain::Compared } else { Certain::No };
+    }
+    if let Some(at) = between_column(toks, i) {
+        return left(at);
+    }
+    if let Some(at) = in_list_column(toks, i) {
+        return left(at).min(Certain::Item);
+    }
+    let in_a_tuple = values_at.is_some_and(|v| v < i)
+        && matches!(i.checked_sub(1).and_then(|j| toks.get(j)), Some(Tok::Open | Tok::Comma))
+        && matches!(toks.get(i + 1), Some(Tok::Close | Tok::Comma));
+    if in_a_tuple { Certain::Item } else { Certain::No }
+}
+
+/// Whether the `=` before token `at` assigns to a column: nothing but other
+/// assignments between it and a `SET`.
+fn is_assigned(toks: &[Tok], encl: &[(usize, usize)], at: usize) -> bool {
+    let scope = encl.get(at);
+    for j in (0..at).rev().filter(|&j| encl.get(j) == scope) {
+        if toks[j].keyword("SET") {
+            return true;
+        }
+        if ["WHERE", "ON", "HAVING", "SELECT", "WHEN", "THEN", "ELSE", "AND", "OR", "NOT", "RETURNING"].iter().any(|w| toks[j].keyword(w)) {
+            return false;
+        }
+    }
+    false
+}
+
+/// The parentheses a parameter at `i` stands alone in, `(i, i)` for none: it
+/// stands where they do, `SET v = ($1)`, `WHERE v = (($1))` (not a call's
+/// argument, `f($1)`).
+fn around(toks: &[Tok], i: usize) -> (usize, usize) {
+    let (mut lo, mut hi) = (i, i);
+    while lo > 0
+        && toks.get(lo - 1) == Some(&Tok::Open)
+        && toks.get(hi + 1) == Some(&Tok::Close)
+        && !(lo >= 2 && matches!(toks[lo - 2], Tok::Ident(..)) && !is_comparison(&toks[lo - 2]) && !toks[lo - 2].keyword("FROM"))
+    {
+        lo -= 1;
+        hi += 1;
+    }
+    (lo, hi)
+}
+
+/// Whether `t` is a comparison operator PostgreSQL resolves an unknown
+/// literal beside.
+fn compares(t: &Tok) -> bool {
+    matches!(t, Tok::Op(op) if matches!(op.as_str(), "=" | "<>" | "!=" | "<" | ">" | "<=" | ">="))
+}
+
+/// The last token of the operand compared with what starts at `lo`:
+/// `x = $1`, `x IS [NOT] DISTINCT FROM $1`.
+fn compared_before(toks: &[Tok], lo: usize) -> Option<usize> {
+    let before = |k: usize| lo.checked_sub(k).and_then(|j| toks.get(j));
+    if before(1).is_some_and(compares) {
+        return lo.checked_sub(2);
+    }
+    distinct_before(toks, lo)
+}
+
+/// [`compared_before`] for `x IS [NOT] DISTINCT FROM $1` alone.
+fn distinct_before(toks: &[Tok], lo: usize) -> Option<usize> {
+    let word = |k: usize, w: &str| lo.checked_sub(k).and_then(|j| toks.get(j)).is_some_and(|t| t.keyword(w));
+    if !(word(1, "FROM") && word(2, "DISTINCT")) {
+        return None;
+    }
+    let is = if word(3, "NOT") { 4 } else { 3 };
+    if word(is, "IS") { lo.checked_sub(is + 1) } else { None }
+}
+
+/// The first token of the operand compared with what ends at `hi`:
+/// `$1 = x`, `$1 IS [NOT] DISTINCT FROM x`.
+fn compared_after(toks: &[Tok], hi: usize) -> Option<usize> {
+    if toks.get(hi + 1).is_some_and(compares) {
+        return Some(hi + 2);
+    }
+    let word = |k: usize, w: &str| toks.get(hi + k).is_some_and(|t| t.keyword(w));
+    let distinct = if word(2, "NOT") { 3 } else { 2 };
+    (word(1, "IS") && word(distinct, "DISTINCT") && word(distinct + 1, "FROM")).then_some(hi + distinct + 2)
+}
+
+/// The token before the `[NOT] BETWEEN` whose bound the parameter at `i` is.
+fn between_column(toks: &[Tok], i: usize) -> Option<usize> {
+    let word = |k: usize, w: &str| i.checked_sub(k).and_then(|j| toks.get(j)).is_some_and(|t| t.keyword(w));
+    let between = if word(1, "BETWEEN") {
+        1
+    } else if word(1, "AND") && word(3, "BETWEEN") {
+        3
+    } else {
+        return None;
+    };
+    i.checked_sub(if word(between + 1, "NOT") { between + 2 } else { between + 1 })
+}
+
+/// The token before the `[NOT] IN` whose list the parameter at `i` is in.
+fn in_list_column(toks: &[Tok], i: usize) -> Option<usize> {
+    let mut k = i;
+    while k > 0 && matches!(toks[k - 1], Tok::Param(_) | Tok::Comma | Tok::Other | Tok::Num(_) | Tok::Str) {
+        k -= 1;
+    }
+    if !(k >= 2 && toks[k - 1] == Tok::Open && toks[k - 2].keyword("IN")) {
+        return None;
+    }
+    k.checked_sub(if k >= 3 && toks[k - 3].keyword("NOT") { 4 } else { 3 })
+}
+
 /// The OID a cast's type name stands for, `None` when it is not one of these.
 fn cast_oid(name: &str, array: bool) -> Option<i32> {
+    // `$1::oid[]`, which drivers send catalogue lookups with.
+    if array && name.eq_ignore_ascii_case("oid") {
+        return Some(1028);
+    }
     let base = match name.to_ascii_lowercase().as_str() {
         "int" | "int4" | "integer" => 23,
         "int8" | "bigint" => 20,
         "int2" | "smallint" => 21,
-        "text" | "varchar" | "char" | "bpchar" | "name" => 25,
+        "text" => 25,
+        "varchar" => 1043,
+        "char" | "character" | "bpchar" => 1042,
+        "name" => 19,
+        "oid" => 26,
+        "xid" => 28,
+        "cid" => 29,
+        "xid8" => 5069,
+        "regclass" => 2205,
+        "regtype" => 2206,
+        "regproc" => 24,
+        "regprocedure" => 2202,
+        "regnamespace" => 4089,
+        "regrole" => 4096,
         "bool" | "boolean" => 16,
         "uuid" => 2950,
         "numeric" | "decimal" => 1700,
@@ -252,6 +631,7 @@ fn cast_oid(name: &str, array: bool) -> Option<i32> {
         "tsrange" => 3908,
         "tstzrange" => 3910,
         "daterange" => 3912,
+        "tsvector" => 3614,
         _ => return None,
     };
     if !array {
@@ -353,16 +733,16 @@ impl Relations {
     }
 }
 
-/// For each token, the `(open, close)` of the parentheses around it, or
-/// `(0, len)` at the top level.
+/// For each token, the `(open, close)` of the parentheses or square brackets
+/// around it, or `(0, len)` at the top level.
 fn enclosing(toks: &[Tok]) -> Vec<(usize, usize)> {
     let top = (0usize, toks.len());
     let mut close_of = vec![toks.len(); toks.len()];
     let mut stack: Vec<usize> = Vec::new();
     for (k, t) in toks.iter().enumerate() {
         match t {
-            Tok::Open => stack.push(k),
-            Tok::Close => {
+            Tok::Open | Tok::Bracket => stack.push(k),
+            Tok::Close | Tok::EndBracket => {
                 if let Some(open) = stack.pop() {
                     close_of[open] = k;
                 }
@@ -373,11 +753,11 @@ fn enclosing(toks: &[Tok]) -> Vec<(usize, usize)> {
     let mut out = Vec::with_capacity(toks.len());
     let mut stack: Vec<usize> = Vec::new();
     for (k, t) in toks.iter().enumerate() {
-        if *t == Tok::Close {
+        if matches!(t, Tok::Close | Tok::EndBracket) {
             stack.pop();
         }
         out.push(stack.last().map_or(top, |&open| (open, close_of[open])));
-        if *t == Tok::Open {
+        if matches!(t, Tok::Open | Tok::Bracket) {
             stack.push(k);
         }
     }
@@ -533,6 +913,11 @@ fn column_oid(
                 && !crate::core::rql::nullable::is_hidden(&f.name)
                 && f.name.eq_ignore_ascii_case(name)
         }) {
+            // An `oid` is a `bigint` here.
+            // So is a `regclass`, and a value sent as text is a name.
+            if let Some(oid) = crate::core::rql::type_modifier::catalogue_type_of(field).filter(|oid| !matches!(oid, 18 | 19)) {
+                return Some(oid as i32);
+            }
             let ty: DbType = super::reported_type_of(field, &schema.json_columns);
             return Some(ty.pg_oid() as i32);
         }
@@ -547,13 +932,85 @@ fn column_at(database: &Database, rel: &Relations, scratch: &Scratch, toks: &[To
     }
 }
 
+/// The type of the element `col[i]`, `col[i][j]` or `col[lo:hi]` whose last
+/// bracket is at `end`.
+fn element_before(database: &Database, rel: &Relations, scratch: &Scratch, toks: &[Tok], end: usize) -> Option<i32> {
+    let mut at = end;
+    let mut slice = false;
+    while toks.get(at) == Some(&Tok::EndBracket) {
+        let mut depth = 0usize;
+        loop {
+            match toks.get(at)? {
+                Tok::EndBracket | Tok::Close => depth += 1,
+                Tok::Bracket | Tok::Open => depth -= 1,
+                // (A `:`: no other mark is met inside a subscript.)
+                Tok::Other if depth == 1 => slice = true,
+                _ => {}
+            }
+            if depth == 0 {
+                break;
+            }
+            at = at.checked_sub(1)?;
+        }
+        at = at.checked_sub(1)?;
+    }
+    // Of a larger expression (`1 + a[1] = $1`), not this one's type.
+    if at.checked_sub(1).and_then(|k| toks.get(k)).is_some_and(|t| matches!(t, Tok::Op(_) | Tok::Cast)) {
+        return None;
+    }
+    let oid = column_at(database, rel, scratch, toks, Some(at))?;
+    match crate::pg_params::array_element_oid(oid) {
+        _ if oid == 3802 => Some(oid),
+        Some(element) => Some(if slice { oid } else { element }),
+        None => None,
+    }
+}
+
 /// One OID per parameter `$1 … $N`, `N` being the larger of the highest
 /// placeholder and the number declared. See the module documentation.
 pub(super) fn infer(database: &Database, sql: &str, declared: &[i32], scratch: &Scratch) -> Vec<i32> {
-    infer_placed(database, sql, declared, scratch)
+    let mut placed = infer_placed(database, sql, declared, scratch);
+    if placed.iter().any(Option::is_none) && crate::core::rql::functions::has_functions(database) {
+        routine_arguments(database, sql, &mut placed);
+    }
+    placed
         .into_iter()
         .map(|o| o.unwrap_or(TEXT))
         .collect()
+}
+
+/// The types of the parameters of `placed` not known yet that are arguments of
+/// a routine of the database's own. Told `text`, a client that encodes each
+/// value as the type it is told (asyncpg) refused a number for an `int`.
+fn routine_arguments(database: &Database, sql: &str, placed: &mut [Option<i32>]) {
+    let toks = tokenize(sql);
+    let encl = enclosing(&toks);
+    for (at, t) in toks.iter().enumerate() {
+        let Tok::Param(n) = t else { continue };
+        let Some(slot) = n.checked_sub(1).and_then(|n| placed.get_mut(n)).filter(|slot| slot.is_none()) else { continue };
+        *slot = routine_argument(database, &toks, &encl, at).and_then(|oid| i32::try_from(oid).ok()).filter(|oid| decodable(*oid));
+    }
+}
+
+/// The type of the parameter at `at` when it is a whole argument of one.
+fn routine_argument(database: &Database, toks: &[Tok], encl: &[(usize, usize)], at: usize) -> Option<i64> {
+    let (open, close) = *encl.get(at)?;
+    if close >= toks.len() || toks.get(open) != Some(&Tok::Open) || !matches!(toks.get(at + 1)?, Tok::Comma | Tok::Close) {
+        return None;
+    }
+    let Tok::Ident(_, name) = toks.get(open.checked_sub(1)?)? else { return None };
+    let (label, array) = match toks.get(at.checked_sub(1)?)? {
+        Tok::Open | Tok::Comma => (None, false),
+        Tok::Op(op) if op == "=>" => match toks.get(at.checked_sub(2)?)? {
+            Tok::Ident(None, label) => (Some(label.to_ascii_lowercase()), false),
+            _ => return None,
+        },
+        t if t.keyword("VARIADIC") => (None, true),
+        _ => return None,
+    };
+    crate::core::cancel::text_read(close - open);
+    let commas = |to: usize| (open + 1..to).filter(|&j| toks[j] == Tok::Comma && encl.get(j) == Some(&(open, close))).count();
+    database.functions.argument_oid(&name.to_ascii_lowercase(), commas(close) + 1, commas(at), label.as_deref(), array)
 }
 
 /// [`infer`] without its fallback: `None` for a parameter whose position
@@ -577,12 +1034,33 @@ fn infer_placed(database: &Database, sql: &str, declared: &[i32], scratch: &Scra
     let mut oids: Vec<Option<i32>> = (0..count)
         .map(|i| declared.get(i).copied().filter(|o| *o != 0))
         .collect();
+    // An `INSERT` within the statement (`WITH x AS (INSERT …)`, `WITH … INSERT
+    // …`) by itself first: its rows are read by its own columns.
+    for at in (1..toks.len()).filter(|i| toks[*i].keyword("INSERT") && toks.get(i + 1).is_some_and(|t| t.keyword("INTO"))) {
+        let mut depth = 0usize;
+        let inside = toks[at..].iter().take_while(|t| {
+            match t {
+                Tok::Open => depth += 1,
+                Tok::Close if depth == 0 => return false,
+                Tok::Close => depth -= 1,
+                _ => {}
+            }
+            true
+        });
+        let inside: Vec<Tok> = inside.cloned().collect();
+        oids = infer_tokens(database, &inside, declared, scratch, oids);
+    }
+    infer_tokens(database, &toks, declared, scratch, oids)
+}
+
+/// [`infer_placed`] of the statement `toks`, for those of `oids` not known.
+fn infer_tokens(database: &Database, toks: &[Tok], declared: &[i32], scratch: &Scratch, mut oids: Vec<Option<i32>>) -> Vec<Option<i32>> {
     if oids.iter().all(Option::is_some) {
         return oids;
     }
 
-    let rel = relations(&toks);
-    let insert_columns = insert_columns(database, &toks);
+    let rel = relations(toks);
+    let insert_columns = insert_columns(database, toks);
 
     let set = |n: usize, oid: Option<i32>, oids: &mut Vec<Option<i32>>| {
         if n == 0 || n > oids.len() || oids[n - 1].is_some() {
@@ -603,7 +1081,7 @@ fn infer_placed(database: &Database, sql: &str, declared: &[i32], scratch: &Scra
         let mut alone: Result<Option<usize>, ()> = Ok(None);
         let place = |alone: Result<Option<usize>, ()>, position: usize, oids: &mut Vec<Option<i32>>| {
             if let Ok(Some(n)) = alone {
-                let oid = columns.get(position).and_then(|c| column_oid(database, &rel, scratch, None, c, None));
+                let oid = columns.get(position).and_then(|c| written_oid(database, &rel, scratch, c));
                 set(n, oid, oids);
             }
         };
@@ -631,7 +1109,7 @@ fn infer_placed(database: &Database, sql: &str, declared: &[i32], scratch: &Scra
                 Tok::Param(n) if depth == 1 => {
                     let oid = columns
                         .get(position)
-                        .and_then(|c| column_oid(database, &rel, scratch, None, c, None));
+                        .and_then(|c| written_oid(database, &rel, scratch, c));
                     set(*n, oid, &mut oids);
                     alone = Err(());
                 }
@@ -651,19 +1129,28 @@ fn infer_placed(database: &Database, sql: &str, declared: &[i32], scratch: &Scra
         }
     }
 
-    let encl = enclosing(&toks);
+    let encl = enclosing(toks);
+    let context = Context { database, toks: toks, rel: &rel, scratch, declared };
     for (i, t) in toks.iter().enumerate() {
         let Tok::Param(n) = t else { continue };
         let n = *n;
+        // Declared, or known from an earlier place.
+        if n == 0 || oids.get(n - 1).is_none_or(Option::is_some) {
+            continue;
+        }
         let prev = |k: usize| i.checked_sub(k).and_then(|j| toks.get(j));
 
         // `$n::type` — the cast is what the client asked for.
         if toks.get(i + 1) == Some(&Tok::Cast) {
-            if let Some(Tok::Ident(_, ty)) = toks.get(i + 2) {
-                let array = matches!(toks.get(i + 3), Some(Tok::Other));
-                set(n, cast_oid(ty, array), &mut oids);
+            if matches!(toks.get(i + 2), Some(Tok::Ident(..))) {
+                set(n, type_at(toks, i + 2), &mut oids);
                 continue;
             }
+        }
+        // `CAST($n AS type)`.
+        if let Some(Some(oid)) = cast_call_type(toks, i) {
+            set(n, Some(oid), &mut oids);
+            continue;
         }
         // LIMIT / OFFSET.
         if prev(1).is_some_and(|p| p.keyword("LIMIT") || p.keyword("OFFSET")) {
@@ -692,7 +1179,12 @@ fn infer_placed(database: &Database, sql: &str, declared: &[i32], scratch: &Scra
         // them. n8n's outbox drain binds `make_interval(secs => $1)`; told
         // `text`, a client that types its binds (tokio-postgres, JDBC,
         // Npgsql) refused to send a number.
-        if let Some(oid) = make_interval_arg(&toks, &encl, i).or_else(|| set_config_arg(&toks, &encl, i)) {
+        if let Some(oid) = make_interval_arg(toks, &encl, i).or_else(|| set_config_arg(toks, &encl, i)) {
+            set(n, Some(oid), &mut oids);
+            continue;
+        }
+        // By the type of the expression it stands beside, or of its fellows.
+        if let Some((oid, _)) = context.parameter(i) {
             set(n, Some(oid), &mut oids);
             continue;
         }
@@ -704,8 +1196,8 @@ fn infer_placed(database: &Database, sql: &str, declared: &[i32], scratch: &Scra
             && prev(2).is_some_and(|p| p.keyword("ANY") || p.keyword("ALL") || p.keyword("SOME"))
             && prev(3).is_some_and(is_comparison)
         {
-            let element = column_at(database, &rel, scratch, &toks, i.checked_sub(4));
-            let array = element.and_then(array_of);
+            let element = column_at(database, &rel, scratch, toks, i.checked_sub(4));
+            let array = element.and_then(compared_array_of);
             if array.is_some() {
                 set(n, array, &mut oids);
                 continue;
@@ -713,20 +1205,12 @@ fn infer_placed(database: &Database, sql: &str, declared: &[i32], scratch: &Scra
         }
         // A parameter alone in parentheses stands where they do:
         // `SET v = ($1)`, `WHERE v = (($1))` (not a call's argument, `f($1)`).
-        let (mut lo, mut hi) = (i, i);
-        while lo > 0
-            && toks.get(lo - 1) == Some(&Tok::Open)
-            && toks.get(hi + 1) == Some(&Tok::Close)
-            && !(lo >= 2 && matches!(toks[lo - 2], Tok::Ident(..)) && !is_comparison(&toks[lo - 2]))
-        {
-            lo -= 1;
-            hi += 1;
-        }
+        let (lo, hi) = around(toks, i);
         let before = |k: usize| lo.checked_sub(k).and_then(|j| toks.get(j));
         // `col <op> $n`, `col NOT LIKE $n`.
         if before(1).is_some_and(is_comparison) {
             let col = if before(2).is_some_and(|p| p.keyword("NOT")) { lo.checked_sub(3) } else { lo.checked_sub(2) };
-            if let Some(oid) = column_at(database, &rel, scratch, &toks, col) {
+            if let Some(oid) = column_at(database, &rel, scratch, toks, col) {
                 set(n, Some(oid), &mut oids);
                 continue;
             }
@@ -734,8 +1218,15 @@ fn infer_placed(database: &Database, sql: &str, declared: &[i32], scratch: &Scra
             // `lower(s) LIKE $1`): the parameter is text, as PostgreSQL
             // resolves an unknown beside text. Inlined as the number its
             // text looked like, it met the text as `text = integer` (42883).
-            if before(2) == Some(&Tok::Close) && text_call_before(&toks, lo - 2) {
+            if before(2) == Some(&Tok::Close) && text_call_before(toks, lo - 2) {
                 set(n, Some(TEXT), &mut oids);
+                continue;
+            }
+            // `js['k'] = $n`, `a[2] = $n`, assigned or compared.
+            if before(2) == Some(&Tok::EndBracket)
+                && let Some(oid) = element_before(database, &rel, scratch, toks, lo - 2)
+            {
+                set(n, Some(oid), &mut oids);
                 continue;
             }
             // `x::type <op> $n`, `coalesce(col, …) <op> $n`, `CASE … THEN 'a'
@@ -743,13 +1234,13 @@ fn infer_placed(database: &Database, sql: &str, declared: &[i32], scratch: &Scra
             // say it (`operand_type_before`). `coalesce(s, 'none') = $1` and
             // `(dt::text) = $1` bound to a value that looks like a number
             // were refused as `text = integer`.
-            match lo.checked_sub(2).and_then(|end| operand_type_before(&toks, end)) {
+            match lo.checked_sub(2).and_then(|end| operand_type_before(toks, end)) {
                 Some(Operand::Type(oid)) => {
                     set(n, Some(oid), &mut oids);
                     continue;
                 }
                 Some(Operand::ColumnAt(at)) => {
-                    if let Some(oid) = column_at(database, &rel, scratch, &toks, Some(at)) {
+                    if let Some(oid) = column_at(database, &rel, scratch, toks, Some(at)) {
                         set(n, Some(oid), &mut oids);
                         continue;
                     }
@@ -766,6 +1257,44 @@ fn infer_placed(database: &Database, sql: &str, declared: &[i32], scratch: &Scra
                 continue;
             }
         }
+        // `x IS [NOT] DISTINCT FROM $n`, as `x = $n`.
+        if let Some(end) = distinct_before(toks, lo) {
+            let of_operand = || match operand_type_before(toks, end) {
+                Some(Operand::Type(oid)) => Some(oid),
+                Some(Operand::ColumnAt(at)) => column_at(database, &rel, scratch, toks, Some(at)),
+                None => None,
+            };
+            let text = || {
+                (matches!(toks.get(end), Some(Tok::Str | Tok::Param(_)))
+                    || (toks.get(end) == Some(&Tok::Close) && text_call_before(toks, end)))
+                .then_some(TEXT)
+            };
+            if let Some(oid) = column_at(database, &rel, scratch, toks, Some(end)).or_else(of_operand).or_else(text) {
+                set(n, Some(oid), &mut oids);
+                continue;
+            }
+        }
+        // `$n <op> x::type`: the cast's type, not the column's under it.
+        if let Some(at) = compared_after(toks, hi)
+            && toks.get(at + 1) == Some(&Tok::Cast)
+            && let Some(Tok::Ident(None, ty)) = toks.get(at + 2)
+            && !matches!(toks.get(at + 3), Some(Tok::Op(_) | Tok::Cast | Tok::Other | Tok::Bracket | Tok::Open))
+            && let Some(oid) = cast_oid(ty, false)
+        {
+            set(n, Some(oid), &mut oids);
+            continue;
+        }
+        // `$n IS [NOT] DISTINCT FROM col`.
+        if !toks.get(hi + 1).is_some_and(is_comparison)
+            && let Some(at) = compared_after(toks, hi)
+            && let Some(oid) = column_at(database, &rel, scratch, toks, Some(at)).or_else(|| {
+                let unknown = matches!(toks.get(at), Some(Tok::Str | Tok::Param(_))) && toks.get(at + 1) != Some(&Tok::Cast);
+                unknown.then_some(TEXT)
+            })
+        {
+            set(n, Some(oid), &mut oids);
+            continue;
+        }
         // `$n <op> 'x'`, `$n <op> $m`, as above.
         if matches!(toks.get(hi + 1), Some(Tok::Op(op)) if matches!(op.as_str(), "=" | "<>" | "!=" | "<" | ">" | "<=" | ">="))
             && matches!(toks.get(hi + 2), Some(Tok::Str | Tok::Param(_)))
@@ -776,7 +1305,7 @@ fn infer_placed(database: &Database, sql: &str, declared: &[i32], scratch: &Scra
         }
         // `$n <op> col`.
         if toks.get(hi + 1).is_some_and(is_comparison) {
-            if let Some(oid) = column_at(database, &rel, scratch, &toks, Some(hi + 2)) {
+            if let Some(oid) = column_at(database, &rel, scratch, toks, Some(hi + 2)) {
                 set(n, Some(oid), &mut oids);
                 continue;
             }
@@ -788,7 +1317,7 @@ fn infer_placed(database: &Database, sql: &str, declared: &[i32], scratch: &Scra
             && toks.get(in_at + 2).is_some_and(|t| t.keyword("SELECT"))
             && toks.get(in_at + 4).is_some_and(|t| t.keyword("FROM"))
         {
-            if let Some(oid) = column_at(database, &rel, scratch, &toks, Some(in_at + 3)) {
+            if let Some(oid) = column_at(database, &rel, scratch, toks, Some(in_at + 3)) {
                 set(n, Some(oid), &mut oids);
                 continue;
             }
@@ -802,18 +1331,18 @@ fn infer_placed(database: &Database, sql: &str, declared: &[i32], scratch: &Scra
         } else {
             None
         };
-        if let Some(oid) = column_at(database, &rel, scratch, &toks, between_col) {
+        if let Some(oid) = column_at(database, &rel, scratch, toks, between_col) {
             set(n, Some(oid), &mut oids);
             continue;
         }
         // `col [NOT] IN (…, $n, …)`: back over the list to its parenthesis.
         let mut k = i;
-        while k > 0 && matches!(toks[k - 1], Tok::Param(_) | Tok::Comma | Tok::Other | Tok::Str) {
+        while k > 0 && matches!(toks[k - 1], Tok::Param(_) | Tok::Comma | Tok::Other | Tok::Num(_) | Tok::Str) {
             k -= 1;
         }
         if k >= 2 && toks[k - 1] == Tok::Open && toks[k - 2].keyword("IN") {
             let col = if k >= 4 && toks[k - 3].keyword("NOT") { k - 4 } else { k - 3 };
-            if let Some(oid) = column_at(database, &rel, scratch, &toks, Some(col)) {
+            if let Some(oid) = column_at(database, &rel, scratch, toks, Some(col)) {
                 set(n, Some(oid), &mut oids);
             }
         }
@@ -976,7 +1505,7 @@ fn operand_type_before(toks: &[Tok], end: usize) -> Option<Operand> {
                 }
             }
             let alone = start == floor
-                || !matches!(toks.get(start - 1), Some(Tok::Op(_)) | Some(Tok::Cast) | Some(Tok::Other));
+                || !matches!(toks.get(start - 1), Some(Tok::Op(_) | Tok::Cast | Tok::Other | Tok::Num(_)));
             alone.then_some(Operand::Type(oid))
         }
         // `f(…)`
@@ -1073,9 +1602,32 @@ fn insert_columns(database: &Database, toks: &[Tok]) -> Option<(Vec<String>, usi
     if !toks.first()?.keyword("INSERT") {
         return None;
     }
-    let into = toks.iter().position(|t| t.keyword("INTO"))?;
     let values = toks.iter().position(|t| t.keyword("VALUES"))?;
-    if values == into + 2 {
+    Some((insert_target_columns(database, toks)?, values))
+}
+
+/// Ends the name of a column of which an element is written (`a[1]`), before
+/// a `:` where it is a slice (`a[1:2]`).
+const OF_ELEMENT: char = '\u{1}';
+
+/// The type of the value an `INSERT` gives `column`, one of
+/// [`insert_target_columns`].
+fn written_oid(database: &Database, rel: &Relations, scratch: &Scratch, column: &str) -> Option<i32> {
+    let Some((name, slice)) = column.split_once(OF_ELEMENT) else {
+        return column_oid(database, rel, scratch, None, column, None);
+    };
+    let oid = column_oid(database, rel, scratch, None, name, None)?;
+    if oid == 3802 || !slice.is_empty() { Some(oid) } else { crate::pg_params::array_element_oid(oid) }
+}
+
+/// The columns an `INSERT` writes, in the order of its rows: those it lists,
+/// or the table's writable ones.
+fn insert_target_columns(database: &Database, toks: &[Tok]) -> Option<Vec<String>> {
+    let into = toks.iter().position(|t| t.keyword("INTO"))?;
+    // `INTO t AS x (a, b)`.
+    let list = if toks.get(into + 2).is_some_and(|t| t.keyword("AS")) { into + 4 } else { into + 2 };
+    let listed = toks.get(list) == Some(&Tok::Open) && !toks.get(list + 1).is_some_and(|t| t.keyword("SELECT"));
+    if !listed {
         let Some(Tok::Ident(_, table)) = toks.get(into + 1) else {
             return None;
         };
@@ -1091,25 +1643,49 @@ fn insert_columns(database: &Database, toks: &[Tok]) -> Option<(Vec<String>, usi
             })
             .collect();
         fields.sort_by_key(|f| f.write_order);
-        return Some((fields.iter().map(|f| f.name.clone()).collect(), values));
+        return Some(fields.iter().map(|f| f.name.clone()).collect());
     }
-    if toks.get(into + 2) != Some(&Tok::Open) {
-        return None;
-    }
-    let mut columns = Vec::new();
-    for t in &toks[into + 3..values] {
+    let mut columns: Vec<String> = Vec::new();
+    let mut depth = 0usize;
+    for t in &toks[list + 1..] {
         match t {
+            Tok::Bracket => {
+                if depth == 0
+                    && let Some(column) = columns.last_mut()
+                    && !column.contains(OF_ELEMENT)
+                {
+                    column.push(OF_ELEMENT);
+                }
+                depth += 1;
+            }
+            Tok::EndBracket => depth = depth.saturating_sub(1),
+            // (A `:`, as in `element_before`.)
+            Tok::Other if depth == 1 => {
+                if let Some(column) = columns.last_mut()
+                    && !column.ends_with(':')
+                {
+                    column.push(':');
+                }
+            }
+            _ if depth > 0 => {}
             Tok::Ident(_, name) => columns.push(name.clone()),
             Tok::Close => break,
             _ => {}
         }
     }
-    Some((columns, values))
+    Some(columns)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cast_to_an_array_of_oids_names_the_arrays_type() {
+        assert_eq!(cast_oid("oid", true), Some(1028));
+        assert_eq!(cast_oid("OID", true), Some(1028));
+        assert_eq!(cast_oid("int", true), Some(1007));
+    }
 
     #[test]
     fn tokens_see_through_quotes_and_comments() {
@@ -1187,7 +1763,67 @@ mod tests {
         assert_eq!(cast_oid("BIGINT", false), Some(20));
         assert_eq!(cast_oid("uuid", true), Some(2951));
         assert_eq!(cast_oid("inet", false), Some(869));
+        assert_eq!(cast_oid("regclass", false), Some(2205));
         assert_eq!(cast_oid("geometry", false), None);
+    }
+
+    #[test]
+    fn a_place_says_how_certain_its_type_is() {
+        let at = |sql: &str| {
+            let toks = tokenize(sql);
+            let encl = enclosing(&toks);
+            let values_at =
+                toks.first().filter(|t| t.keyword("INSERT")).and_then(|_| toks.iter().position(|t| t.keyword("VALUES")));
+            let i = toks.iter().position(|t| matches!(t, Tok::Param(_))).unwrap();
+            certain_type(&toks, &encl, values_at, i)
+        };
+        for sql in [
+            "SELECT 1 FROM t WHERE r = $1",
+            "SELECT 1 FROM t WHERE t.r = ($1) AND k = 2",
+            "SELECT 1 FROM t WHERE $1 <= r",
+            "SELECT 1 FROM t WHERE $1 = k::text",
+            "SELECT 1 FROM t WHERE x::real = $1",
+            "SELECT 1 FROM t WHERE r IS NOT DISTINCT FROM $1",
+            "SELECT 1 FROM t WHERE $1 IS DISTINCT FROM r",
+            "SELECT 1 FROM t WHERE r NOT BETWEEN 1 AND $1",
+            "UPDATE t SET a = 1 WHERE r = $1",
+            "UPDATE t SET a = (SELECT 1 FROM u WHERE r = $1)",
+        ] {
+            assert_eq!(at(sql), Certain::Compared, "{sql}");
+        }
+        for sql in [
+            "UPDATE t SET a = 1, r = $1 WHERE k = 2",
+            "INSERT INTO t (a, b) VALUES (1, $1)",
+            "INSERT INTO t (a) VALUES (1) ON CONFLICT (a) DO UPDATE SET r = $1",
+            "SELECT 1 FROM t WHERE r NOT IN (1, $1)",
+            "SELECT 1 FROM t WHERE greatest(r, d) = $1",
+        ] {
+            assert_eq!(at(sql), Certain::Item, "{sql}");
+        }
+        for sql in [
+            "SELECT 1 FROM t WHERE d - e = $1",
+            "SELECT 1 FROM t WHERE $1 = d - e",
+            "SELECT 1 FROM t WHERE a[1] = $1",
+            "SELECT 1 FROM t WHERE abs($1) = r",
+            "SELECT 1 FROM t WHERE r = ANY($1)",
+            "SELECT 1 FROM t LIMIT $1",
+            "SELECT $1",
+        ] {
+            assert_eq!(at(sql), Certain::No, "{sql}");
+        }
+        assert_eq!(at("SELECT $1::interval * 2"), Certain::Cast);
+        let cast = |sql: &str| {
+            let toks = tokenize(sql);
+            let i = toks.iter().position(|t| matches!(t, Tok::Param(_))).unwrap();
+            (cast_call_type(&toks, i), is_null_test(&toks, i))
+        };
+        assert_eq!(cast("SELECT CAST($1 AS bit(8))"), (Some(Some(1560)), false));
+        assert_eq!(cast("SELECT CAST($1 AS character varying(3))"), (Some(Some(1043)), false));
+        assert_eq!(cast("SELECT CAST($1 AS date[])"), (Some(Some(1182)), false));
+        assert_eq!(cast("SELECT CAST($1 AS double precision)"), (Some(Some(701)), false));
+        assert_eq!(cast("SELECT f($1)"), (None, false));
+        assert_eq!(cast("SELECT 1 WHERE $1 IS NOT NULL"), (None, true));
+        assert_eq!(cast("SELECT 1 WHERE $1 IS NOT DISTINCT FROM r"), (None, false));
     }
 
     #[test]

@@ -97,6 +97,44 @@ pub const CUSTOMER_KEYS_V1: &str = "customer_keys_v1";
 /// says so before any table is opened.
 pub const COLUMNAR_V1: &str = "columnar_v1";
 
+/// An analytics table in the directory has a `bigint` time column and a
+/// `time_unit` (`rql::analytics::TimeUnit`): its partitions' bounds are
+/// numbers of that unit. An older build takes the table for one with no time
+/// column, makes no partition for its rows and never drops one.
+pub const ANALYTICS_TIME_UNIT_V1: &str = "analytics_time_unit_v1";
+
+/// A continuous materialized view in the directory keeps the values of a
+/// DISTINCT aggregate (`rql::rollups::Distinct`). An older build would not
+/// find those columns, and would keep a dropped partition's rows without
+/// them.
+pub const ROLLUP_DISTINCT_V1: &str = "rollup_distinct_v1";
+
+/// A column-only table in the directory has a PRIMARY KEY or a UNIQUE
+/// constraint (`columnar::store::keys`). A build before 1.3.0 would write
+/// rows into it without looking for their keys in its row groups.
+pub const COLUMN_ONLY_KEYS_V1: &str = "column_only_keys_v1";
+
+/// A table in the directory has a `UNIQUE NULLS NOT DISTINCT` constraint or
+/// index (`UniqueKey::nulls_equal`). A build before 1.3.0 would take it for
+/// a plain one and let the second NULL in.
+pub const UNIQUE_NULLS_V1: &str = "unique_nulls_not_distinct_v1";
+
+/// A table in the directory has an exclusion constraint
+/// (`UniqueKey::exclusion`). A build before 1.3.0 would hold its columns
+/// unique, which refuses rows that may stand.
+pub const EXCLUSION_V1: &str = "exclusion_constraints_v1";
+
+/// A table in the directory is partitioned by a `numeric`, `double
+/// precision`, `time` or `bytea` column. A build before 1.3.0 knows no such
+/// key: it would read the parent as a table with no rows.
+pub const PARTITION_KEY_TYPES_V1: &str = "partition_key_types_v1";
+
+/// A view, a policy or a declaration of a table in the directory calls one
+/// function of several of its name, or a polymorphic one, under the name that
+/// means it alone (`rql::overloads::pinned`). A build before 1.3.0 finds no
+/// function of that name.
+pub const NAMED_CALLS_V1: &str = "calls_by_signature_v1";
+
 /// The flags a licensed crate may make known at run time, through
 /// [`register_licensed`]. Every other flag is decided by this build's
 /// features alone.
@@ -133,7 +171,118 @@ const DESCRIBED: &[(&str, &str)] = &[
     (VAULT_V1, "secret vaults (the enterprise build, feature `vault`)"),
     (CUSTOMER_KEYS_V1, "customer-controlled databases encrypted at rest (Cargo feature `tde`)"),
     (COLUMNAR_V1, "columnar tables (Cargo feature `columnar`)"),
+    (COLUMN_ONLY_KEYS_V1, "column-only tables with a PRIMARY KEY or UNIQUE constraint"),
+    (UNIQUE_NULLS_V1, "UNIQUE constraints and indexes with NULLS NOT DISTINCT"),
+    (EXCLUSION_V1, "exclusion constraints (EXCLUDE USING …)"),
+    (ANALYTICS_TIME_UNIT_V1, "analytics tables whose time column is a bigint with a time_unit"),
+    (ROLLUP_DISTINCT_V1, "continuous materialized views with DISTINCT aggregates"),
+    (PARTITION_KEY_TYPES_V1, "tables partitioned by a numeric, double precision, time or bytea column"),
+    (NAMED_CALLS_V1, "views, policies, triggers, defaults, checks and indexes that call one function of several of its name"),
 ];
+
+/// The first released version that opens a directory carrying each flag. A
+/// new flag gets its line here with the version it ships in, or going back to
+/// an older program could not be refused ([`oldest_version`]).
+const FIRST_VERSION: &[(&str, [u16; 3])] = &[
+    (INDEX_STORE_V1, [1, 0, 0]),
+    (NUMERIC_OWN_SCALE_V1, [1, 0, 0]),
+    (COMPOSITE_FOREIGN_KEY_V1, [1, 0, 1]),
+    (COMPRESSED_VALUES_V1, [1, 1, 0]),
+    (SHARD_V1, [1, 1, 0]),
+    (LEDGER_V1, [1, 1, 0]),
+    (ENCRYPTED_VALUES_V1, [1, 1, 0]),
+    (VAULT_V1, [1, 1, 0]),
+    (CUSTOMER_KEYS_V1, [1, 2, 0]),
+    (NUMERIC_WIDE_V1, [1, 2, 9]),
+    (COLUMNAR_V1, [1, 2, 9]),
+    (ANALYTICS_TIME_UNIT_V1, [1, 3, 0]),
+    (ROLLUP_DISTINCT_V1, [1, 3, 0]),
+    (COLUMN_ONLY_KEYS_V1, [1, 3, 0]),
+    (UNIQUE_NULLS_V1, [1, 3, 0]),
+    (EXCLUSION_V1, [1, 3, 0]),
+    (PARTITION_KEY_TYPES_V1, [1, 3, 0]),
+    (NAMED_CALLS_V1, [1, 3, 0]),
+];
+
+/// What a directory with no flag answers: the first version that reads the
+/// flags at all.
+const FIRST_WITH_FLAGS: [u16; 3] = [1, 0, 0];
+
+/// Where the bases of branches are kept (`branch::BASES_DIR`, a module that a
+/// build without branches does not have).
+const BRANCH_BASES_DIR: &str = ".rdb_branch_bases";
+
+/// The oldest version that opens everything under the data directory `root`,
+/// as `major.minor.patch`: what `--data-dir-oldest DIR` prints, asked before a
+/// program is replaced by an older one. Reads the flags of the default
+/// database (the root itself), of every other database in it and of the bases
+/// kept for branches. Takes no lock and writes nothing, so a running server's
+/// directory can be asked about.
+///
+/// An error is no answer, and never "any version": a directory that is no
+/// data directory, one of its databases that cannot be read (a
+/// customer-controlled one whose key is not there), a damaged flag file, or a
+/// flag from a version later than this one.
+pub fn oldest_version(root: &Path) -> Result<String, String> {
+    const CATALOGUE: &str = "db_data_schema.db";
+    let holds = |dir: &Path| -> Result<bool, String> {
+        match std::fs::symlink_metadata(dir.join(CATALOGUE)) {
+            Ok(_) => Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(format!("{} could not be read: {e}", dir.display())),
+        }
+    };
+    let below = |dir: &Path| -> Result<Vec<std::path::PathBuf>, String> {
+        let failed = |e: io::Error| format!("{} could not be read: {e}", dir.display());
+        let mut found = Vec::new();
+        for entry in std::fs::read_dir(dir).map_err(failed)? {
+            let path = entry.map_err(failed)?.path();
+            match std::fs::metadata(&path) {
+                Ok(m) if m.is_dir() => found.push(path),
+                Ok(_) => {}
+                // Dropped or renamed since it was listed: the server may run.
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(format!("{} could not be read: {e}", path.display())),
+            }
+        }
+        Ok(found)
+    };
+
+    if !holds(root)? {
+        return Err(format!("{} is not a data directory: it has no {CATALOGUE}", root.display()));
+    }
+    let mut databases = vec![root.to_path_buf()];
+    for dir in below(root)? {
+        let name = dir.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        if name == BRANCH_BASES_DIR {
+            databases.extend(below(&dir)?);
+        } else if holds(&dir)? {
+            databases.push(dir);
+        } else if root.join(".rdb_tde").join(format!("{name}.key")).exists() {
+            // Its file names are encrypted while the key is not there, the
+            // flag file's too.
+            return Err(format!(
+                "the database \"{name}\" is encrypted with its customer's key and is locked now, so what it \
+                 uses cannot be read; ask while its server runs"
+            ));
+        }
+    }
+
+    let mut oldest = FIRST_WITH_FLAGS;
+    for dir in databases {
+        for flag in flags(&dir).map_err(|e| format!("{}: {e}", dir.display()))? {
+            let Some((_, first)) = FIRST_VERSION.iter().find(|(name, _)| *name == flag) else {
+                return Err(format!(
+                    "{} uses the on-disk feature {flag}, which this program does not know; ask the newest \
+                     version that ran on it",
+                    dir.display()
+                ));
+            };
+            oldest = oldest.max(*first);
+        }
+    }
+    Ok(format!("{}.{}.{}", oldest[0], oldest[1], oldest[2]))
+}
 
 /// The flags this build understands: those its features decide, and the
 /// licensed ones installed hooks registered.
@@ -151,7 +300,10 @@ fn built_in() -> &'static [&'static str] {
         if cfg!(feature = "persistent_indexes") {
             k.push(INDEX_STORE_V1);
         }
-        k.extend([NUMERIC_OWN_SCALE_V1, NUMERIC_WIDE_V1, COMPOSITE_FOREIGN_KEY_V1]);
+        k.extend([NUMERIC_OWN_SCALE_V1, NUMERIC_WIDE_V1, COMPOSITE_FOREIGN_KEY_V1, ANALYTICS_TIME_UNIT_V1, ROLLUP_DISTINCT_V1, UNIQUE_NULLS_V1]);
+        k.push(PARTITION_KEY_TYPES_V1);
+        k.push(EXCLUSION_V1);
+        k.push(NAMED_CALLS_V1);
         if cfg!(feature = "storage_compression") {
             k.push(COMPRESSED_VALUES_V1);
         }
@@ -163,6 +315,7 @@ fn built_in() -> &'static [&'static str] {
         }
         if cfg!(feature = "columnar") {
             k.push(COLUMNAR_V1);
+            k.push(COLUMN_ONLY_KEYS_V1);
         }
         k
     })
@@ -248,9 +401,53 @@ pub fn require(dir: &Path, flag: &str) -> io::Result<()> {
         return Ok(());
     }
     set.push(flag.to_string());
+    write(dir, &set)?;
+    copy_flags(dir, &set);
+    Ok(())
+}
+
+/// The backup locations of the databases open here, by the database's
+/// directory: what is in their tables' files needs the same flags.
+static COPIES: parking_lot::Mutex<Vec<(std::path::PathBuf, Vec<std::path::PathBuf>)>> = parking_lot::Mutex::new(Vec::new());
+
+/// Gives each backup location in `copies` the flags `dir` has, now and
+/// whenever [`require`] sets one. None: `dir` has no backup location any more.
+pub fn copy_to(dir: &Path, copies: &[String]) -> Result<(), String> {
+    let _write = WRITE.lock();
+    {
+        let mut all = COPIES.lock();
+        all.retain(|(of, _)| of != dir);
+        if copies.is_empty() {
+            return Ok(());
+        }
+        all.push((dir.to_path_buf(), copies.iter().map(std::path::PathBuf::from).collect()));
+    }
+    let set = flags(dir)?;
+    copy_flags(dir, &set);
+    Ok(())
+}
+
+/// Adds `set` to the flags of `dir`'s backup locations. One that cannot be
+/// written is no complete copy, and the database goes on.
+fn copy_flags(dir: &Path, set: &[String]) {
+    let copies = COPIES.lock().iter().find(|(of, _)| of == dir).map(|(_, copies)| copies.clone()).unwrap_or_default();
+    for copy in copies {
+        let written = flags(&copy).and_then(|mut own| {
+            let had = own.len();
+            own.extend(set.iter().filter(|f| !own.contains(f)).cloned().collect::<Vec<_>>());
+            if own.len() == had { Ok(()) } else { write(&copy, &own).map_err(|e| e.to_string()) }
+        });
+        if let Err(e) = written {
+            log::error!("the on-disk features of {} could not be recorded in its backup copy {}: {e}", dir.display(), copy.display());
+            super::copy_check::failed(&copy, "the on-disk features it uses could not be recorded in it");
+        }
+    }
+}
+
+fn write(dir: &Path, set: &[String]) -> io::Result<()> {
     let mut text = String::from(HEADER);
     text.push('\n');
-    for f in &set {
+    for f in set {
         text.push_str(f);
         text.push('\n');
     }
@@ -398,6 +595,12 @@ pub fn fence_restored_directory(dir: &Path) -> io::Result<()> {
     for database in directories_needing_composite_foreign_keys(dir)? {
         require(&database, COMPOSITE_FOREIGN_KEY_V1)?;
     }
+    for database in directories_where(dir, "_schema_UK.db", crate::core::rql::unique_key::sidecar_holds_equal_nulls)? {
+        require(&database, UNIQUE_NULLS_V1)?;
+    }
+    for database in directories_where(dir, "_schema_UK.db", crate::core::rql::unique_key::sidecar_holds_an_exclusion)? {
+        require(&database, EXCLUSION_V1)?;
+    }
     // A build without the feature cannot set this flag, nor open what needs
     // it; it is set by one that can.
     if known().contains(&COMPRESSED_VALUES_V1) {
@@ -405,7 +608,30 @@ pub fn fence_restored_directory(dir: &Path) -> io::Result<()> {
             require(&database, COMPRESSED_VALUES_V1)?;
         }
     }
+    for (catalogue, text, flag) in [
+        (crate::core::rql::declared_partitions::PART_TABLE, "\ntime_unit=", ANALYTICS_TIME_UNIT_V1),
+        (crate::core::rql::declared_partitions::PART_TABLE, crate::core::rql::declared_partitions::LATER_KEY_TYPES, PARTITION_KEY_TYPES_V1),
+        (crate::core::rql::views::VIEW_TABLE, "\"distinct\":[{", ROLLUP_DISTINCT_V1),
+        (crate::core::rql::views::VIEW_TABLE, crate::core::rql::overloads::OF, NAMED_CALLS_V1),
+        (crate::core::rql::policies::POLICY_TABLE, crate::core::rql::overloads::OF, NAMED_CALLS_V1),
+        (crate::core::rql::triggers::TRIGGER_TABLE, crate::core::rql::overloads::OF, NAMED_CALLS_V1),
+        (crate::core::rql::declared_indexes::DECL_TABLE, crate::core::rql::overloads::OF, NAMED_CALLS_V1),
+        ("_schema_DEF", crate::core::rql::overloads::OF, NAMED_CALLS_V1),
+        ("_schema_GEN", crate::core::rql::overloads::OF, NAMED_CALLS_V1),
+        ("_schema_CHK", crate::core::rql::overloads::OF, NAMED_CALLS_V1),
+    ] {
+        for database in directories_with(dir, catalogue, text)? {
+            require(&database, flag)?;
+        }
+    }
     Ok(())
+}
+
+/// The database directories under `dir` whose table `catalogue` has `text` in
+/// a row. One deleted since counts too.
+fn directories_with(dir: &Path, catalogue: &str, text: &str) -> io::Result<Vec<std::path::PathBuf>> {
+    let text = text.as_bytes();
+    directories_where(dir, &format!("{catalogue}.db"), |bytes| bytes.windows(text.len()).any(|w| w == text))
 }
 
 /// Sets [`COMPOSITE_FOREIGN_KEY_V1`] in `dir` when `keys` (a table's, read
@@ -421,6 +647,23 @@ pub fn fence_composite_foreign_keys(dir: &Path, keys: &[crate::core::rql::foreig
         return Ok(());
     }
     require(dir, COMPOSITE_FOREIGN_KEY_V1)
+}
+
+/// Sets [`UNIQUE_NULLS_V1`], [`EXCLUSION_V1`] and [`COLUMN_ONLY_KEYS_V1`] in `dir` when a
+/// table's keys need them and the flag is not set yet, as
+/// [`fence_composite_foreign_keys`] does its own.
+pub fn fence_unique_keys(dir: &Path, schema: &crate::core::row::schema::TableSchema) -> io::Result<()> {
+    let keys = || schema.unique_keys.iter().filter(|k| !k.is_deleted);
+    let equal = keys().any(|k| k.nulls_equal);
+    let column_only = schema.special.is_column_only()
+        && (keys().next().is_some() || schema.fields.iter().any(|f| f.is_unique && !f.is_deleted));
+    let excludes = keys().any(|k| k.exclusion.is_some());
+    for (needed, flag) in [(equal, UNIQUE_NULLS_V1), (excludes, EXCLUSION_V1), (column_only, COLUMN_ONLY_KEYS_V1)] {
+        if needed && !flags(dir).map_err(io::Error::other)?.iter().any(|f| f == flag) {
+            require(dir, flag)?;
+        }
+    }
+    Ok(())
 }
 
 /// The database directories under `dir` whose tables hold a live composite
@@ -477,6 +720,95 @@ mod tests {
         assert_eq!(check(dir.path()), Ok(()));
         write(dir.path(), &format!("{HEADER}\n\n"));
         assert_eq!(check(dir.path()), Ok(()));
+    }
+
+    /// A copy of the files brings the setting and not the flag.
+    #[test]
+    fn a_restored_time_unit_or_distinct_value_is_fenced() {
+        let dir = tempfile::tempdir().unwrap();
+        let (with, without) = (dir.path().join("a"), dir.path().join("b"));
+        for (at, setting) in [(&with, "analytics=true\ntime_unit=seconds"), (&without, "analytics=true\nretention=1 year")] {
+            std::fs::create_dir_all(at).unwrap();
+            std::fs::write(at.join("db_data_schema.db"), b"").unwrap();
+            std::fs::write(at.join("__rdb_partitions.db"), setting).unwrap();
+        }
+        std::fs::write(without.join("__rdb_views.db"), r#"c{"every":null,"distinct":[{"value":"v"}]}"#).unwrap();
+        for (at, file) in [("c", "__rdb_views.db"), ("d", "__rdb_policy.db"), ("f", "__rdb_index_decl.db"), ("e", "t_schema_CHK.db")] {
+            let at = dir.path().join(at);
+            std::fs::create_dir_all(&at).unwrap();
+            std::fs::write(at.join("db_data_schema.db"), b"").unwrap();
+            std::fs::write(at.join(file), "SELECT f__rdb_of_17(a)").unwrap();
+        }
+        fence_restored_directory(dir.path()).unwrap();
+        assert_eq!(flags(&with), Ok(vec![ANALYTICS_TIME_UNIT_V1.to_string()]));
+        assert_eq!(flags(&without), Ok(vec![ROLLUP_DISTINCT_V1.to_string()]));
+        for at in ["c", "d", "e", "f"] {
+            assert_eq!(flags(&dir.path().join(at)), Ok(vec![NAMED_CALLS_V1.to_string()]), "{at}");
+        }
+        assert_eq!(check(&with), Ok(()));
+    }
+
+    /// Catches a new flag added without the version it first ships in.
+    #[test]
+    fn every_flag_has_its_first_version() {
+        for (flag, _) in DESCRIBED {
+            assert_eq!(FIRST_VERSION.iter().filter(|(f, _)| f == flag).count(), 1, "{flag}");
+        }
+        assert_eq!(FIRST_VERSION.len(), DESCRIBED.len());
+    }
+
+    /// Catches a way back offered over a database, or a branch's base, that
+    /// the older program would refuse or misread.
+    #[test]
+    fn the_oldest_version_counts_every_database() {
+        let root = tempfile::tempdir().unwrap();
+        let database = |at: &str| {
+            let dir = root.path().join(at);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("db_data_schema.db"), b"").unwrap();
+            dir
+        };
+        assert!(oldest_version(root.path()).is_err(), "an empty directory was answered for");
+        assert!(oldest_version(&root.path().join("missing")).is_err());
+
+        database("");
+        let customer = database("customer");
+        std::fs::create_dir_all(root.path().join("not_a_database")).unwrap();
+        assert_eq!(oldest_version(root.path()), Ok("1.0.0".to_string()));
+        write(root.path(), &format!("{HEADER}\n{INDEX_STORE_V1}\n{SHARD_V1}\n"));
+        assert_eq!(oldest_version(root.path()), Ok("1.1.0".to_string()));
+        write(&customer, &format!("{HEADER}\n{COLUMNAR_V1}\n"));
+        assert_eq!(oldest_version(root.path()), Ok("1.2.9".to_string()));
+        // The latest of them, compared as numbers.
+        write(&customer, &format!("{HEADER}\n{COLUMNAR_V1}\n{ROLLUP_DISTINCT_V1}\n"));
+        assert_eq!(oldest_version(root.path()), Ok("1.3.0".to_string()));
+
+        write(&customer, &format!("{HEADER}\n"));
+        let base = database(&format!("{}/b.0", super::BRANCH_BASES_DIR));
+        write(&base, &format!("{HEADER}\n{CUSTOMER_KEYS_V1}\n"));
+        assert_eq!(oldest_version(root.path()), Ok("1.2.0".to_string()));
+    }
+
+    /// Catches "any version will do" said of what could not be read.
+    #[test]
+    fn the_oldest_version_is_not_guessed() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("db_data_schema.db"), b"").unwrap();
+        let customer = root.path().join("customer");
+        std::fs::create_dir_all(&customer).unwrap();
+
+        // Locked: a key record, and no readable catalogue.
+        std::fs::create_dir_all(root.path().join(".rdb_tde")).unwrap();
+        let record = root.path().join(".rdb_tde/customer.key");
+        std::fs::write(&record, b"").unwrap();
+        assert!(oldest_version(root.path()).unwrap_err().contains("customer"));
+        std::fs::remove_file(&record).unwrap();
+
+        std::fs::write(customer.join("db_data_schema.db"), b"").unwrap();
+        for text in ["damaged".to_string(), format!("{HEADER}\nfrom_a_later_version_v1\n")] {
+            write(&customer, &text);
+            assert!(oldest_version(root.path()).is_err(), "{text}");
+        }
     }
 
     /// V14: a flag the build does not know is refused, by name.

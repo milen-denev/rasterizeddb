@@ -75,7 +75,7 @@ pub fn view(studio: &Studio) -> Element<'_, Message> {
                 .color(if request.dry_run { theme::TEXT_DIM } else { theme::BAD })
                 .into(),
         ),
-        scrollable(body).height(Fill).style(theme::scroller).into(),
+        scrollable(body).spacing(8).height(Fill).style(theme::scroller).into(),
     )
 }
 
@@ -279,7 +279,7 @@ fn report(studio: &Studio) -> Element<'_, Message> {
         Some(small_button("COPY", Some(Message::CopyImportReport))),
         column![
             section_label(if studio.import.dry_run { "PREVIEW" } else { "IMPORT" }),
-            scrollable(lines).height(Fill).style(theme::scroller),
+            scrollable(lines).spacing(8).height(Fill).style(theme::scroller),
         ]
         .spacing(2)
         .into(),

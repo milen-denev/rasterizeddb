@@ -251,7 +251,7 @@ async fn a_column_in_another_case_is_that_column() {
         "INSERT INTO T (Id, Label) VALUES (2, 'b'), (3, 'c')",
         "INSERT INTO t (ID, Label) SELECT ID + 10, LABEL FROM t WHERE id = 1",
         "INSERT INTO t (ID, LABEL) VALUES (1, 'z') ON CONFLICT (ID) DO UPDATE SET LABEL = EXCLUDED.LABEL",
-        "INSERT INTO t (iD, \"LABEL\") VALUES (4, 'd') ON CONFLICT DO NOTHING",
+        "INSERT INTO t (iD, \"label\") VALUES (4, 'd') ON CONFLICT DO NOTHING",
     ] {
         c.simple_query(sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
     }
@@ -260,6 +260,7 @@ async fn a_column_in_another_case_is_that_column() {
         ["1|z|7", "2|b|7", "3|c|7", "4|d|7", "11|a|7"]
     );
     assert_eq!(code(&c, "INSERT INTO t (ID, nope) VALUES (5, 1)").await, "42703");
+    assert_eq!(code(&c, "INSERT INTO t (iD, \"LABEL\") VALUES (5, 'd')").await, "42703");
 
     let sql = "SELECT id AS k, label AS \"L\", n FROM t WHERE id = 2";
     let simple: Vec<String> = c

@@ -144,6 +144,10 @@ mutating method fails the test until it declares its ledger behaviour.
 
 ### 4.2 SQL surface: functions, so sqlx, ORMs and every front end work
 
+The functions below were the plan. What was built are statements: `VAULT v SET SECRET 'name' = 'value'`,
+`VAULT v GET SECRET 'name'`, `VAULT v LIST` and the others listed in `rasterizeddb_enterprise/src/vault/mod.rs`.
+No `vault_set`, `vault_get` or `vault_list` function exists.
+
 ```sql
 CREATE VAULT app_secrets
   KEY PROVIDER 'pkcs11:module=/usr/lib/x86_64-linux-gnu/libtpm2_pkcs11.so;token=rdb;key=vault-kek'
@@ -330,12 +334,12 @@ Written on `wip/ledger`, `cargo check` pending, **no tests run yet**:
 - per secret: reveal (explicit, cleared on reload), versions, set, disable/enable, delete/recover, purge;
 - vault-wide: key rotation, audit, keys (create, encrypt, decrypt, sign, verify, public key).
 
-**Offline verifier.** `rdb-ledger-verify --store <served path> --data <copy>` also opens a copy of the data directory and checks every ledger table's rows against the chain. An entry is chained before its commit, so one a crash cut off has no rows: by the outcomes in the copy it is passed over, as `VERIFY LEDGER` does, and a `WARNING` names its transaction. Make the copy after the chain's last entry; what the chain has beyond it is `UNKNOWN`.
+**Offline verifier.** `rdb-ledger-verify --store <served path> --data <copy>` also opens a copy of the data directory and checks every ledger table's rows against the chain. An entry is chained before its commit, so one a crash cut off has no rows: by the outcomes in the copy it is passed over, as `VERIFY LEDGER` does, and a `WARNING` names its transaction. Make the copy after the chain's last entry; what the chain has beyond it is `UNKNOWN`. `VERIFY LEDGER` takes one snapshot for the rows of every table and judges the chain, read after them, by it: an entry whose transaction was not over at that snapshot counts neither way.
 
 **VERSIONED ledger tables.** `CREATE LEDGER TABLE … VERSIONED NO DELETE UNTIL …`:
 - UPDATE is allowed. Each update chains the new version's digest (op 4). The hidden `__ledger_ts` is the row's identity and is never assigned.
 - The table never takes the in-place overwrite, vacuum is off, and maintenance is refused, so every version stays on disk.
-- `SHOW LEDGER HISTORY <table> <stamp>` lists them, each marked chained or not.
+- `SHOW LEDGER HISTORY <table> <stamp>` lists them, each marked chained or not. It and `VERIFY LEDGER` take a chain entry for one version only, one of the same transaction where the version's writer has an entry (a savepoint's id has none).
 - Client: `#[rdb(ledger_versioned)]` (`update` is then allowed), `LedgerAdmin::history`.
 
 **Keys inside the HSM.** `VAULT v CREATE KEY 'k' TYPE 'hsm-aes256-gcm' | 'hsm-ecdsa-p256'` on a `pkcs11:` vault generates the key on the token (sensitive, not extractable). ENCRYPT, DECRYPT, SIGN, VERIFY and PUBLIC KEY run on the token. The keyring only records that the key exists. Tested against SoftHSM.

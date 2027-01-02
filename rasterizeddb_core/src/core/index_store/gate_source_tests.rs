@@ -76,8 +76,9 @@ const BUILD_TOKEN_CALLERS: [(&str, &str); 5] = [
     // prefix on a filter not yet installed, and the open-time index build's
     // readiness.
     ("core/row/table.rs", "assemble"),
-    // VACUUM FULL's rebuild of the indexes it made unready.
-    ("core/row/table.rs", "compact"),
+    // VACUUM FULL's rebuild of the indexes it made unready, whole or stopped
+    // part-way: under the exclusive gate `compact_permitted` still holds.
+    ("core/row/table.rs", "rebuild_filter_and_indexes"),
     // The filter backfill.
     ("core/row/table.rs", "backfill_into"),
     // The index build.
@@ -123,7 +124,8 @@ const CONSTRUCTORS: [(&str, &str); 17] = [
 
 /// Fns that change nothing: lookups, planning, sizes, keys, readiness and
 /// epochs read, and the read-only view.
-const READ_ONLY: [(&str, &str); 89] = [
+const READ_ONLY: [(&str, &str); 91] = [
+    ("TableIndexes", "note_gone"),
     ("GinIndex", "is_paged"),
     ("GinIndex", "metric"),
     // A `search_text` index's lexicon, and whether its file was read.
@@ -207,6 +209,8 @@ const READ_ONLY: [(&str, &str); 89] = [
     // Whether a clear would change a plane: vacuum asks before it takes a
     // ticket (RV2).
     ("TableFilters", "any_codes_in_runs"),
+    // The columns a write must have read for `on_insert`.
+    ("TableFilters", "columns_read"),
     // A seal's FILTER section and its identity's configuration hash (B13).
     ("TableFilters", "sealed_image"),
     ("TableFilters", "config_hash"),

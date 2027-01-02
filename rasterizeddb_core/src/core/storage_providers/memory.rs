@@ -326,6 +326,21 @@ impl MemoryStorageProvider {
         }
     }
 
+    /// One buffer that holds `bytes`: rows made in memory for a scan of them.
+    #[cfg(feature = "columnar")]
+    pub(crate) fn holding(name: &str, bytes: Vec<u8>) -> MemoryStorageProvider {
+        let buf = Arc::new(Shared::new(bytes));
+        MemoryStorageProvider {
+            buf,
+            dropped: Arc::new(AtomicBool::new(false)),
+            random_u32: rand::rng().next_u32(),
+            name: name.to_string(),
+            registry: Arc::new(dashmap::DashMap::new()),
+            definition: None,
+            defines: false,
+        }
+    }
+
     /// A family for `table`, placed on `memory:` in the database at `dir`:
     /// its rows live and die with the process, its definition is kept in
     /// [`definition_path`] (see [`DefinitionSink`]).

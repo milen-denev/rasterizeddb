@@ -15,11 +15,18 @@ SHOW SCHEMA MAP              -- a row per relationship, for drawing a graph
 SHOW DATABASES               -- what the catalogue holds
 SHOW CONFIG                  -- every runtime knob, its value, and how to change it
 SHOW CONFIG KEYS             -- what SET CONFIG accepts
-SET CONFIG <key> = <value>   -- change one, where the engine can do it live
+SET CONFIG <key> = <value>   -- change one, now or from the next start
 
 SHOW QUERIES [n]             -- the last n statements, newest first
 SHOW QUERY STATS             -- a row per statement shape, with its totals
 RESET QUERY STATS            -- forget both
+
+SHOW DATABASE QUOTA          -- what the database holds, and its limit if it has one
+SHOW CLUSTER MARKS           -- named points in the backup archive
+SHOW CLUSTER PREPARED        -- prepared transactions of every database in the backup
+SHOW SHARD CLOCK             -- a shard's commit timestamps
+SHOW SHARD MEMBERS           -- a shard's Raft group
+SHOW SHARD SPLIT             -- a clone split under way
 
 SHOW BACKUP STATUS           -- can this server back up, where to, and is it working
 SHOW REPLICATION STATS       -- node state and counters, as rows
@@ -123,19 +130,28 @@ looked up (every row stamped below it has been proven free of aborted ids by
 vacuum's forget sweeps), and `forgetting_held_by` names the tables that are not
 open (a storage location that is missing or not confirmed, a schema that cannot
 be read, a hash-partitioned table that was refused) and therefore hold it where
-it was when they were left: until a start opens such a table the
+it was when they were left: until such a table opens or is dropped the
 transaction status log grows (2 bits per transaction), and the server also logs
-a warning naming it every ten minutes. `DROP TABLE` does not find a table that is
-not open. Make its files available again and restart. If a plain table in the
-database's own directory is lost for good, stop the server, move
-`<name>.db`, `<name>_pointers.db`, their `.tmp` files and `<name>_schema.db` out
-of the directory, and start it: a table with no rows on disk holds nothing.
-`partition_compaction_held_by` names the hash-partitioned
+a warning naming it every ten minutes. A table that is lost for good is dropped
+with `DROP TABLE <name> FORCE` ([storage-pools.md](storage-pools.md#a-table-that-is-not-open)).
+One whose row and pointer files are gone from the database's own directory, or
+empty, holds nothing. `partition_compaction_held_by` names the hash-partitioned
 tables whose map log is not compacted because torn-tail evidence
 (`<map log>.torn`) is still beside it: their map log grows until an operator
 examines and removes that file (the server logs it once per open, at the first
 compaction it holds off). `partition_maintenance_panics` counts panics the
 shared partition maintenance caught and survived.
+
+`open_transactions` is how many transactions run at that moment: open blocks,
+statements outside one, and prepared transactions. `oldest_transaction_seconds`
+is how long the oldest of a session has been open, and its `detail` names the
+session's `pid`, which `pg_stat_activity` and `SHOW SESSIONS` list and
+`pg_terminate_backend` ends. A block left open holds back what `VACUUM` can
+return, so an age that only grows is worth a look (1.3.0).
+
+In `SHOW COLUMNS`, `is_indexed` says whether an index has the column, as a key
+or in an expression. `filter_indexed` says whether the scan filters are built
+for it, which `SET FILTER` decides; until 1.3.0 `is_indexed` said that.
 
 ## What `SHOW DATABASE STATS` does not report
 
@@ -164,12 +180,12 @@ wrong in the direction that matters.
 
 ## Configuration, and what "hot reload" means
 
-`SHOW CONFIG` returns `(section, key, value, hot_reload, set_with, help)`. The
-`hot_reload` column is the whole point of the statement: some knobs a running
-server can change and some it cannot, and the difference is not cosmetic.
+`SHOW CONFIG` returns `(section, key, value, hot_reload, set_with, help, pending,
+options, source)`. The `hot_reload` column is the whole point of the statement:
+some knobs a running server can change and some it cannot, and the difference is not cosmetic.
 `batch_size` is read once into a `OnceLock` that every later reader assumes is
-stable, so there is no safe way to change it mid-flight — `SET CONFIG` refuses
-it and names the flag instead of failing obscurely.
+stable, so there is no safe way to change it mid-flight: `SET CONFIG` saves the
+new value for the next start and says so, and `pending` shows it until then.
 
 `SET CONFIG` delegates every hot key to the subsystem that already owns it:
 
@@ -179,14 +195,18 @@ it and names the flag instead of failing obscurely.
 | `replication.*` | `REPLICATION SET …` (`replication::sql`) |
 | `vacuum.enabled` | `Table::set_vacuum_enabled`, for every table in the database |
 | `auto_compact.*` | the automatic compaction's settings (`lib.rs`, read by `core::auto_compact` each pass); see docs/space-reclamation.md |
+| `analytics.*` | the background job and the memory of columnar tables (preview), and `analytics.settle_here`, which names the one node that settles rows while the database replicates; see [columnar-tables.md](columnar-tables.md) and [settling-tables.md](settling-tables.md) |
 
 That is what keeps `SET CONFIG filter.max_f = 20` and `SET FILTER max_f = 20`
 from drifting into meaning different things.
 
-A change is **not persisted**. It takes effect immediately and is gone after a
-restart unless the matching command-line flag is added too — the same rule the
-replication surface already follows, so that what a node comes up as is always
-what its command line says.
+A change of a hot key takes effect at once and is **saved** in
+`rasterizeddb.conf` in the server's `--location`, so it holds after a restart. A
+command-line flag for the same key wins over the saved value at the next start.
+`source` says where the running value came from: `default`, `command line` or
+`saved`. The keys that act on one database, `replication.*` and `vacuum.enabled`,
+are not saved: a restart returns them to their start-up values. The answer to
+`SET CONFIG` says which of these holds.
 
 ## The schema map
 
@@ -287,6 +307,30 @@ All of it describes this process. After a restart every attempt reads `none`
 until the first one runs. The catalogue rows above still say what was last
 achieved.
 
+## `SHOW DATABASE QUOTA` (1.3.0)
+
+One row for the session's database, measured when asked: `database`,
+`used_bytes`, `limit_bytes` (NULL without a limit), `state` (`ok`, `full` or
+`unlimited`) and `refused_writes`, counted since the server started. A
+process administrator also gets a row for every other limited database, as last
+measured.
+
+The limit is the tenant's: `CREATE TENANT … LIMITS (storage = '20GB')`, or
+`limit <database> max_bytes <n>` in the enterprise configuration. What counts
+is what `pg_database_size` reports, indexes and dead rows included, less what a
+VACUUM freed in the files for new rows, and the broker's topics; not the
+write-ahead log. So DELETE and then VACUUM let a full tenant write again. At the limit, INSERT, UPDATE, COPY FROM, CREATE TABLE, CREATE
+INDEX and ADD COLUMN fail with `53100`; reads, DELETE, TRUNCATE, DROP and
+VACUUM go on. Sizes are measured about once a second, so a tenant can pass its
+limit by what it writes in that time, or in one statement. On a sharded cluster
+the limit holds on each shard. Tables on a key/value store are not counted. The
+operator's sessions are not held to it.
+
+`--tenant-quotas off` turns measuring and refusing off. `/metrics` has
+`rdb_database_quota_bytes`, `rdb_database_quota_used_bytes` and
+`rdb_database_quota_refusals_total` per limited database, and `SHOW TENANTS`
+has `used_bytes` and `over_quota`.
+
 ## `SHOW REPLICATION STATS` and `SHOW REPLICATION PEER STATUS`
 
 `SHOW REPLICATION`, `... STATUS`, `... PEERS` and `... SETTINGS` return lines of
@@ -316,6 +360,42 @@ Every value that has a spelling the parser accepts is printed in that spelling �
 `auto:zstd:1`, not `Compression { mode: Auto, codec: Zstd, ... }` — so anything
 copied out of a status result can be pasted into a `REPLICATION SET`.
 
+## Analytics and settling tables (preview)
+
+These are relations, so they filter, sort and join as tables do.
+
+`pg_rdb_analytics_tables` has one row for each analytics table:
+
+| column | what it is |
+|---|---|
+| `table_name`, `time_column` | the table and the column it is partitioned by |
+| `partition_interval` | as set, or `automatic (…)` with the length in use now |
+| `retention` | as set, NULL without one |
+| `columnar_after` | as set, or `automatic (…)` with the default |
+| `partitions` | how many partitions there are now |
+| `range_from`, `range_to` | where the first partition begins and the last one ends |
+| `rows_in_columns`, `rows_outside` | rows in column groups, and places in the row files that are not in a group yet, those of deleted rows included, over all partitions |
+| `columnar_bytes`, `total_bytes` | bytes of the column files, and of the row files with their indexes. The space on disk is the sum of the two |
+| `column_only_after` | as set, NULL without one (1.3.0) |
+| `partition_by`, `buckets` | the column that splits each time partition, and into how many parts; NULL for a table partitioned by time alone (1.3.0) |
+| `row_group_size` | as set, NULL for the default (1.3.0) |
+| `store`, `store_after` | the store old partitions move to, and when (1.3.0) |
+| `time_unit` | `seconds`, `milliseconds` or `microseconds` for a `bigint` time column, NULL for a date or a timestamp (1.3.0) |
+
+`pg_rdb_settling_tables` has one row for each settling table: `table_name`,
+`rule`, `settled_table`, `whole_view`, `rows_settled`, `held`, `last_run` and
+`last_error`. `held` is true for a table restored from a dump, which settles
+nothing until its owner lets it go
+([settling-tables.md](settling-tables.md)).
+
+`pg_rdb_analytics_jobs` has the background jobs of both and of continuous
+materialized views, with `table_name`, `job`, `every_seconds`, `last_run`, `last_took_ms`, `last_partitions`, `last_error` and
+`next_run`. For a settling table (job `settle`) `last_error` also says why rows
+stay, or that another node does the settling.
+
+The storage of each partition is in `pg_rdb_columnar_partitions`, described in
+[columnar-tables.md](columnar-tables.md#seeing-what-is-stored).
+
 ## `SHOW SESSIONS` and `rdb_sessions` (1.2.7)
 
 Every connection on every protocol, one row each, over the native protocol and
@@ -326,20 +406,21 @@ a table does; `SHOW SESSIONS` is `SELECT * FROM rdb_sessions ORDER BY pid`.
 pid | protocol | database | role | application | client | state | connected_at | connected_ms | transaction_ms | statement_ms | idle_ms | statement
 ```
 
-- `protocol` is `native`, `pgwire`, `mysql` or `tds` (SQL Server), `rshard` for
-  a gateway's session on a shard and `proxied` for one a gateway forwards;
+- `protocol` is `native`, `postgres`, `mysql` or `tds` (SQL Server), and
+  `proxied` for a gateway's session on a shard;
   `client` is `address:port`, or `local` for a socket on this machine.
 - The four `_ms` columns are how long the session has been connected, in its
   open transaction, in its running statement, and idle since its last one, in
   milliseconds. `transaction_ms` is NULL outside a transaction,
   `statement_ms` while nothing runs, `idle_ms` while something does.
 - A superuser sees every session. Any other role sees its own database's
-  sessions, and the details of its own only: another role's session shows its
+  sessions, and the details of its own and of the roles whose rights it has.
+  After a `SET ROLE` the role it names is asked. Another role's session shows its
   `pid`, `protocol`, `database`, `role` and `application`, NULL for the rest,
   and `<insufficient privilege>` for its `statement`, as `pg_stat_activity`
   shows it. `SHOW QUERIES`
   and `pg_stat_statements` follow the same rule since 1.2.7: a role sees only
-  its own statements' text.
+  its own statements' text, after a `SET ROLE` that of the role it names.
 
 ## `SHOW QUERIES` and `SHOW QUERY STATS`
 
@@ -404,6 +485,11 @@ statement honestly and uselessly: the column that exists to say *why* says "it
 did no work" for what may be the most expensive shape on the server. A correct
 number that means nothing is harder to distrust than a wrong one.
 
+Conditions of the outer query over plain columns of a derived table (comparisons with
+literals, `IN`, `BETWEEN`, `LIKE`, `= ANY` of an array, and the values another
+item of the query gives them) are asked while it is built, except past a `LIMIT`,
+`DISTINCT ON`, a window or a grouping by something else.
+
 `materialised` counts the relations one statement built and `materialised_ms`
 says what they cost. They are separate columns rather than one summed "cost",
 because they are different kinds of number: `rows_scanned` is read against
@@ -467,9 +553,11 @@ QUERY STATS`, not to `pg_stat_statements`. One that **failed** is kept: what
 the server refused and why is half of what that surface answers, and a refused
 `SHOW COLUMNS FROM …` is exactly the row somebody looks for when a console has
 gone blank. It cannot flood the log either — an introspection statement that
-fails is rare by construction. Three families count: `SHOW`/`SET`/`RESET`/`DISCARD`
+fails is rare by construction. Four families count: `SHOW`/`SET`/`RESET`/`DISCARD`/`DESCRIBE`
 statements; anything naming `pg_catalog.…`, `information_schema.…` or a bare
-`pg_…` relation; and anything naming a `__…` internal relation. Names inside
+`pg_…` relation; anything naming a `__…` internal relation; and the stores asked
+about themselves (`KV DBSIZE`, `KV SCAN`, `KV INFO`, `BROKER SHOW …`,
+`VAULT … LIST`). Names inside
 string literals do not count — `WHERE relname = 'pg_class'` is a query *about*
 the catalogue name, run against a table the application owns.
 
@@ -487,8 +575,13 @@ statement costs is an `Instant` and an `Arc`.
 
 ### What it costs, and what it keeps
 
-A ring of 256 statements and a map of at most 5,000 shapes, both in memory and
-both lost on restart. Per statement that is one mutex acquisition; per scan it is
+A ring of 256 statements and a map of at most 5,000 shapes, both in memory.
+Since 1.3.0 the shapes' totals are kept over a clean stop: each database's are
+written to `stats.warm` in its directory as the server ends, and the next start
+reads them, once. A crash loses them, and the ring always starts empty.
+`--stats-warm-restart off` starts the totals empty as well. The file holds
+the statements as shown here, with passwords removed, is in no backup, and
+has mode 0600. Per statement that is one mutex acquisition; per scan it is
 one relaxed atomic add per batch of ten thousand rows, which is why the counter
 is not per row and not per worker. `SET CONFIG query_stats.enabled = off` stops
 recording without forgetting what was recorded, and `SET CONFIG
@@ -497,7 +590,9 @@ query_stats.recent = N` resizes the ring.
 Two things are deliberately not stored. A statement's text is cut at the first
 keyword that means a secret follows — `PASSWORD`, and the S3 credential options
 a store carries (`ACCESS_KEY_ID`, `SECRET_ACCESS_KEY`, `SESSION_TOKEN` and their
-shorter spellings) — whatever the statement is, because this surface is readable
+shorter spellings) — at the password of a connection URI
+(`postgres://user:<redacted>`), and at a `KV` or `VAULT` statement, of which the
+command alone is kept, wherever in the text it stands — whatever the statement is, because this surface is readable
 by any session that can run `SHOW QUERIES` and a credential that reached the ring
 would outlive the statement that set it. Per-store keys are deliberately kept out
 of `db_kv.cfg` and written to a second file at mode 0600; recording the statement

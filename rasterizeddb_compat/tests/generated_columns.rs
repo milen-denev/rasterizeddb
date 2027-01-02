@@ -110,7 +110,7 @@ async fn a_client_supplied_value_is_refused() {
     )
     .await
     .expect_err("a value for a generated column should be refused");
-    assert!(error.contains("generated column"), "unexpected error: {}", error);
+    assert!(error.contains("cannot insert a non-DEFAULT value into column \"total\""), "unexpected error: {}", error);
 }
 
 #[tokio::test(flavor = "multi_thread")]

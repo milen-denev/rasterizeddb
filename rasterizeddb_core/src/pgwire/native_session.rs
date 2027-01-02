@@ -2,8 +2,8 @@
 //! session machinery.
 //!
 //! A native connection is one [`NativeSession`] (rastcp's
-//! `run_with_session`). Outside a block it is not consulted: a statement
-//! takes the native protocol's autocommit path exactly as before. `BEGIN` (and
+//! `run_with_session`). Outside a block a plain statement takes the native
+//! protocol's autocommit path. `BEGIN` (and
 //! the rest of transaction control), and every statement while a block is
 //! open, run here instead: through a [`SessionState`] and
 //! [`execute_recorded`], the path a PostgreSQL client's simple query takes.
@@ -27,16 +27,25 @@
 //! session's state is also only ever taken with `try_lock`: a second request
 //! finding it held is refused, never queued into the block.
 //!
-//! **Settings live as long as the block.** The session's state is made at
-//! `BEGIN` and let go when the block closes. Outside a block the native path
-//! reads no session setting, so a `SET` made inside one cannot outlive it and
-//! decide a later transaction on the same (pooled) connection.
+//! **What a session keeps, a `rastcp/1` connection keeps**: a `SET`, `SET
+//! ROLE`, `PREPARE` or session advisory lock made outside a block lasts until
+//! it is changed, `DISCARD ALL`, or the connection ends ([`Lasts`]). While
+//! one that a plain statement's answer depends on is set (a role, a timeout),
+//! every statement runs through the session; otherwise plain ones stay on
+//! the autocommit path. A `rastcp/2` connection is shared, so there a
+//! statement of its own whose effect would have to last is refused (0A000).
+//!
+//! **A setting made inside a block ends with the block**, committed or not:
+//! it cannot decide a later transaction on the same (pooled) connection.
+//!
+//! **`pg_terminate_backend`** rolls the session's block back and drops what
+//! it kept; every later request of the connection is answered 57P01.
 //!
 //! **The end of the connection rolls the block back**, as the end of a
 //! PostgreSQL session does: when the session is dropped, which rastcp does
 //! once the connection has ended and none of its requests is still running.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use super::*;
 use crate::core::stack_limit::answered;
@@ -99,6 +108,30 @@ pub(crate) const ROLE_PREFIX: &[u8] = b"\x01ROLE;";
 /// answers as it always did: an unknown marked request on a server with
 /// marked requests (0A000), two statements on one before them.
 pub(crate) const NOTICES_PREFIX: &[u8] = b"\x01NOTICES;";
+
+/// Names the client's application: `\x01APPLICATION;<name>` is what
+/// `pg_stat_activity` and `SHOW application_name` say of the connection until
+/// it sets another. Sent by a client that was given a name, as a setup
+/// request of every connection it opens, after any database selection, and
+/// answered in the simple-query form (`SET`).
+///
+/// A connection that never sent it is listed as [`APPLICATION_NAME`]. A
+/// server without it refuses it without running anything, as with
+/// [`NOTICES_PREFIX`], and the client goes on under that name.
+pub(crate) const APPLICATION_PREFIX: &[u8] = b"\x01APPLICATION;";
+
+/// The longest application name kept, in bytes, as PostgreSQL's.
+const APPLICATION_NAME_LENGTH: usize = 63;
+
+/// An application's name as it is listed: cut to PostgreSQL's length, with
+/// `?` for a control character, which would break a line of a log.
+pub(crate) fn application_shown(name: &str) -> String {
+    let mut end = name.len().min(APPLICATION_NAME_LENGTH);
+    while !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    name[..end].chars().map(|c| if c.is_control() { '?' } else { c }).collect()
+}
 
 /// Asks for a statement's result columns without running it:
 /// `\x01DESCRIBE;<statement>`, the statement with its `$n` placeholders as
@@ -340,6 +373,11 @@ pub(crate) fn parse_simple(request: &[u8]) -> Option<Result<(SimpleOptions, &[u8
                     )));
                 }
             },
+            // The gateway's, which has read it; it stands in the request to
+            // say that the client named the shard (`one_shard`).
+            #[cfg(feature = "sharding")]
+            "route" if rasterizeddb_router::rshard::parse_native_route(value).is_some()
+                || rasterizeddb_router::rshard::parse_native_text_route(value).is_some() => {}
             other => {
                 return Some(Err(format!(
                     "this server does not know the simple-query option '{other}'"
@@ -349,6 +387,11 @@ pub(crate) fn parse_simple(request: &[u8]) -> Option<Result<(SimpleOptions, &[u8
     }
     Some(Ok((options, &rest[end + 1..])))
 }
+
+/// A statement's answer to come, its type hidden: a crate that serves
+/// connections proves its own future `Send` up to here, at its own recursion
+/// limit, and not through all a statement may run.
+type Answering<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = Vec<u8>> + Send + 'a>>;
 
 /// Answers a request starting with [`MARK`]: a simple query (with or without
 /// a header), or a cancel. `user` is who the connection authenticated as, in
@@ -387,7 +430,10 @@ pub(crate) async fn answer_marked(
             return simple_error("22021", "the statement is not valid UTF-8", b'I');
         };
         return match session {
-            Some(session) => Box::pin(session.describe(text)).await,
+            Some(session) => {
+                let describing: Answering<'_> = Box::pin(session.describe(text));
+                describing.await
+            }
             None => simple_error(
                 "0A000",
                 "describing a statement needs a connection session, which this caller does not have",
@@ -437,12 +483,13 @@ pub(crate) fn simple_complete(tag: &str) -> Vec<u8> {
 /// A simple-query answer holding one `ErrorResponse` and a `ReadyForQuery`
 /// with `status`.
 pub(crate) fn simple_error(sqlstate: &str, message: &str, status: u8) -> Vec<u8> {
+    let message = super::field_text(message);
     let mut body = Vec::with_capacity(message.len() + 24);
     for (field, value) in [
         (b'S', "ERROR"),
         (b'V', "ERROR"),
         (b'C', sqlstate),
-        (b'M', message),
+        (b'M', &*message),
     ] {
         body.push(field);
         body.extend_from_slice(value.as_bytes());
@@ -457,6 +504,13 @@ pub(crate) fn simple_error(sqlstate: &str, message: &str, status: u8) -> Vec<u8>
     answer.push(b'Z');
     answer.extend_from_slice(&5i32.to_be_bytes());
     answer.push(status);
+    answer
+}
+
+/// An error whose code is still to be read off its words.
+fn native_error_text(message: &str) -> Vec<u8> {
+    let mut answer = vec![3u8];
+    answer.extend_from_slice(message.as_bytes());
     answer
 }
 
@@ -494,8 +548,109 @@ pub(crate) fn is_transaction_control(query: &str) -> bool {
     .any(|w| first.eq_ignore_ascii_case(w))
 }
 
+/// [`NativeSession`]'s `mode`: a block is open.
+const IN_BLOCK: u8 = 1;
+/// The session keeps something a plain statement's answer depends on.
+const HELD: u8 = 2;
+/// The connection's block was ended by the server, not by the client (an
+/// internal error): every later request is refused, so a client that still
+/// believes it is inside the block never has a statement autocommit.
+const POISONED: u8 = 4;
+/// `pg_terminate_backend` ended the session.
+const ENDED: u8 = 8;
+
+/// PostgreSQL's message for a session `pg_terminate_backend` ended.
+pub(crate) const ENDED_MESSAGE: &str = "terminating connection due to administrator command";
+
+/// The refusal of a statement whose effect a shared connection cannot keep.
+const NEEDS_ITS_OWN: &str = "what this statement sets must outlast it, which needs a connection of its own: a multiplexed \
+     (rastcp/2) connection is shared by many callers. Send it over a rastcp/1 connection, or in one \
+     request with the statements it is for";
+
+/// What a native connection is listed under in `pg_stat_activity` when it
+/// gave no name of its own ([`APPLICATION_PREFIX`]), until it sets an `application_name` (`core::database::NativeConnection::activity`).
+pub(crate) const APPLICATION_NAME: &str = "rastcp";
+
+/// What of a session's state outlives the request that made it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Lasts {
+    Nothing,
+    /// Something only statements that ask for it read (`application_name`, a
+    /// prepared statement, an advisory lock): the state is kept, and plain
+    /// statements stay on the native path.
+    Kept,
+    /// Something any statement's answer depends on (a role, a timeout):
+    /// every statement runs through the state.
+    Held,
+}
+
+/// Rolls back the block `state` has open, if any.
+async fn roll_back(database: &Arc<Database>, state: &mut SessionState) -> bool {
+    let Some(t) = state.transaction.take() else {
+        return false;
+    };
+    state.end_block_settings(&t);
+    database.block_ddl_abort(t.id).await;
+    t.abort_unless_aborted(database);
+    t.owner.release();
+    state.advisory.end_block();
+    true
+}
+
+/// `SET`, `RESET`, `DISCARD`, `PREPARE`, `EXECUTE`, `DEALLOCATE`, `LISTEN`,
+/// `UNLISTEN`, `NOTIFY`, `COPY`, `EXPLAIN` and the cursor statements
+/// (`DECLARE`, `FETCH`, `MOVE`, `CLOSE`): statements of a session, which the
+/// engine has none of. `SET CONFIG` and the like are the engine's own.
+fn is_session_statement(stmt: &str) -> bool {
+    let first = stmt.split(|c: char| !c.is_ascii_alphabetic()).next().unwrap_or("");
+    [
+        "set", "reset", "discard", "prepare", "execute", "deallocate", "listen", "unlisten", "notify", "copy", "explain",
+        "declare", "fetch", "move", "close",
+    ]
+        .iter()
+        .any(|w| first.eq_ignore_ascii_case(w))
+        && crate::core::rql::lexer_s1::recognize_query_purpose(stmt).is_none()
+}
+
+/// Whether a session with this mode ([`NativeSession::with_mode`]) has a
+/// transaction block open.
+pub(crate) fn block_open(mode: &AtomicU8) -> bool {
+    mode.load(Ordering::Acquire) & IN_BLOCK != 0
+}
+
+/// Whether the session with this mode was ended.
+pub(crate) fn ended(mode: &AtomicU8) -> bool {
+    mode.load(Ordering::Acquire) & ENDED != 0
+}
+
+/// What `request` is answered once its connection's session was ended and
+/// let go of, in the form its kind of request is answered in.
+pub(crate) fn ended_answer(request: &[u8]) -> Vec<u8> {
+    let simple = request.first() == Some(&MARK) && !request.starts_with(CANCELABLE_PREFIX) && !request.starts_with(rastcp::exec::PREFIX);
+    match simple {
+        true => simple_error("57P01", ENDED_MESSAGE, b'I'),
+        false => native_error("57P01", ENDED_MESSAGE),
+    }
+}
+
+/// Where a connection keeps its session: empty before its first request, and
+/// again once the session was ended ([`NativeSession::in_slot`]).
+pub(crate) type SessionSlot = StdArc<arc_swap::ArcSwapOption<NativeSession>>;
+
+/// A connection's places under its role's CONNECTION LIMIT and its
+/// database's, given back when it closes or its session is ended.
+pub(crate) type Admitted = StdArc<std::sync::Mutex<Option<(crate::auth::RoleSlot, crate::core::tenant_limits::Place)>>>;
+
+/// Marks the connection with this mode as one whose session was ended.
+pub(crate) fn end(mode: &AtomicU8) {
+    mode.fetch_or(ENDED, Ordering::AcqRel);
+}
+
 /// One native-protocol connection's session.
 pub(crate) struct NativeSession {
+    /// The slot it is kept in, which its end empties.
+    slot: std::sync::Weak<arc_swap::ArcSwapOption<NativeSession>>,
+    admitted: Admitted,
     database: Arc<Database>,
     /// Who is connected, as pgwire's gates read it.
     user: String,
@@ -521,24 +676,26 @@ pub(crate) struct NativeSession {
     fast_path_taken: std::sync::atomic::AtomicU64,
     /// The connection is `rastcp/2`, which may not hold a block.
     multiplexed: bool,
-    /// Whether a block is open: read without the lock, so a statement
-    /// outside one pays an atomic load and nothing else.
-    in_block: AtomicBool,
-    /// The connection's block was ended by the server, not by the client
-    /// (an internal error): every later request is refused, so a client
-    /// that still believes it is inside the block never has a statement
-    /// autocommit.
-    poisoned: AtomicBool,
-    /// The block's session, made at `BEGIN` and let go when the block
-    /// closes. Only ever taken with `try_lock`.
-    state: tokio::sync::Mutex<Option<SessionState>>,
+    /// [`IN_BLOCK`], [`HELD`], [`POISONED`], [`ENDED`]: read without the
+    /// lock, so a statement with none of them set pays an atomic load and
+    /// nothing else. Shared with what ends the session
+    /// (`SessionCancel::when_terminated`), as `state` is, and with the
+    /// listener, which closes connections outside a block first when it
+    /// stops ([`Self::with_mode`]).
+    mode: StdArc<AtomicU8>,
+    /// What the client calls itself ([`Self::with_application`]).
+    application: StdArc<std::sync::OnceLock<String>>,
+    /// The session's state, made by the first statement that needs one and
+    /// let go once nothing of it lasts. A request takes it with `try_lock`.
+    state: StdArc<tokio::sync::Mutex<Option<SessionState>>>,
     /// The catalogue a block's statements resolve against: the server's,
     /// given by [`Self::attach`], or, on a listener serving a database of its
     /// own, a one-database catalogue made the first time a block opens.
     catalog: std::sync::OnceLock<Arc<DatabaseCatalog>>,
     /// The connection counted among its database's sessions in the server's
-    /// catalogue, as a pgwire connection is, until it closes.
-    attached: Option<crate::core::database::catalog::SessionGuard>,
+    /// catalogue, as a pgwire connection is, until it closes or is ended
+    /// ([`Self::watch_for_the_end`]).
+    attached: StdArc<std::sync::Mutex<Option<crate::core::database::catalog::SessionGuard>>>,
     /// The connection's `nextval` results, for `currval` and `lastval`,
     /// across its statements (each statement's session reads them).
     sequence_values:
@@ -546,7 +703,13 @@ pub(crate) struct NativeSession {
     /// The connection's temporary tables, handed to each statement's session
     /// and taken back after it (`temp_tables`).
     temp_tables: std::sync::Mutex<Vec<super::temp_tables::TempTable>>,
+    /// What keeps the connection's temporary views, handed on with them
+    /// (`temp_views`).
+    temp_views: std::sync::Mutex<Option<StdArc<crate::core::rql::temp_views::Hold>>>,
     temp_session: u64,
+    /// What the connection's gateway was told it holds (`gateway_report`).
+    #[cfg(feature = "sharding")]
+    gateway_told: std::sync::Mutex<super::gateway_report::Told>,
     /// Learned parses of this connection's autocommit `SELECT`s, by template
     /// (`pgwire::text_template`), as a pgwire session keeps them for simple
     /// queries. A lock held only to decide and to learn, never across a
@@ -558,8 +721,8 @@ pub(crate) struct NativeSession {
     /// replaces it until the block ends.
     statement_timeout_ms: Option<u64>,
     /// What the database's tenant allows a statement, in milliseconds,
-    /// whatever the listener, the role or a `SET` says
-    /// ([`super::tenant_timeout_cap`]).
+    /// whatever the listener, the role or a `SET` says: for a test, in place
+    /// of what the policy gives now ([`super::tenant_timeout_cap`]).
     tenant_timeout_ms: Option<u64>,
 }
 
@@ -618,8 +781,9 @@ impl NativeSession {
         authenticated: bool,
         multiplexed: bool,
     ) -> Self {
-        let tenant_timeout_ms = super::tenant_timeout_cap(&database.name, superuser);
         Self {
+            slot: std::sync::Weak::new(),
+            admitted: Admitted::default(),
             database,
             user: user.to_string(),
             superuser,
@@ -628,17 +792,20 @@ impl NativeSession {
             role_settings: tokio::sync::OnceCell::new(),
             fast_path_taken: std::sync::atomic::AtomicU64::new(0),
             multiplexed,
-            in_block: AtomicBool::new(false),
-            poisoned: AtomicBool::new(false),
-            state: tokio::sync::Mutex::new(None),
+            mode: StdArc::new(AtomicU8::new(0)),
+            application: StdArc::default(),
+            state: StdArc::default(),
             catalog: std::sync::OnceLock::new(),
-            attached: None,
+            attached: StdArc::default(),
             sequence_values: StdArc::default(),
             temp_tables: std::sync::Mutex::new(Vec::new()),
+            temp_views: std::sync::Mutex::new(None),
             temp_session: fastrand::u64(..),
+            #[cfg(feature = "sharding")]
+            gateway_told: Default::default(),
             text_shapes: std::sync::Mutex::new(std::collections::HashMap::new()),
             statement_timeout_ms: None,
-            tenant_timeout_ms,
+            tenant_timeout_ms: None,
         }
     }
 
@@ -651,12 +818,43 @@ impl NativeSession {
         self
     }
 
-    /// The database this session's statements run in.
-    /// Whether a transaction block is open on the connection.
-    pub(crate) fn in_block(&self) -> bool {
-        self.in_block.load(std::sync::atomic::Ordering::Acquire)
+    /// Keeps what holds the session in `mode`, for the listener to read
+    /// ([`block_open`]).
+    pub(crate) fn with_mode(mut self, mode: StdArc<AtomicU8>) -> Self {
+        self.mode = mode;
+        self
     }
 
+    /// Kept in `slot`, which is emptied when the session is ended, as
+    /// `admitted` is.
+    pub(crate) fn in_slot(mut self, slot: &SessionSlot, admitted: &Admitted) -> Self {
+        self.slot = StdArc::downgrade(slot);
+        self.admitted = admitted.clone();
+        self
+    }
+
+    /// Reads the client's name for itself from `application`, which its
+    /// connection fills when the client gives one.
+    pub(crate) fn with_application(mut self, application: StdArc<std::sync::OnceLock<String>>) -> Self {
+        self.application = application;
+        self
+    }
+
+    /// The connection's `application_name` until a `SET` of another.
+    fn application_name(&self) -> &str {
+        self.application.get().map_or(APPLICATION_NAME, String::as_str)
+    }
+
+    /// Whether a transaction block is open on the connection.
+    pub(crate) fn in_block(&self) -> bool {
+        self.is(IN_BLOCK)
+    }
+
+    fn is(&self, bit: u8) -> bool {
+        self.mode.load(Ordering::Acquire) & bit != 0
+    }
+
+    /// The database this session's statements run in.
     pub(crate) fn database(&self) -> &Arc<Database> {
         &self.database
     }
@@ -821,11 +1019,11 @@ impl NativeSession {
         })
     }
 
-    /// No block is open and the session refuses nothing: an autocommit
-    /// statement is the native path's to run ([`Self::takes`], without the
-    /// look at the statement).
+    /// No block is open, the session holds nothing a plain statement reads
+    /// and refuses nothing: an autocommit statement is the native path's to
+    /// run ([`Self::takes`], without the look at the statement).
     pub(crate) fn idle(&self) -> bool {
-        !self.in_block.load(Ordering::Acquire) && !self.poisoned.load(Ordering::Acquire)
+        self.mode.load(Ordering::Acquire) == 0
     }
 
     /// [`Self::needs_session_path_noting`] for a `SELECT` that runs from its learned
@@ -842,11 +1040,11 @@ impl NativeSession {
         query: &str,
         allowed: &mut Option<StdArc<crate::core::rights::Rights>>,
     ) -> bool {
+        if self.login_needs_session() {
+            return true;
+        }
         let database = &self.database;
         let stmt = query.trim();
-        // Names as they are kept, as in `needs_session_path`.
-        let spaced = crate::core::sql_scan::spaced_identifiers(stmt);
-        let stmt = spaced.as_deref().unwrap_or(stmt);
         #[cfg(feature = "columnar")]
         if crate::core::columnar::exec::wants(database, stmt) {
             return true;
@@ -856,7 +1054,10 @@ impl NativeSession {
         }
         {
             let temps = self.temp_tables.lock().unwrap_or_else(|e| e.into_inner());
-            if super::temp_tables::rewrite(&temps, stmt).is_some() {
+            if super::temp_tables::rewrite(&temps, stmt).is_some()
+                || super::temp_sequences::may_name(&temps, stmt)
+                || super::temp_sequences::names_one(database, self.temp_session, stmt)
+            {
                 return true;
             }
         }
@@ -867,7 +1068,13 @@ impl NativeSession {
         {
             return true;
         }
-        !self.resolve_admin().await && !self.checked_on_native_path(query, allowed).await
+        !self.resolve_admin().await && !self.checked_noting(query, allowed).await
+    }
+
+    /// [`Self::checked_noting`], for its answer alone.
+    #[cfg(test)]
+    pub(crate) async fn checked_on_native_path(&self, query: &str) -> bool {
+        self.checked_noting(query, &mut None).await
     }
 
     /// Whether a statement of this connection's role, which does not
@@ -892,7 +1099,7 @@ impl NativeSession {
     /// here as `run_native_query` does it.
     ///
     /// When it may, `allowed` is what the check allowed, by relation.
-    async fn checked_on_native_path(&self, query: &str, allowed: &mut Option<StdArc<crate::core::rights::Rights>>) -> bool {
+    async fn checked_noting(&self, query: &str, allowed: &mut Option<StdArc<crate::core::rights::Rights>>) -> bool {
         use crate::core::rql::lexer_s1::QueryPurpose;
         let stmt = query;
         if !native_role_fast_path_on() || !begins_with_data_verb(crate::core::sql_scan::after_leading_comments(stmt)) {
@@ -910,6 +1117,10 @@ impl NativeSession {
         // A string pgwire's path writes out before it splits a text (`E'…'`,
         // `$$…$$`), which this one leaves as it is, and a comment, a string
         // or a parenthesis left open: not two readings to choose between.
+        // (Its comments first, in the form the run reads them in: one inside
+        // another changes the text, and is no string.)
+        let Ok(settled) = crate::core::sql_scan::settled_comments(stmt) else { return false };
+        let stmt = settled.as_ref();
         if !matches!(crate::core::sql_scan::normalize_string_literals(stmt), Ok(std::borrow::Cow::Borrowed(_)))
             || crate::core::rql::lock_set::unclosed(stmt, false).is_some()
         {
@@ -951,6 +1162,19 @@ impl NativeSession {
             *allowed = Some(rights);
         }
         unpoliced
+    }
+
+    /// The generation a statement's rights are about to be asked at, for a
+    /// role that is held to them; `None` for one that administers.
+    pub(crate) fn rights_at(&self) -> Option<u64> {
+        (!self.effective_superuser()).then(|| crate::core::rql::privileges::settled_generation(&self.database))
+    }
+
+    /// Whether `stmt`, found to be the native path's at [`Self::rights_at`],
+    /// still is once it holds its tables: it may have waited for an `ALTER
+    /// TABLE … ENABLE ROW LEVEL SECURITY` of one.
+    pub(crate) async fn still_in_force(&self, stmt: &str, seen: u64) -> Result<bool, String> {
+        super::rights_in_force::still_native(&self.database, stmt, seen).await
     }
 
     /// What a statement run on the native path is held to as its relations
@@ -1023,6 +1247,23 @@ impl NativeSession {
         }
     }
 
+    /// What this connection's learned parses make of a `UNION ALL` of point
+    /// reads (`point_unions`), for a statement that has passed the native
+    /// path's gates.
+    pub(crate) fn point_union(&self, branches: &[super::point_unions::Branch<'_>]) -> super::PointUnion {
+        if !self.idle() || !super::text_shapes_on().load(Ordering::Relaxed) {
+            return super::PointUnion::Declined;
+        }
+        let shapes = self.text_shapes.lock().unwrap_or_else(|e| e.into_inner());
+        super::point_unions::ask(&self.database, &shapes, branches)
+    }
+
+    /// Counts a run of one branch by itself, which teaches its parse.
+    pub(crate) fn point_union_lesson(&self, branch: &super::point_unions::Branch<'_>) {
+        let mut shapes = self.text_shapes.lock().unwrap_or_else(|e| e.into_inner());
+        super::point_unions::note_lesson(&self.database, &mut shapes, branch);
+    }
+
     /// A learned parse met a table reshaped since (`prepared::STALE_PLAN`):
     /// its template is learned again.
     pub(crate) fn text_forget(&self, template: &str) {
@@ -1044,10 +1285,10 @@ impl NativeSession {
     /// database, and `CREATE DATABASE` answered success having made an
     /// in-memory database inside the view, which nothing else could see and
     /// which was gone when the connection closed.
-    pub(crate) fn attach(mut self, catalog: &Arc<DatabaseCatalog>) -> Self {
+    pub(crate) fn attach(self, catalog: &Arc<DatabaseCatalog>) -> Self {
         let name = self.database.name.clone();
         if let Some(guard) = catalog.connect(&name) {
-            self.attached = Some(guard);
+            *self.attached.lock().unwrap_or_else(|e| e.into_inner()) = Some(guard);
             let _ = self.catalog.set(catalog.clone());
         }
         self
@@ -1074,17 +1315,23 @@ impl NativeSession {
         query: &str,
         allowed: &mut Option<StdArc<crate::core::rights::Rights>>,
     ) -> bool {
+        if self.login_needs_session() {
+            return true;
+        }
         let database = &self.database;
         // From its first word: the checks below read the leading words, and a
         // note before a CREATE hid it (its creator was not made the owner).
         let stmt = crate::core::sql_scan::after_leading_comments(query.trim());
-        // A quoted name with a space, as it is kept (`rewrite_statement_text`):
-        // looked for as written, none of what is asked below was found.
-        let spaced = crate::core::sql_scan::spaced_identifiers(stmt);
-        let stmt = spaced.as_deref().unwrap_or(stmt);
         // A Raft group's member: a schema change runs in a block of its own
         // (`run_alone`), so one that does not commit is undone.
-        if super::certified_ddl(database, stmt) {
+        // So does an `ALTER TABLE` of several changes, whose first stayed
+        // when a later one failed.
+        if super::certified_ddl(database, stmt) || super::several_changes(stmt).is_some() {
+            return true;
+        }
+        // Refused there (`run_in`), where the temporary tables are known.
+        #[cfg(feature = "sharding")]
+        if super::one_shard::concerns(database, stmt) {
             return true;
         }
         // A query over columnar tables: the session path hands it to the
@@ -1124,7 +1371,9 @@ impl NativeSession {
         // tokenized or uppercased the whole text before it looked at its
         // first word: an eighth of a native point query.
         let schema_object = || {
-            crate::core::rql::views::parse_view_statement(stmt).is_some()
+            // One written with comments among its words is known by them there.
+            crate::core::sql_scan::plain_schema_change(stmt).is_some()
+                || crate::core::rql::views::parse_view_statement(stmt).is_some()
                 // `CREATE | DROP | ALTER DATABASE`: pgwire's path makes the
                 // database in the server's catalogue (`attach`), with its roles.
                 || crate::core::database::catalog::parse_database_statement(stmt).is_some()
@@ -1132,6 +1381,9 @@ impl NativeSession {
                 || crate::core::rql::functions::parse_routine_statement(stmt).is_some()
                 || crate::core::rql::triggers::parse_trigger_statement(stmt).is_some()
                 || crate::core::rql::merge::parse_merge(stmt).is_some()
+                || crate::core::rql::user_types::parse_type_statement(stmt).is_some()
+                || crate::core::rql::domains::parse_domain_statement(stmt).is_some()
+                || crate::core::rql::collations::parse(stmt).is_some()
                 || crate::core::rql::privileges::parse_privilege_statement(stmt).is_some()
                 // `COMMENT ON TABLE | COLUMN …`: stored by pgwire's path
                 // (`rql::comments`); the engine has no statement of that name.
@@ -1139,6 +1391,11 @@ impl NativeSession {
                 // Row-level security's statements (`rql::policies`).
                 || crate::core::rql::policies::parse_policy_statement(stmt).is_some()
         };
+        // The statements of a settling table: the engine has none of them.
+        #[cfg(feature = "columnar")]
+        if !begins_with_data_verb(stmt) && super::declared_partition_statements::settling::parse(stmt).is_some() {
+            return true;
+        }
         // A correlated scalar subquery and a derived table are both written
         // in parentheses: a statement with none has neither, and is not
         // searched for them keyword by keyword.
@@ -1150,11 +1407,42 @@ impl NativeSession {
             // knows neither text.
             || crate::core::sql_scan::starts_with_keyword(stmt, "VALUES")
             || (parenthesised && crate::core::rql::cte::next_derived_table(stmt).is_some())
-            || (!begins_with_data_verb(stmt) && schema_object())
+            || (!begins_with_data_verb(stmt)
+                && (is_session_statement(stmt)
+                    || schema_object()
+                    || super::alter_objects::parse(stmt).is_some()
+                    // Refused there, as over pgwire.
+                    || super::trigger_exec::drop_concurrently_refusal(stmt).is_some()))
             // `current_database()`, `current_user`, `current_setting(…)`:
             // read from the session, which the native path has none of.
             || super::session_values::names_any(stmt)
         {
+            return true;
+        }
+        // A locking clause that names what its FROM does not have: refused
+        // there, and ignored by the engine.
+        if super::view_locks::named(database, stmt).is_some() {
+            return true;
+        }
+        // One of a table without a key, which is locked as a whole there.
+        if super::view_locks::of_unkeyed(database, stmt) {
+            return true;
+        }
+        // One of a query that takes `WITH TIES`: as many rows as it gives.
+        if super::view_locks::takes_ties(stmt) {
+            return true;
+        }
+        // One of a column-only table: run in a transaction there.
+        #[cfg(feature = "columnar")]
+        if !matches!(super::view_locks::by_column(database, stmt), Ok(false)) {
+            return true;
+        }
+        // A client's own collation (`rql::collations`).
+        if crate::core::rql::collations::may_use_one(database, stmt) {
+            return true;
+        }
+        // The oid of a row's table, which pgwire's path writes in.
+        if super::table_oids::mentioned(stmt) {
             return true;
         }
         // `rdb_index_check(…)`, `rdb_verify_table(…)`, `rdb_verify_database()`:
@@ -1175,17 +1463,25 @@ impl NativeSession {
         }
         let upper_head = stmt[..head_end].to_ascii_uppercase();
         // A table's row-level security policies are dropped with it and
-        // follow its columns' names (`policies::rename_column`).
-        // So are its owner and grants, and its columns' (`rql::privileges`).
-        if (upper_head.starts_with("ALTER") || upper_head.starts_with("DROP"))
+        // follow its columns' names (`policies::rename_column`), and so do
+        // the views that read it and its partial and expression indexes. A
+        // column's change to or from an enum or a domain is several actions
+        // (`rql::type_changes`). Its owner and grants, and its columns',
+        // follow it too (`rql::privileges`).
+        let table_changes = || {
+            let mut words = stmt.split(|c: char| !c.is_ascii_alphabetic()).filter(|w| !w.is_empty());
+            (upper_head.starts_with("ALTER") || upper_head.starts_with("DROP"))
+                && words.nth(1).is_some_and(|w| w.eq_ignore_ascii_case("TABLE"))
+        };
+        if table_changes()
             && (database.has_table(crate::core::rql::policies::POLICY_TABLE)
-                || database.has_table(crate::core::rql::privileges::ACL_TABLE))
+                || database.has_table(crate::core::rql::privileges::ACL_TABLE)
+                || crate::core::rql::views::has_any(database)
+                || database.has_table(crate::core::rql::user_types::TYPE_TABLE)
+                || database.has_table(crate::core::rql::domains::DOMAIN_TABLE)
+                || database.has_table(crate::core::rql::declared_indexes::DECL_TABLE))
         {
-            let plain = crate::core::rql::lexer_s1::strip_sql_comments(stmt);
-            let mut words = plain.split(|c: char| !c.is_ascii_alphabetic()).filter(|w| !w.is_empty());
-            if words.nth(1).is_some_and(|w| w.eq_ignore_ascii_case("TABLE")) {
-                return true;
-            }
+            return true;
         }
         if upper_head.starts_with("CREATE TEMP")
             || upper_head.starts_with("CREATE LOCAL TEMP")
@@ -1215,15 +1511,26 @@ impl NativeSession {
         {
             return true;
         }
-        // `set_config(…)` sets the session's: the engine has no such
-        // function. Outside a block what it set lasts for the statement
-        // (the module's notes on settings).
-        if has(b"set_config") {
+        // `pg_temp.t` may be there for nobody, and is not `public.t`
+        // (`temp_views::as_meant`).
+        if has(b"pg_temp") {
+            return true;
+        }
+        // `set_config(…)`, an advisory lock, a signal to another session:
+        // the session's, which the engine has no function for.
+        if parenthesised && (has(b"set_config") || has(b"advisory_") || has(b"cancel_backend") || has(b"terminate_backend")) {
             return true;
         }
         {
             let temps = self.temp_tables.lock().unwrap_or_else(|e| e.into_inner());
-            if super::temp_tables::rewrite(&temps, stmt).is_some() {
+            if super::temp_tables::rewrite(&temps, stmt).is_some()
+                || super::temp_sequences::may_name(&temps, stmt)
+                || super::temp_sequences::names_one(database, self.temp_session, stmt)
+            {
+                return true;
+            }
+            // A default's function may read one that a write does not name.
+            if !temps.is_empty() && crate::core::rql::functions::has_functions(database) && !crate::core::sql_scan::starts_with_keyword(stmt, "SELECT") {
                 return true;
             }
         }
@@ -1239,18 +1546,58 @@ impl NativeSession {
         // (`privilege_statements::check` fails closed), which the native
         // path, checking nothing, would have run. Or the owner a new relation
         // is given. A superuser's other statements stay on the native path.
-        if (!self.resolve_admin().await && !self.checked_on_native_path(query, allowed).await)
-            || ((upper_head.starts_with("CREATE") || super::privilege_statements::select_into(stmt).is_some())
-                && database.has_table(crate::core::rql::privileges::ACL_TABLE))
+        if (!self.resolve_admin().await && !self.checked_noting(query, allowed).await)
+            || (database.has_table(crate::core::rql::privileges::ACL_TABLE)
+                && (upper_head.starts_with("CREATE") || crate::core::sql_scan::select_into(stmt).is_some()))
         {
             return true;
         }
+        // A write of a table with a DEFAULT that asks the session, which a
+        // native statement runs without; an UPDATE or a DELETE may set it by a
+        // foreign key's action, in any table.
+        if crate::core::rql::table_defaults::may_ask_the_session() {
+            let asks = |table: &str| {
+                database.schema_view(table).is_some_and(|view| {
+                    let defaults = &view.schema().defaults;
+                    crate::core::rql::table_defaults::may_have(defaults)
+                        && defaults.iter().any(|d| crate::core::rql::table_defaults::asks_now(database.id, d))
+                })
+            };
+            let written = || {
+                crate::core::rql::lock_set::relation_references(stmt)
+                    .iter()
+                    .any(|r| r.mode != crate::core::mvcc::table_locks::TableMode::AccessShare && asks(&r.name))
+            };
+            match upper_head.split_whitespace().next().unwrap_or("") {
+                "UPDATE" | "DELETE" => return true,
+                "INSERT" if written() => return true,
+                _ => {}
+            }
+        }
+        // A write of a table whose checks or generated columns ask more than
+        // their row, or of one a foreign key's action reaches such a table
+        // from: of the session, and a row at a time.
+        if crate::core::rql::asked::any_declared() {
+            let head = upper_head.split_whitespace().next().unwrap_or("");
+            if matches!(head, "INSERT" | "UPDATE" | "DELETE" | "MERGE" | "WITH") {
+                for r in crate::core::rql::lock_set::relation_references(stmt) {
+                    if r.mode != crate::core::mvcc::table_locks::TableMode::AccessShare
+                        && (crate::core::rql::asked::of_table(database, &r.name)
+                            || super::trigger_exec::may_fire(database, stmt, &r.name).await)
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        // A write that fires a trigger, of its own table or of one its foreign
+        // keys' actions reach: the engine fires none.
         if database.has_table(crate::core::rql::triggers::TRIGGER_TABLE) {
             let head = upper_head.split_whitespace().next().unwrap_or("");
             if matches!(head, "INSERT" | "UPDATE" | "DELETE" | "TRUNCATE") {
                 for r in crate::core::rql::lock_set::relation_references(stmt) {
                     if r.mode != crate::core::mvcc::table_locks::TableMode::AccessShare
-                        && crate::core::rql::triggers::may_have_triggers(database, &r.name).await
+                        && super::trigger_exec::may_fire(database, stmt, &r.name).await
                     {
                         return true;
                     }
@@ -1275,12 +1622,11 @@ impl NativeSession {
     }
 
     /// Whether `query` is this session's to run rather than the native
-    /// autocommit path's: a block is open, or the statement is transaction
-    /// control, or the session refuses everything.
+    /// autocommit path's: a block is open, the session holds a role or a
+    /// timeout, the statement is transaction control, or the session refuses
+    /// everything.
     pub(crate) fn takes(&self, query: &str) -> bool {
-        self.in_block.load(Ordering::Acquire)
-            || self.poisoned.load(Ordering::Acquire)
-            || is_transaction_control(query)
+        !self.idle() || is_transaction_control(query)
     }
 
     /// Whether this connection's user administers: a superuser who
@@ -1303,15 +1649,122 @@ impl NativeSession {
         if self.authenticated { self.superuser } else { self.trust_admin.get().copied().unwrap_or(false) }
     }
 
+    /// `answer`, an error of the native path's own, with as much of the key or
+    /// the row it is about as this connection's role is told (`told_keys`).
+    pub(crate) async fn told(&self, answer: Vec<u8>, statement: &crate::core::cancel::StatementCancel, query: &str) -> Vec<u8> {
+        use super::told_keys::{Reader, shortened_for, shown_row};
+        let row = statement.take_failing_row();
+        let Some(message) = answer.get(1..).and_then(|text| std::str::from_utf8(text).ok()) else { return answer };
+        if row.is_none() && !message.contains(": key (") {
+            return answer;
+        }
+        let reader = (!self.resolve_admin().await).then(|| Reader::role(&self.user));
+        let about = row.as_deref().filter(|row| message.contains(row.message.as_str()));
+        let worded = match (&reader, about) {
+            (_, Some(row)) if !row.columns.is_empty() => {
+                let shown = Box::pin(shown_row(&self.database, reader.as_ref(), row, Some(query))).await;
+                shown.map(|shown| format!("{message}: failing row contains {shown}"))
+            }
+            (Some(reader), about) => Box::pin(shortened_for(&self.database, reader, about, message)).await,
+            (None, _) => None,
+        };
+        match worded {
+            Some(message) => native_error_text(&message),
+            None => answer,
+        }
+    }
+
+    /// Why every request of this connection is refused, if it is.
+    fn refuses(&self) -> Option<(&'static str, &'static str)> {
+        let mode = self.mode.load(Ordering::Acquire);
+        if mode & ENDED != 0 {
+            return Some(("57P01", ENDED_MESSAGE));
+        }
+        (mode & POISONED != 0).then_some((
+            "08006",
+            "this connection's transaction was rolled back by the server after an internal error; \
+             open a new connection",
+        ))
+    }
+
+    /// What of `state` outlives the request it just ran.
+    fn lasts(&self, state: &SessionState) -> Lasts {
+        // What a session of this connection starts with (`new_state`).
+        let (timeout, lock_timeout, shape_change, memory, _, login) = state.startup_settings;
+        let has = |key: &str| state.settings.contains_key(key);
+        let held = state.session_user.is_some()
+            || state.principal.name != self.user
+            || state.statement_timeout_ms != timeout
+            || state.lock_timeout_ms != lock_timeout
+            || state.statement_memory != memory
+            || state.synchronous_commit != login.synchronous_commit
+            || state.default_isolation != login.isolation.unwrap_or_default()
+            || state.default_read_only != login.read_only.unwrap_or(false)
+            || state.partition_trace
+            || has("default_table_access_method")
+            || has("hnsw.ef_search")
+            || has(crate::core::rql::assignment::IMPLICIT_PARAMETER)
+            || has(crate::core::statement_clock::FRONT_END_PARAMETER)
+            || has(crate::core::rql::cte::RECURSION_PARAMETER);
+        if held {
+            return Lasts::Held;
+        }
+        // A custom setting made for the statement alone (`set_config(…, true)`)
+        // leaves the key behind, empty, as in PostgreSQL. A shared connection
+        // has lost nothing with that, so it is no reason to refuse.
+        let set = |(key, value): (&String, &String)| !(self.multiplexed && value.is_empty() && key.contains('.'));
+        let kept = state.settings.iter().any(set)
+            || !state.sql_prepared.is_empty()
+            || !state.cursors.is_empty()
+            || state.advisory.holds_session_lock()
+            || state.shape_change != shape_change.unwrap_or_default()
+            || state.idle_session_timeout != login.idle_session.unwrap_or(state.limits.idle_session_timeout)
+            || state.idle_in_transaction_timeout
+                != login.idle_in_transaction.unwrap_or(state.limits.idle_in_transaction_session_timeout);
+        if kept { Lasts::Kept } else { Lasts::Nothing }
+    }
+
+    /// After a request: the state is let go unless a block is open in it or
+    /// something of it lasts, and the mode says which.
+    fn settle(&self, slot: &mut Option<SessionState>) {
+        // The cursors of a block that has ended go with it.
+        if let Some(state) = slot.as_mut().filter(|s| !s.cursors.is_empty()) {
+            state.cursors.sweep(state.transaction.as_ref().map(|t| t.id));
+        }
+        let Some(state) = slot.as_ref() else {
+            return;
+        };
+        let lasts = self.lasts(state);
+        let mut now = 0;
+        if state.transaction.is_some() {
+            now |= IN_BLOCK;
+        }
+        if lasts == Lasts::Held {
+            now |= HELD;
+        }
+        if now == 0 && lasts == Lasts::Nothing {
+            *slot = None;
+        }
+        let _ = self
+            .mode
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |mode| Some((mode & (POISONED | ENDED)) | now));
+    }
+
+    /// A state of one request goes with it: an `application_name` it set is
+    /// not the connection's.
+    fn forget(&self, state: &SessionState) {
+        if state.settings.contains_key("application_name")
+            && let Some(connection) = super::current_session_cancel()
+        {
+            connection.set_application_name(self.application_name());
+        }
+    }
+
     /// Runs one statement (already known to be one) of this connection.
     pub(crate) async fn run(&self, query: &str) -> Vec<u8> {
         self.resolve_admin().await;
-        if self.poisoned.load(Ordering::Acquire) {
-            return native_error(
-                "08006",
-                "this connection's transaction was rolled back by the server after an internal error; \
-                 open a new connection",
-            );
+        if let Some((code, message)) = self.refuses() {
+            return native_error(code, message);
         }
         if self.multiplexed {
             return native_error(
@@ -1330,76 +1783,95 @@ impl NativeSession {
         };
 
         let state = slot.get_or_insert_with(|| self.new_state());
-        let answer = self.run_in(state, query, false).await;
-        self.keep_temp_tables(state);
-
-        let open = state.transaction.is_some();
-        if !open {
-            // The block's settings end with it (see the module's notes).
-            *slot = None;
-        }
-        self.in_block.store(open, Ordering::Release);
+        let answer = as_its_client(state.front_end, self.run_whole(state, query, false)).await;
+        self.settle(&mut slot);
         answer
     }
 
-    /// One autocommit statement through pgwire's whole path, in a session
-    /// made for it alone: for a statement that needs what the native path
-    /// does not have (a correlated subquery's `LATERAL` join, run in the
-    /// statement transaction pgwire opens around it). Nothing of the session
-    /// outlives the statement and no lock is shared with the connection's
-    /// block, so a multiplexed connection may use it too. Never called with
-    /// a block open (`takes` routes every statement of one to `run`).
-    pub(crate) async fn run_alone(&self, query: &str) -> Vec<u8> {
-        self.resolve_admin().await;
-        let mut state = self.new_state();
-        // A Raft group's member: a schema change in a block of its own, as
-        // pgwire runs one (`open_implicit_block`). Its commit is certified;
-        // one that fails (40001, or no leader) undoes the change, which an
-        // autocommitted one left on this node alone.
-        let block = super::certified_ddl(&self.database, query.trim());
+    /// One statement in `state`, a schema change on a Raft group's member
+    /// in a block of its own. `alone` as [`Self::run_in`]'s.
+    async fn run_whole(&self, state: &mut SessionState, query: &str, alone: bool) -> Vec<u8> {
+        // As pgwire runs one (`open_implicit_block`). Its commit is
+        // certified; one that fails (40001, or no leader) undoes the change,
+        // which an autocommitted one left on this node alone.
+        let block = state.transaction.is_none() && {
+            let stmt = crate::core::sql_scan::after_leading_comments(query.trim());
+            super::certified_ddl(&self.database, stmt) || super::several_changes(stmt).is_some()
+        };
         if block {
-            let _ = Box::pin(self.run_in(&mut state, "BEGIN", true)).await;
+            let opening: Answering<'_> = Box::pin(self.run_in(state, "BEGIN", alone));
+            let _ = opening.await;
         }
-        let mut answer = Box::pin(self.run_in(&mut state, query, true)).await;
+        let answering: Answering<'_> = Box::pin(self.run_in(state, query, alone));
+        let mut answer = answering.await;
         if block && state.transaction.is_some() {
             let failed = answer.first() == Some(&3) || state.transaction.as_ref().is_some_and(|t| t.failed);
-            let end = Box::pin(self.run_in(&mut state, if failed { "ROLLBACK" } else { "COMMIT" }, true)).await;
+            let ending: Answering<'_> = Box::pin(self.run_in(state, if failed { "ROLLBACK" } else { "COMMIT" }, alone));
+            let end = ending.await;
             if !failed && end.first() == Some(&3) {
                 answer = end;
             }
         }
-        self.keep_temp_tables(&state);
-        // A role `set_config` took for the session goes with this statement's
-        // state, and the next statement would run with the login role's
-        // rights: refused, rather than answered as set.
-        if state.session_user.is_some()
-            && answer.first() != Some(&3)
-            && crate::core::sql_scan::starts_with_keyword(query.trim(), "SELECT")
-        {
-            answer = native_error("0A000", "a role set outside a transaction block is not kept over the native protocol: BEGIN one first");
-        }
-        // Not reachable for a statement that is not transaction control, but
-        // a block left open here would hold its locks with no client to end
-        // it.
-        if let Some(t) = state.transaction.take() {
-            state.end_block_settings(&t);
-            self.database.block_ddl_abort(t.id).await;
-            t.abort_unless_aborted(&self.database);
-            t.owner.release();
-            state.advisory.end_block();
+        self.keep_temp_tables(state);
+        // Cancelled by the end of the session, not by a caller.
+        if answer.first() == Some(&3) && super::current_session_cancel().is_some_and(|s| s.is_terminated()) {
+            return native_error("57P01", ENDED_MESSAGE);
         }
         answer
     }
 
-    /// [`SIMPLE_ANSWER`], for the native statement tests.
+    /// One statement outside a block through pgwire's whole path: for a
+    /// statement that needs what the native path does not have (a correlated
+    /// subquery's `LATERAL` join, run in the statement transaction pgwire
+    /// opens around it, a `SET`, an advisory lock). On `rastcp/1` it runs in
+    /// the connection's state, if it keeps one, and what it sets lasts. On
+    /// `rastcp/2` it has a state of its own, and one that would have to
+    /// outlive it is refused. Never called with a block open (`takes` routes
+    /// every statement of one to `run`).
+    pub(crate) async fn run_alone(&self, query: &str) -> Vec<u8> {
+        self.resolve_admin().await;
+        if let Some((code, message)) = self.refuses() {
+            return native_error(code, message);
+        }
+        let mut held = if self.multiplexed { None } else { self.state.try_lock().ok() };
+        let Some(slot) = held.as_deref_mut() else {
+            let mut state = self.new_state();
+            let answer = as_its_client(state.front_end, self.run_whole(&mut state, query, true)).await;
+            roll_back(&self.database, &mut state).await;
+            self.forget(&state);
+            if answer.first() != Some(&3) && self.lasts(&state) != Lasts::Nothing {
+                return native_error("0A000", NEEDS_ITS_OWN);
+            }
+            return answer;
+        };
+        let state = slot.get_or_insert_with(|| self.new_state());
+        let answer = as_its_client(state.front_end, self.run_whole(state, query, false)).await;
+        // Not reachable for a statement that is not transaction control, but
+        // a block left open here would hold its locks with no client to end
+        // it.
+        roll_back(&self.database, state).await;
+        self.settle(slot);
+        answer
+    }
+
     /// A [`DESCRIBE_PREFIX`] request: the columns `query` answers with, as
-    /// pgwire describes a prepared statement (`describe_for_wire`), and the
+    /// pgwire describes a prepared statement (`describe_in_session`), and the
     /// transaction status the connection is in. Nothing is run, and the
     /// connection's block, if one is open, is left exactly as it was.
     pub(crate) async fn describe(&self, query: &str) -> Vec<u8> {
-        let status = if self.poisoned.load(Ordering::Acquire) {
+        self.resolve_admin().await;
+        // As the statement runs (`run_in`).
+        if self.database.kept_names_unread() {
+            Box::pin(Database::read_kept_names(&self.database)).await;
+        }
+        let stored = self.database.stored_names_in(query);
+        let query = stored.as_deref().unwrap_or(query);
+        if self.is(ENDED) {
+            return simple_error("57P01", ENDED_MESSAGE, b'I');
+        }
+        let status = if self.is(POISONED) {
             b'E'
-        } else if self.in_block.load(Ordering::Acquire) {
+        } else if self.is(IN_BLOCK) {
             b'T'
         } else {
             b'I'
@@ -1407,32 +1879,28 @@ impl NativeSession {
         if let Some((code, message)) = crate::core::stack_limit::refuse_nesting(query.as_bytes()) {
             return simple_error(code, &message, status);
         }
-        // Without the `lock_timeout`, as pgwire's (`text_signal`).
-        let signal = std::sync::Arc::new(self.statement_cancel(None).with_lock_timeout(0));
-        let described = until_stopped(Some(signal), Box::pin(async {
-            // The open block's, which sees what it made itself.
-            let (block, tx, own) = match self.in_block().then(|| self.state.try_lock()) {
-                Some(Ok(slot)) => slot.as_ref().map_or((None, None, Vec::new()), |s| {
-                    (s.transaction.as_ref().map(|t| t.id), s.current_tx(), s.own_tables.clone())
-                }),
-                _ => (None, None, Vec::new()),
-            };
-            let own: Vec<&str> = own.iter().map(String::as_str).collect();
-            use super::privilege_statements::{described_as, unread_versions_of};
-            let (unread, runs) = match self.resolve_admin().await {
-                true => (Vec::new(), crate::core::rights::Runs::Unasked(crate::core::rights::Step::Administrator)),
-                false => (
-                    unread_versions_of(&self.database, &self.user, tx, &own, self.temp_session, query).await,
-                    Box::pin(described_as(&self.database, &self.user, tx, &own, self.temp_session, query)).await,
-                ),
-            };
-            super::describe_versioned(&self.database, query, &unread, block, runs).await
-        }));
+        // The session's: its prepared statements, its temporary tables, what
+        // its role is called.
+        let held = if self.multiplexed { None } else { self.state.try_lock().ok() };
+        let made;
+        let state = match held.as_deref().and_then(Option::as_ref) {
+            Some(state) => state,
+            None => {
+                made = self.new_state();
+                &made
+            }
+        };
+        let began = std::time::Instant::now();
+        let described = until_stopped(text_signal(state, query), as_its_client(state.front_end, Box::pin(describe_in_session(&self.database, state, query))));
         let described = {
             use futures::FutureExt;
             match std::panic::AssertUnwindSafe(described).catch_unwind().await {
                 Ok(Ok(Ok(described))) => Ok(described),
-                Ok(Ok(Err(reason))) => Err(reason.eval_error().as_str().to_string()),
+                Ok(Ok(Err(reason))) => {
+                    let message = reason.eval_error().as_str();
+                    note_unrun(state, began, query, message);
+                    Err(message.to_string())
+                }
                 Ok(Err(e)) => Err(e.to_string()),
                 Err(payload) => match crate::core::stack_limit::said(&*payload).map(str::to_string) {
                     Some(message) => Err(message),
@@ -1446,7 +1914,7 @@ impl NativeSession {
             Ok(Some((fields, _))) if !fields.is_empty() => {
                 let mut answer = vec![SIMPLE_ANSWER];
                 // Into the answer's own bytes: a `Vec<u8>` takes every write whole.
-                if let Err(e) = describing(&self.database, query, send_row_description(&mut answer, &fields, &[])).await {
+                if let Err(e) = describing(&self.database, query, state.current_tx(), send_row_description(&mut answer, &fields, &[])).await {
                     return simple_error("XX000", &e.to_string(), status);
                 }
                 answer.push(b'Z');
@@ -1465,6 +1933,7 @@ impl NativeSession {
         }
     }
 
+    /// [`SIMPLE_ANSWER`], for the native statement tests.
     #[cfg(test)]
     pub(crate) const SIMPLE_ANSWER_FOR_TESTS: u8 = SIMPLE_ANSWER;
 
@@ -1484,13 +1953,8 @@ impl NativeSession {
     /// rolled back and the answer ends with an error saying so.
     pub(crate) async fn run_simple(&self, query: &str, options: &SimpleOptions) -> Vec<u8> {
         self.resolve_admin().await;
-        if self.poisoned.load(Ordering::Acquire) {
-            return simple_error(
-                "08006",
-                "this connection's transaction was rolled back by the server after an internal error; \
-                 open a new connection",
-                b'I',
-            );
+        if let Some((code, message)) = self.refuses() {
+            return simple_error(code, message, b'I');
         }
         // Held to the end of the query, so a CANCEL finds it for exactly that
         // long.
@@ -1502,7 +1966,7 @@ impl NativeSession {
                         "08P01",
                         "another query of this user is still running under the same cancel token: \
                          choose a fresh token for each query",
-                        if self.in_block.load(Ordering::Acquire) { b'T' } else { b'I' },
+                        if self.is(IN_BLOCK) { b'T' } else { b'I' },
                     );
                 }
             },
@@ -1515,17 +1979,15 @@ impl NativeSession {
         };
         if self.multiplexed {
             let mut state = self.new_state();
-            let mut answer = Box::pin(self.simple_in(&mut state, query, &run)).await;
+            // Of an erased type, as below.
+            let answering: Answering<'_> = Box::pin(as_its_client(state.front_end, Box::pin(self.simple_in(&mut state, query, &run))));
+            let mut answer = answering.await;
             // The connection's temporary tables outlive the request, as
             // `run_alone` keeps them; without this one made by a simple
             // query was gone by the next ("Table not found").
-            self.keep_temp_tables(&state);
-            if let Some(t) = state.transaction.take() {
-                state.end_block_settings(&t);
-                self.database.block_ddl_abort(t.id).await;
-                t.abort_unless_aborted(&self.database);
-                t.owner.release();
-                state.advisory.end_block();
+            self.keep_temp_tables(&mut state);
+            self.forget(&state);
+            if roll_back(&self.database, &mut state).await {
                 answer.extend_from_slice(&simple_error(
                     "0A000",
                     "the transaction was rolled back: a multiplexed (rastcp/2) connection is shared by many \
@@ -1533,6 +1995,12 @@ impl NativeSession {
                      connection to keep one open between requests",
                     b'I',
                 )[1..]);
+            } else if self.lasts(&state) != Lasts::Nothing
+                && split_statements(query).len() <= 1
+                && read_messages(&answer[1..]).is_some_and(|said| said.error.is_none())
+            {
+                // Alone in its request, it was for the ones after it.
+                return simple_error("0A000", NEEDS_ITS_OWN, b'I');
             }
             return answer;
         }
@@ -1545,13 +2013,12 @@ impl NativeSession {
             );
         };
         let state = slot.get_or_insert_with(|| self.new_state());
-        let answer = Box::pin(self.simple_in(state, query, &run)).await;
+        // Of an erased type: a connection proves its own future `Send` up to
+        // here, and not through every statement's to the compiler's limit.
+        let answering: Answering<'_> = Box::pin(as_its_client(state.front_end, Box::pin(self.simple_in(state, query, &run))));
+        let answer = answering.await;
         self.keep_temp_tables(state);
-        let open = state.transaction.is_some();
-        if !open {
-            *slot = None;
-        }
-        self.in_block.store(open, Ordering::Release);
+        self.settle(&mut slot);
         answer
     }
 
@@ -1581,6 +2048,21 @@ impl NativeSession {
                 }
             },
         };
+        // One of several is refused where they run; alone, a gateway takes it
+        // to its home shard, whatever it is (as in [`Self::run_in`]).
+        #[cfg(feature = "sharding")]
+        if super::one_shard::concerns(&self.database, query)
+            && split_statements(query).len() == 1
+            && !state.transaction.as_ref().is_some_and(|t| t.failed)
+            && let Some((code, message)) = super::one_shard::refusal(&self.database, state, query).await
+        {
+            let _ = fail_statement(state, &mut sink, code, &message).await;
+            state.error_in_batch = false;
+            state.statement_failed = false;
+            let status = state.ready_status();
+            let _ = send_ready_for_query(&mut sink, status).await;
+            return sink.out;
+        }
         let ran = match &run.cancel {
             // Each statement publishes itself in the slot as it starts
             // (`execute_recorded`), as a pgwire session's statements do.
@@ -1612,17 +2094,17 @@ impl NativeSession {
     /// A statement ended with `e`, or unwound, in a way that leaves the
     /// block it ran in unknown: the block is rolled back. The connection is
     /// poisoned with it, unless the statement ran in a session of its own
-    /// (`alone`), which nothing after it uses.
+    /// (`alone`), which nothing after it uses. It is poisoned outside a block
+    /// too when the session keeps something: an unwind may have left it a
+    /// `SECURITY DEFINER` function's owner, and without what it keeps (a
+    /// `SET ROLE`) the next statement would run as someone else.
     async fn end_failed(&self, state: &mut SessionState, e: &io::Error, alone: bool) {
-        let Some(t) = state.transaction.take() else { return };
-        log::warn!("a native statement failed internally ({e}); rolling back transaction {}", t.id);
-        state.end_block_settings(&t);
-        self.database.block_ddl_abort(t.id).await;
-        t.abort_unless_aborted(&self.database);
-        t.owner.release();
-        state.advisory.end_block();
-        if !alone {
-            self.poisoned.store(true, Ordering::Release);
+        let had_block = roll_back(&self.database, state).await;
+        if had_block {
+            log::warn!("a native statement failed internally ({e}); its transaction is rolled back");
+        }
+        if !alone && (had_block || self.lasts(state) != Lasts::Nothing) {
+            self.mode.fetch_or(POISONED, Ordering::AcqRel);
         }
     }
 
@@ -1654,12 +2136,22 @@ impl NativeSession {
         // As a simple query reads its text (`handle_simple_query`): escape
         // and dollar-quoted strings normalised before anything splits it,
         // and a text that cannot be fails the block it was sent in.
+        let began = std::time::Instant::now();
+        let escapes = state.strings_escape();
         let read = reading(long_text_signal(state, query), || {
+            if let Some(refusal) = escapes.then(|| super::unread_escape(query)).flatten() {
+                return Err(refusal);
+            }
             crate::core::sql_scan::normalize_string_literals(query)
                 .map(|text| split_statements(&text))
-                .map_err(|e| ("22025", e))
+                .map(|all| all.into_iter().map(|stmt| self.database.stored_names_in(&stmt).unwrap_or(stmt)).collect::<Vec<_>>())
+                .map_err(crate::core::sql_scan::text_refusal)
         });
-        let statements = match read.unwrap_or_else(|e| Err((sqlstate_for(&e), e))) {
+        let read = read.unwrap_or_else(|e| {
+            note_unrun(state, began, query, &e);
+            Err((sqlstate_for(&e), e))
+        });
+        let statements = match read {
             Ok(statements) => statements,
             Err((code, e)) => {
                 let _ = fail_statement(state, &mut sink, code, &e).await;
@@ -1677,6 +2169,21 @@ impl NativeSession {
                 );
             }
         };
+
+        // A gateway takes a request without a route key to its home shard,
+        // whatever the statement is.
+        #[cfg(feature = "sharding")]
+        let refused = match state.transaction.as_ref().is_some_and(|t| t.failed) {
+            true => None,
+            false => super::one_shard::refusal(&self.database, state, stmt).await,
+        };
+        #[cfg(not(feature = "sharding"))]
+        let refused: Option<(&'static str, String)> = None;
+        if let Some((code, message)) = refused {
+            let _ = fail_statement(state, &mut sink, code, &message).await;
+            state.statement_failed = false;
+            return native_error(code, &message);
+        }
 
         let ran = answered(execute_recorded(&self.database, state, &mut sink, stmt, &[], false, None)).await;
         let engine = state.native_result.take();
@@ -1704,9 +2211,67 @@ impl NativeSession {
         *self
             .role_settings
             .get_or_init(|| async {
+                self.watch_for_the_end();
                 super::role_startup_settings(&crate::auth::role_settings(&self.database, &self.user).await)
             })
             .await
+    }
+
+    /// Whether the role's or the database's settings ([`Self::role_settings`])
+    /// hold one that the native path does not read: a zone, a read-only or a
+    /// stricter transaction, a commit's durability. Every statement of such a
+    /// connection runs in a session, which starts with them. A role kept to
+    /// `default_transaction_read_only` wrote here otherwise.
+    fn login_needs_session(&self) -> bool {
+        self.role_settings.get().is_some_and(|(_, _, _, _, zone, login)| {
+            zone.is_some_and(|zone| !zone.is_utc())
+                || login.read_only == Some(true)
+                || login.synchronous_commit.is_some()
+                || login.isolation.is_some_and(|level| level != IsolationLevel::default())
+        })
+    }
+
+    /// Whether the role's or the database's settings make this connection's
+    /// transactions read-only.
+    pub(crate) async fn starts_read_only(&self) -> bool {
+        self.role_settings().await.5.read_only == Some(true)
+    }
+
+    /// Has `pg_terminate_backend` end this session. Called once, by the
+    /// connection's first request, which runs in its `SESSION_CANCEL`.
+    ///
+    /// It is none of its database's sessions from then on, though its client
+    /// or a gateway keeps the connection: `DROP DATABASE … WITH (FORCE)` ended
+    /// it, and then waited for it and was refused.
+    fn watch_for_the_end(&self) {
+        let Some(connection) = super::current_session_cancel() else {
+            return;
+        };
+        let (mode, state, database) = (self.mode.clone(), self.state.clone(), self.database.clone());
+        let (attached, slot, admitted) = (self.attached.clone(), self.slot.clone(), self.admitted.clone());
+        connection.when_terminated(Box::new(move || {
+            mode.fetch_or(ENDED, Ordering::AcqRel);
+            let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+                return;
+            };
+            runtime.spawn(async move {
+                // Behind the request running now, whose statement is
+                // cancelled.
+                let taken = state.lock().await.take();
+                if let Some(mut taken) = taken {
+                    roll_back(&database, &mut taken).await;
+                }
+                // The connection keeps neither the session nor, through it,
+                // the database: a dropped one's files stayed open, and the
+                // DROP waited for them, until the client went.
+                drop(database);
+                if let Some(slot) = slot.upgrade() {
+                    slot.store(None);
+                }
+                drop(admitted.lock().unwrap_or_else(|e| e.into_inner()).take());
+                drop(attached.lock().unwrap_or_else(|e| e.into_inner()).take());
+            });
+        }));
     }
 
     /// The signal of a statement on the native autocommit path under this
@@ -1717,19 +2282,22 @@ impl NativeSession {
         &self,
         listener: Option<std::time::Duration>,
     ) -> crate::core::cancel::StatementCancel {
-        let (timeout, lock_timeout, _, memory) = self.role_settings.get().copied().unwrap_or_default();
+        let (timeout, lock_timeout, _, memory, _, _) = self.role_settings.get().copied().unwrap_or_default();
         let timeout = match timeout {
             Some(0) => None,
             Some(ms) => Some(std::time::Duration::from_millis(ms)),
             None => super::native_statement_limit(listener),
         };
-        let timeout = match self.tenant_timeout_ms {
+        // Asked for each statement: a limit changed since holds here too.
+        let tenant = self.tenant_timeout_ms.or_else(|| super::tenant_timeout_cap(&self.database.name, self.superuser));
+        let timeout = match tenant {
             None => timeout,
             cap => super::bounded_timeout(timeout.map(|t| (t.as_millis() as u64).max(1)), cap)
                 .filter(|ms| *ms > 0)
                 .map(std::time::Duration::from_millis),
         };
         let mut signal = crate::core::cancel::StatementCancel::new(timeout.map(|t| std::time::Instant::now() + t))
+            .held_to_limit(!self.superuser)
             .with_lock_timeout(lock_timeout.unwrap_or(0));
         // A client that has gone stops its statement, as a pgwire one does.
         if let Some(gone) = super::native_peer_watch() {
@@ -1759,6 +2327,7 @@ impl NativeSession {
         );
         // Its tenant's bound, which no SET lifts.
         state.tenant_timeout_ms = self.tenant_timeout_ms;
+        state.tenant_held = !self.superuser;
         // The listener's bound on a statement; a block's own SET replaces it.
         if self.statement_timeout_ms.is_some() {
             state.statement_timeout_ms = self.statement_timeout_ms;
@@ -1766,7 +2335,7 @@ impl NativeSession {
         // The role's own settings over the listener's, as a PostgreSQL
         // session starts with them; `RESET ALL` comes back to them.
         if let Some(settings) = self.role_settings.get().copied() {
-            let (timeout, lock_timeout, shape_change, memory) = settings;
+            let (timeout, lock_timeout, shape_change, memory, zone, login) = settings;
             if timeout.is_some() {
                 state.statement_timeout_ms = timeout;
             }
@@ -1775,8 +2344,23 @@ impl NativeSession {
                 state.shape_change = mode;
             }
             state.statement_memory = memory;
-            state.startup_settings = (state.statement_timeout_ms, lock_timeout, shape_change, memory);
+            state.startup_settings.1 = lock_timeout;
+            state.startup_settings.2 = shape_change;
+            state.startup_settings.3 = memory;
+            state.startup_settings.4 = zone;
+            state.startup_settings.5 = login;
+            state.start_login_settings();
+            state.read_zone();
         }
+        state.startup_settings.0 = state.statement_timeout_ms;
+        state.native = true;
+        // The connection's process id, which `pg_backend_pid()` answers and
+        // its advisory locks are listed under.
+        if let Some(connection) = super::current_session_cancel() {
+            state.backend_pid = connection.pid();
+            state.advisory.set_pid(connection.pid());
+        }
+        state.login_application_name = self.application_name().to_string();
         // The connection's, not the statement's.
         state.sequence_values = self.sequence_values.clone();
         state.temp_tables = self
@@ -1784,8 +2368,14 @@ impl NativeSession {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
+        state.temp_views = self.temp_views.lock().unwrap_or_else(|e| e.into_inner()).clone();
         state.temp_session = self.temp_session;
         state
+    }
+
+    /// Whose JavaScript a statement on the native autocommit path runs.
+    pub(crate) fn js_statement(&self, signal: &std::sync::Arc<crate::core::cancel::StatementCancel>) {
+        crate::core::js::begin_statement(signal, self.database.id, &self.user);
     }
 
     /// The connection's sequence values, for a statement on the native
@@ -1797,45 +2387,123 @@ impl NativeSession {
             let temporary = self.temp_tables.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|t| t.real.clone()).collect();
             crate::core::rql::sequence_rights::Asked::of(&self.database, &self.user, temporary)
         });
-        crate::core::rql::sequence::session::Scope { database: self.database.id, values: self.sequence_values.clone(), asked }
+        crate::core::rql::sequence::session::Scope {
+            database: self.database.id,
+            values: self.sequence_values.clone(),
+            // In a read-only block, or with `default_transaction_read_only`
+            // on, no statement comes this way (`takes`): it runs in the
+            // session's own state, whose scope says so.
+            read_only: false,
+            computed: Default::default(),
+            asker: None,
+            asked,
+        }
     }
 
-    /// Takes back the temporary tables a statement's session made or dropped.
-    fn keep_temp_tables(&self, state: &SessionState) {
-        *self.temp_tables.lock().unwrap_or_else(|e| e.into_inner()) = state.temp_tables.clone();
+    /// What changed of what the connection holds, for a gateway that asked
+    /// (`gateway_report`). Called after each request of it.
+    #[cfg(feature = "sharding")]
+    pub(crate) fn reports(&self) -> Vec<super::gateway_report::Report> {
+        let temporary = {
+            let temps = self.temp_tables.lock().unwrap_or_else(|e| e.into_inner());
+            temps.iter().any(|t| self.database.has_table(&t.real))
+        } || !super::temp_sequences::made(&self.database, self.temp_session).is_empty();
+        // (Another request of a shared connection may hold it: told then.)
+        let Ok(slot) = self.state.try_lock() else { return Vec::new() };
+        self.gateway_told.lock().unwrap_or_else(|e| e.into_inner()).native(slot.as_ref(), temporary)
     }
+
+    /// Takes back the temporary tables a statement's session made or dropped,
+    /// and its views, listed as the statement left them: the next one is read
+    /// by these names before it has a session of its own.
+    fn keep_temp_tables(&self, state: &mut SessionState) {
+        {
+            let mut kept = self.temp_views.lock().unwrap_or_else(|e| e.into_inner());
+            match &state.temp_views {
+                Some(hold) => *kept = Some(hold.clone()),
+                // (Another request of the connection may have made the first.)
+                None => {
+                    state.temp_views = kept.clone();
+                    state.temp_views_seen = None;
+                }
+            }
+        }
+        let mut kept = self.temp_tables.lock().unwrap_or_else(|e| e.into_inner());
+        super::temp_views::sync(&self.database, state);
+        // One that another request made while this one ran is the
+        // connection's too; one that is on neither list any more is gone.
+        for table in kept.iter().filter(|t| !t.view && self.database.has_table(&t.real)) {
+            if !state.temp_tables.iter().chain(&state.temp_dropped).any(|t| t.real == table.real) {
+                state.temp_tables.push(table.clone());
+            }
+        }
+        // (With those its block has dropped, which the next statement sets
+        // aside again.)
+        *kept = state.temp_tables.iter().chain(&state.temp_dropped).cloned().collect();
+        if state.transaction.is_none() {
+            // (Dropped by another request meanwhile.)
+            kept.retain(|t| t.view || self.database.has_table(&t.real));
+        }
+    }
+}
+
+/// `f`, a request of a connection whose session last said (`rdb.front_end`)
+/// that it runs for a MySQL or SQL Server client, or did not. A request may
+/// run on any task, so each is told again.
+async fn as_its_client<F: std::future::Future>(front_end: bool, f: F) -> F::Output {
+    crate::core::statement_clock::session(false, async move {
+        crate::core::statement_clock::ask_front_end(front_end);
+        f.await
+    })
+    .await
 }
 
 impl Drop for NativeSession {
     /// The connection is gone and nothing of it is running: an open block is
     /// rolled back, as `run_message_loop` rolls back a PostgreSQL session's.
     fn drop(&mut self) {
-        // The connection's temporary tables go with it.
-        let temps = std::mem::take(
+        // The connection's temporary tables go with it, and its views.
+        *self.temp_views.get_mut().unwrap_or_else(|e| e.into_inner()) = None;
+        let mut temps = std::mem::take(
             self.temp_tables
                 .get_mut()
                 .unwrap_or_else(|e| e.into_inner()),
         );
+        temps.retain(|t| !t.view);
         if !temps.is_empty()
             && let Ok(runtime) = tokio::runtime::Handle::try_current()
         {
             let database = self.database.clone();
             runtime.spawn(async move {
+                let mut ran = Vec::new();
                 for t in temps {
                     let sql = format!(
                         "DROP TABLE IF EXISTS {}",
                         crate::core::rql::views::quote_ident(&t.real)
                     );
-                    let _ = crate::core::rql::executor::run_statement(
+                    let dropped = crate::core::rql::executor::run_statement(
                         &sql,
                         &database,
                         crate::core::mvcc::transaction::FROZEN_TX,
                     )
                     .await;
+                    if dropped.is_ok() {
+                        ran.push(sql);
+                    }
+                    crate::core::rql::own_temporaries::delete_rows(&database, &t.real).await;
                 }
+                database.tell_peers(&ran);
             });
         }
-        let Some(mut state) = self.state.get_mut().take() else {
+        super::temp_sequences::forget(&self.database, self.temp_session);
+        if !self.database.functions.beginning_with(&crate::core::rql::temp_views::real_name(self.temp_session, "")).is_empty()
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            let (database, session) = (self.database.clone(), self.temp_session);
+            runtime.spawn(async move { super::temp_tables::drop_routines(&database, session).await });
+        }
+        // Held by nothing but a termination, which ends the block itself.
+        let Some(mut state) = self.state.try_lock().ok().and_then(|mut slot| slot.take()) else {
             return;
         };
         let Some(t) = state.transaction.take() else {
@@ -1880,6 +2548,10 @@ pub(super) struct NativeSink {
     scan: usize,
     /// The current result's rows kept so far.
     kept: u64,
+    /// Who takes the messages as they are written, instead of `out`.
+    onward: Option<tokio::io::DuplexStream>,
+    /// The room `out` takes.
+    room: crate::core::large_memory::Growth,
 }
 
 /// What a simple query was sent with, past its header.
@@ -1899,7 +2571,15 @@ impl NativeSink {
             cap,
             scan: 1,
             kept: 0,
+            onward: None,
+            room: Default::default(),
         }
+    }
+
+    /// A sink that keeps nothing: what is written goes to `to`, whose reader
+    /// holds up the writer when it is slow.
+    pub(super) fn onward(to: tokio::io::DuplexStream) -> Self {
+        NativeSink { onward: Some(to), ..Default::default() }
     }
 
     /// Walks the complete messages written since the last call, dropping the
@@ -1946,9 +2626,17 @@ impl AsyncRead for NativeSink {
 impl AsyncWrite for NativeSink {
     fn poll_write(
         mut self: std::pin::Pin<&mut Self>,
-        _cx: &mut std::task::Context<'_>,
+        cx: &mut std::task::Context<'_>,
         buf: &[u8],
     ) -> std::task::Poll<io::Result<usize>> {
+        if let Some(to) = &mut self.onward {
+            return std::pin::Pin::new(to).poll_write(cx, buf);
+        }
+        // The answer is kept whole. (A failure is said as the statement's.)
+        let bytes = (self.out.len() + buf.len()) as u64;
+        if let Err(why) = self.room.reach(bytes) {
+            return std::task::Poll::Ready(Err(io::Error::new(io::ErrorKind::OutOfMemory, why)));
+        }
         self.out.extend_from_slice(buf);
         self.trim();
         std::task::Poll::Ready(Ok(buf.len()))
@@ -1973,6 +2661,8 @@ impl AsyncWrite for NativeSink {
 #[derive(Default, Debug)]
 pub(super) struct Said {
     pub(super) error: Option<(String, String)>,
+    /// The error's DETAIL.
+    pub(super) detail: Option<String>,
     pub(super) tag: Option<String>,
     /// Each column's type OID, when the statement described rows.
     pub(super) columns: Option<Vec<i32>>,
@@ -2027,6 +2717,7 @@ pub(super) fn read_messages(out: &[u8]) -> Option<Said> {
                     match field {
                         b'C' => code = value,
                         b'M' => message = value,
+                        b'D' => said.detail = Some(value),
                         _ => {}
                     }
                 }
@@ -2120,7 +2811,18 @@ fn translate(stmt: &str, out: &[u8], engine: Option<Vec<u8>>) -> Vec<u8> {
     };
     pass_on_notices(std::mem::take(&mut said.notice_fields));
     if let Some((code, message)) = said.error {
-        return native_error(&code, &message);
+        // The key or the row of an integrity error, as the autocommit path
+        // words it: the native protocol has one text for an error.
+        return match said.detail.filter(|_| code.starts_with("23") || code == "44000") {
+            Some(detail) => {
+                let mut detail = detail.strip_suffix('.').unwrap_or(&detail).to_string();
+                if let Some(first) = detail.get(..1).map(str::to_ascii_lowercase) {
+                    detail.replace_range(..1, &first);
+                }
+                native_error(&code, &format!("{message}: {detail}"))
+            }
+            None => native_error(&code, &message),
+        };
     }
     if let Some(engine) = engine {
         return engine;
@@ -2143,7 +2845,7 @@ fn translate(stmt: &str, out: &[u8], engine: Option<Vec<u8>>) -> Vec<u8> {
                 .next()
                 .filter(|_| {
                     [
-                        "INSERT ", "UPDATE ", "DELETE ", "SELECT ", "MERGE ", "COPY ",
+                        "INSERT ", "UPDATE ", "DELETE ", "SELECT ", "MERGE ", "COPY ", "MOVE ",
                     ]
                     .iter()
                     .any(|verb| tag.starts_with(verb))
@@ -2193,8 +2895,8 @@ fn text_rows(columns: &[i32], rows: &[Vec<Option<Vec<u8>>>]) -> Vec<u8> {
             };
             let text = String::from_utf8_lossy(value);
             let parsed = match oid {
-                // text, varchar, name, char, bpchar, unknown
-                25 | 1043 | 19 | 18 | 1042 | 705 => Some(cell(DbType::STRING, value)),
+                // text, varchar, name, char, bpchar, unknown, json
+                25 | 1043 | 19 | 18 | 1042 | 705 | 114 | 1790 => Some(cell(DbType::STRING, value)),
                 16 => match text.as_ref() {
                     "t" | "true" => Some(cell(DbType::BOOL, &[1])),
                     "f" | "false" => Some(cell(DbType::BOOL, &[0])),
@@ -2254,7 +2956,7 @@ fn native_role_fast_path_switch() -> &'static std::sync::atomic::AtomicBool {
 }
 
 /// Statements of a non-superuser that ran on the native path
-/// ([`NativeSession::checked_on_native_path`]). For tests and diagnostics.
+/// ([`NativeSession::checked_noting`]). For tests and diagnostics.
 pub static NATIVE_ROLE_FAST_PATH_TAKEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 impl NativeSession {
@@ -2271,7 +2973,7 @@ fn native_role_fast_path_on() -> bool {
 }
 
 /// Turns on or off the native path for a non-superuser's checked statements
-/// ([`NativeSession::checked_on_native_path`]); off, each runs on pgwire's
+/// ([`NativeSession::checked_noting`]); off, each runs on pgwire's
 /// path in a session of its own, as before.
 pub fn set_native_role_fast_path(on: bool) {
     native_role_fast_path_switch().store(on, Ordering::Relaxed);
@@ -2365,6 +3067,76 @@ mod tests {
         }
     }
 
+    /// `rdb.front_end` holds for a native connection's later requests, as
+    /// for a PostgreSQL client's, until it is taken back.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_native_session_may_run_for_a_front_end() {
+        let db = crate::replication::test_support::in_memory_database().await;
+        let native = NativeSession::new(db, "rasterized", true, true, false);
+        let failed = |answer: &[u8]| answer.first() == Some(&3);
+        let compact = "SELECT '1000'::time";
+        assert!(!failed(&Box::pin(native.run_alone(compact)).await));
+        assert!(!failed(&Box::pin(native.run_alone("SET rdb.front_end = on")).await));
+        assert!(native.takes(compact), "every statement is the session's now");
+        assert!(failed(&Box::pin(native.run_alone(compact)).await));
+        assert!(!failed(&Box::pin(native.run_alone("DISCARD ALL")).await));
+        assert!(!failed(&Box::pin(native.run_alone(compact)).await));
+    }
+
+    /// A sequence made with `CREATE TEMP SEQUENCE` keeps the session with its
+    /// shard as a temporary table does. Breaks when a gateway is not told of
+    /// one, or not that it is gone.
+    #[cfg(feature = "sharding")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_gateway_is_told_of_a_temporary_sequence() {
+        let db = crate::replication::test_support::in_memory_database().await;
+        let native = NativeSession::new(db, "rasterized", true, true, false);
+        for (sql, told) in [
+            ("SELECT 1", &[] as &[&str]),
+            ("CREATE TEMP SEQUENCE own", &["t"]),
+            ("SELECT nextval('own')", &[]),
+            ("DROP SEQUENCE own", &[""]),
+            ("CREATE TEMP SEQUENCE own", &["t"]),
+            ("DISCARD ALL", &[""]),
+        ] {
+            let answer = Box::pin(native.run_alone(sql)).await;
+            assert_ne!(answer.first(), Some(&3), "{sql}: {}", String::from_utf8_lossy(&answer));
+            let said: Vec<String> =
+                native.reports().into_iter().filter(|(of, _)| *of == rasterizeddb_router::rshard::SESSION_STATE).map(|(_, holds)| holds).collect();
+            assert_eq!(said, told, "{sql}");
+        }
+    }
+
+    /// Two requests of a shared connection run at once: each one's temporary
+    /// tables and views are the connection's after both.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn requests_at_once_keep_each_others_temporary_tables() {
+        let db = crate::replication::test_support::in_memory_database().await;
+        let native = NativeSession::new(db, "rasterized", true, true, true);
+        let failed = |answer: &[u8]| answer.first() == Some(&3);
+        let (mut first, mut second) = (native.new_state(), native.new_state());
+        for (of_first, sql) in [
+            (true, "CREATE TEMP TABLE one (id INT)"),
+            (false, "CREATE TEMP TABLE two (id INT)"),
+            (false, "CREATE TEMP VIEW three AS SELECT 3 AS id"),
+        ] {
+            let state = if of_first { &mut first } else { &mut second };
+            assert!(!failed(&Box::pin(native.run_whole(state, sql, true)).await), "{sql}");
+        }
+        native.keep_temp_tables(&mut second);
+        native.keep_temp_tables(&mut first);
+        for name in ["one", "two", "three"] {
+            let answer = Box::pin(native.run_alone(&format!("SELECT * FROM {name}"))).await;
+            assert!(!failed(&answer), "{name}: {}", String::from_utf8_lossy(&answer));
+        }
+        // Dropped by one while the other runs, it is not brought back.
+        let mut running = native.new_state();
+        assert!(!failed(&Box::pin(native.run_alone("DROP TABLE two")).await));
+        native.keep_temp_tables(&mut running);
+        let left: Vec<String> = native.temp_tables.lock().unwrap().iter().map(|t| t.name.clone()).collect();
+        assert!(left.iter().any(|n| n == "one") && !left.iter().any(|n| n == "two"), "{left:?}");
+    }
+
     /// A table's owner and grants follow what a superuser does to it over
     /// the native protocol, in a database with grants and no policy.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2408,6 +3180,30 @@ mod tests {
             ("SELECT id FROM w", false),
         ] {
             assert_eq!(native.needs_session_path(sql).await, session, "{sql}");
+        }
+    }
+
+    /// A read of `xmin` is described in the block that made its table.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_describe_in_a_block_sees_the_table_the_block_made() {
+        use crate::pgwire::owner_tests::{ok, session};
+        let db = crate::replication::test_support::in_memory_database().await;
+        let mut s = session(&db);
+        ok(&db, &mut s, "CREATE ROLE maker LOGIN PASSWORD 'pw'").await;
+        ok(&db, &mut s, "GRANT CREATE ON SCHEMA public TO maker").await;
+        for (user, superuser) in [("maker", false), ("rasterized", true)] {
+            let native = NativeSession::new(db.clone(), user, superuser, true, false);
+            for sql in ["BEGIN", "CREATE TABLE n (id INT PRIMARY KEY)"] {
+                let answer = Box::pin(native.run(sql)).await;
+                assert_ne!(answer.first(), Some(&3), "{sql}: {}", String::from_utf8_lossy(&answer));
+            }
+            let described = Box::pin(native.describe("SELECT xmin, id FROM n"));
+            let answer = tokio::time::timeout(std::time::Duration::from_secs(20), described).await.expect("it waits for its own block");
+            let said = String::from_utf8_lossy(&answer).into_owned();
+            assert_eq!(answer.get(1), Some(&b'T'), "{user}: {said:?}");
+            assert!(said.contains("id"), "{user}: {said:?}");
+            let answer = Box::pin(native.run("ROLLBACK")).await;
+            assert_ne!(answer.first(), Some(&3), "{}", String::from_utf8_lossy(&answer));
         }
     }
 
@@ -2531,7 +3327,7 @@ mod tests {
         let db = crate::replication::test_support::in_memory_database().await;
         let mut native = NativeSession::new(db, "rasterized", true, true, false);
         native.tenant_timeout_ms = Some(1);
-        native.in_block.store(true, Ordering::Release);
+        native.mode.fetch_or(IN_BLOCK, Ordering::AcqRel);
         let deep = format!("SELECT {}1{}", "(".repeat(7000), ")".repeat(7000));
         // Passes enough over it that a millisecond has gone in any build.
         let long = format!("SELECT 1 AS a WHERE 1 IN ({}1)", "1, ".repeat(4000));
@@ -2542,30 +3338,6 @@ mod tests {
             let said = String::from_utf8_lossy(&answer).into_owned();
             assert!(said.contains(code), "{code}: {said:?}");
             assert_eq!(answer.last(), Some(&b'T'), "{code}: {said:?}");
-        }
-    }
-
-    /// A read of `xmin` is described in the block that made its table.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_describe_in_a_block_sees_the_table_the_block_made() {
-        use crate::pgwire::owner_tests::{ok, session};
-        let db = crate::replication::test_support::in_memory_database().await;
-        let mut s = session(&db);
-        ok(&db, &mut s, "CREATE ROLE maker LOGIN PASSWORD 'pw'").await;
-        ok(&db, &mut s, "GRANT CREATE ON SCHEMA public TO maker").await;
-        for (user, superuser) in [("maker", false), ("rasterized", true)] {
-            let native = NativeSession::new(db.clone(), user, superuser, true, false);
-            for sql in ["BEGIN", "CREATE TABLE n (id INT PRIMARY KEY)"] {
-                let answer = Box::pin(native.run(sql)).await;
-                assert_ne!(answer.first(), Some(&3), "{sql}: {}", String::from_utf8_lossy(&answer));
-            }
-            let described = Box::pin(native.describe("SELECT xmin, id FROM n"));
-            let answer = tokio::time::timeout(std::time::Duration::from_secs(20), described).await.expect("it waits for its own block");
-            let said = String::from_utf8_lossy(&answer).into_owned();
-            assert_eq!(answer.get(1), Some(&b'T'), "{user}: {said:?}");
-            assert!(said.contains("id"), "{user}: {said:?}");
-            let answer = Box::pin(native.run("ROLLBACK")).await;
-            assert_ne!(answer.first(), Some(&3), "{}", String::from_utf8_lossy(&answer));
         }
     }
 

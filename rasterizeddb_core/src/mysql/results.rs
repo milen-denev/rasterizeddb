@@ -48,6 +48,11 @@ pub(crate) const T_STRING: u8 = 254;
 pub(crate) const T_GEOMETRY: u8 = 255;
 
 // Column flags.
+pub(crate) const F_NOT_NULL: u16 = 1;
+pub(crate) const F_PRI_KEY: u16 = 2;
+pub(crate) const F_UNIQUE_KEY: u16 = 4;
+pub(crate) const F_MULTIPLE_KEY: u16 = 8;
+pub(crate) const F_AUTO_INCREMENT: u16 = 512;
 const F_BLOB: u16 = 16;
 const F_BINARY: u16 = 128;
 const F_TIMESTAMP: u16 = 1024;
@@ -77,10 +82,22 @@ pub(crate) enum Conv {
     When,
 }
 
+/// The table and the column a result column is of.
+#[derive(Debug)]
+pub(crate) struct Origin {
+    pub(crate) table: String,
+    pub(crate) column: String,
+    /// What the column's keys and NOT NULL say of it (`F_PRI_KEY`, …).
+    pub(crate) flags: u16,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct MyColumn {
     pub(crate) name: String,
-    pub(crate) table: String,
+    /// `None` for an expression: a client may only write back a column.
+    pub(crate) origin: Option<std::sync::Arc<Origin>>,
+    /// The table's alias in the statement.
+    pub(crate) label: Option<String>,
     pub(crate) type_code: u8,
     pub(crate) charset: u16,
     pub(crate) length: u32,
@@ -94,7 +111,8 @@ impl MyColumn {
     pub(crate) fn text(name: &str) -> Self {
         MyColumn {
             name: name.to_string(),
-            table: String::new(),
+            origin: None,
+            label: None,
             type_code: T_VAR_STRING,
             charset: CHARSET_UTF8MB4_BIN,
             length: 256,
@@ -108,7 +126,8 @@ impl MyColumn {
     pub(crate) fn int(name: &str) -> Self {
         MyColumn {
             name: name.to_string(),
-            table: String::new(),
+            origin: None,
+            label: None,
             type_code: T_LONGLONG,
             charset: CHARSET_BINARY,
             length: 21,
@@ -213,7 +232,8 @@ pub(crate) fn column_for(field: &PgField) -> MyColumn {
     };
     MyColumn {
         name: field.name.clone(),
-        table: String::new(),
+        origin: None,
+        label: None,
         type_code,
         charset,
         length,
@@ -229,10 +249,14 @@ pub(crate) fn write_column(io: &mut Packets, schema: &str, column: &MyColumn) {
     let out = io.buf();
     put_lenenc_str(out, b"def");
     put_lenenc_str(out, schema.as_bytes());
-    put_lenenc_str(out, column.table.as_bytes());
-    put_lenenc_str(out, column.table.as_bytes());
+    let (table, original) = match &column.origin {
+        Some(o) => (o.table.as_str(), o.column.as_str()),
+        None => ("", ""),
+    };
+    put_lenenc_str(out, column.label.as_deref().unwrap_or(table).as_bytes());
+    put_lenenc_str(out, table.as_bytes());
     put_lenenc_str(out, column.name.as_bytes());
-    put_lenenc_str(out, column.name.as_bytes());
+    put_lenenc_str(out, original.as_bytes());
     out.push(0x0c);
     out.extend_from_slice(&column.charset.to_le_bytes());
     out.extend_from_slice(&column.length.to_le_bytes());
@@ -532,11 +556,31 @@ pub(crate) fn write_err(io: &mut Packets, error: &MyError) {
 /// An engine error, in MySQL's numbering. The PostgreSQL code is kept at the
 /// end of the message, so nothing it said is lost.
 pub(crate) fn error_from_engine(notice: &PgNotice) -> MyError {
+    // A value its column's MySQL type does not hold (`declared`).
+    if notice.code == "23514"
+        && let Some(error) = super::declared::value_error(&notice.message)
+    {
+        return error;
+    }
+    // ER_CTE_MAX_RECURSION_DEPTH: MySQL counts the iteration it stops.
+    if let Some(depth) = crate::core::rql::cte::recursion_stopped_after(&notice.message) {
+        let message = format!(
+            "Recursive query aborted after {} iterations. Try increasing @@cte_max_recursion_depth to a larger value. (SQLSTATE {})",
+            u64::from(depth) + 1,
+            notice.code
+        );
+        return MyError::new(3636, "HY000", message);
+    }
     let (code, state): (u16, &'static str) = match notice.code.as_str() {
         "23505" => (1062, "23000"),
         "23502" => (1048, "23000"),
+        // The parent's side: a DELETE or UPDATE its children refuse.
+        "23001" => (1451, "23000"),
+        "23503" if notice.message.starts_with("update or delete on table") => (1451, "23000"),
         "23503" => (1452, "23000"),
-        "23514" => (3819, "HY000"),
+        "23514" | "23P01" => (3819, "HY000"),
+        // ER_VIEW_CHECK_FAILED.
+        "44000" => (1369, "HY000"),
         "42P01" => (1146, "42S02"),
         "42703" => (1054, "42S22"),
         "42601" => (1064, "42000"),
@@ -561,7 +605,12 @@ pub(crate) fn error_from_engine(notice: &PgNotice) -> MyError {
         "0A000" => (1235, "42000"),
         "28P01" | "28000" => (1045, "28000"),
         "53300" => (1040, "08004"),
+        // ER_RECORD_FILE_FULL: the database's limit or the disk's.
+        "53100" => (1114, "HY000"),
         "57P01" | "57P05" => (1053, "08S01"),
+        // ER_MAX_PREPARED_STMT_COUNT_REACHED: the engine's session has its
+        // own count of what is prepared through it.
+        crate::core::kept::Full::SQLSTATE if notice.message.contains("prepared statements") => (1461, "42000"),
         "25P03" => (1205, "HY000"),
         _ => (1105, "HY000"),
     };
@@ -579,6 +628,36 @@ pub(crate) fn error_from_engine(notice: &PgNotice) -> MyError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_full_statement_store_has_mysqls_number() {
+        let of = |message: &str| {
+            let notice = PgNotice {
+                code: crate::core::kept::Full::SQLSTATE.into(),
+                message: message.into(),
+                ..PgNotice::default()
+            };
+            let e = error_from_engine(&notice);
+            (e.code, e.state)
+        };
+        for full in [crate::core::kept::Full::Session, crate::core::kept::Full::Database] {
+            assert_eq!(of(full.message()), (1461, "42000"), "{full:?}");
+        }
+        assert_eq!(of("another limit is reached").0, 1105);
+    }
+
+    /// MySQL's 3636 counts the iteration it stops, one past the depth.
+    #[test]
+    fn a_recursion_past_its_depth_is_3636() {
+        let notice = PgNotice {
+            code: "54000".into(),
+            message: "recursion stopped by rdb.recursion_levels after 1000 levels: the WITH clause 'c' has rows past them".into(),
+            ..PgNotice::default()
+        };
+        let e = error_from_engine(&notice);
+        assert_eq!((e.code, e.state), (3636, "HY000"));
+        assert!(e.message.starts_with("Recursive query aborted after 1001 iterations. "), "{}", e.message);
+    }
 
     #[test]
     fn text_values() {
@@ -600,6 +679,15 @@ mod tests {
             text_value(Conv::Zoned, b"10:00:00+00").as_ref(),
             b"10:00:00"
         );
+    }
+
+    #[test]
+    fn a_full_database_and_a_refused_right_have_their_own_numbers() {
+        for (code, number) in [("53100", 1114), ("42501", 1142), ("44000", 1369)] {
+            let error = error_from_engine(&PgNotice { code: code.into(), message: "no".into(), ..Default::default() });
+            assert_eq!(error.code, number, "{code}");
+            assert!(error.message.contains(code), "{}", error.message);
+        }
     }
 
     #[test]

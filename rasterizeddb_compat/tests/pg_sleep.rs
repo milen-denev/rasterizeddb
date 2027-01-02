@@ -121,13 +121,38 @@ async fn a_cancel_request_ends_a_sleep() {
     assert_eq!(values(&c, "SELECT 1").await, ["1"]);
 }
 
-/// Anywhere but an item of a SELECT with no FROM it would have to block a
-/// worker per row, so it is refused (0A000) rather than answered unwaited.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_sleep_over_rows_is_refused_not_skipped() {
+/// In a select list each row has its wait, on a server with one worker;
+/// anywhere else nobody would wait, so it is refused (0A000) rather than
+/// answered unwaited.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn a_sleep_over_rows_waits_for_each_or_is_refused() {
     let server = TestServer::start().await.expect("server");
     let c = connect(&server).await;
     c.batch_execute("CREATE TABLE sl (id INT PRIMARY KEY); INSERT INTO sl VALUES (1), (2)").await.expect("table");
-    assert_eq!(code(&c, "SELECT pg_sleep(0.1) FROM sl").await, "0A000");
+    for (sql, rows, least) in [
+        ("SELECT pg_sleep(0.1) FROM sl", 2, 200),
+        ("SELECT pg_sleep(0.1), id FROM sl ORDER BY id LIMIT 1", 1, 100),
+        ("SELECT pg_sleep(30) FROM sl WHERE id > 5", 0, 0),
+    ] {
+        let began = Instant::now();
+        assert_eq!(values(&c, sql).await, vec![""; rows], "{sql}");
+        assert!(began.elapsed() >= Duration::from_millis(least), "{sql}: {:?}", began.elapsed());
+        assert!(began.elapsed() < Duration::from_secs(10), "{sql}: {:?}", began.elapsed());
+    }
+    // A prepared statement waits every time, a learned one too.
+    let prepared = c.prepare("SELECT pg_sleep(0.05), id FROM sl WHERE id = $1").await.expect("prepare");
+    for _ in 0..5 {
+        let began = Instant::now();
+        assert_eq!(c.query(&prepared, &[&1i32]).await.expect("prepared").len(), 1);
+        assert!(began.elapsed() >= Duration::from_millis(50), "{:?}", began.elapsed());
+    }
+    c.batch_execute("SET statement_timeout = 200").await.expect("timeout");
+    assert_eq!(code(&c, "SELECT pg_sleep(30), id FROM sl").await, "57014");
+    c.batch_execute("SET statement_timeout = 0").await.expect("no timeout");
     assert_eq!(code(&c, "SELECT id FROM sl WHERE pg_sleep(0.1) IS NULL").await, "0A000");
+    assert_eq!(code(&c, "SELECT id, pg_sleep(0.1) FROM sl GROUP BY id").await, "0A000");
+    assert_eq!(code(&c, "SELECT a.id, pg_sleep(0.1) FROM sl a JOIN sl b ON a.id = b.id GROUP BY a.id").await, "0A000");
+    let grouped = c.query("SELECT a.id, pg_sleep(0.1) FROM sl a JOIN sl b ON a.id = b.id GROUP BY a.id", &[]).await;
+    assert_eq!(grouped.expect_err("a grouped sleep").code().map(|code| code.code()), Some("0A000"));
+    assert_eq!(code(&c, "INSERT INTO sl SELECT id + 5 FROM sl WHERE pg_sleep(0.1) IS NOT NULL").await, "0A000");
 }

@@ -22,6 +22,9 @@ use rasterizeddb_core::{mssql, mysql, pgwire::ConnectionLimits};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 
+/// The time a statement has in `later`, which the operator changes.
+static LATER_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(60_000);
+
 /// As the strict policy of the licensed crate rules on these points.
 struct Strict;
 
@@ -38,7 +41,11 @@ impl TenancyPolicy for Strict {
     fn limits(&self, database: &str) -> TenantLimits {
         TenantLimits {
             max_connections: (database == "small").then_some(1),
-            statement_timeout_ms: (database == "timed").then_some(1_000),
+            statement_timeout_ms: match database {
+                "timed" => Some(1_000),
+                "later" => Some(LATER_MS.load(std::sync::atomic::Ordering::Relaxed)),
+                _ => None,
+            },
             ..TenantLimits::default()
         }
     }
@@ -257,7 +264,7 @@ async fn scenario(dir: &Path) {
     let default = catalog.get("postgres").unwrap();
     ensure_role_catalogue(&default, "root", Some("rootpw"), AuthMethod::ScramSha256).await.unwrap();
     // `clerk` is a role of acme and of small; `open` has no password.
-    for (database, roles) in [("acme", &["clerk", "open"][..]), ("globex", &["boss"][..]), ("small", &["clerk"][..]), ("timed", &["clerk"][..])] {
+    for (database, roles) in [("acme", &["clerk", "open"][..]), ("globex", &["boss"][..]), ("small", &["clerk"][..]), ("timed", &["clerk"][..]), ("later", &["clerk"][..])] {
         let database = catalog.create(database).await.unwrap();
         for name in roles {
             let role = Role {
@@ -322,7 +329,11 @@ async fn scenario(dir: &Path) {
     // After it: another customer's database is no database.
     let mut boss = MySql::login(&my, "boss", "pw", "globex").await.ok().expect("globex's own login");
     let mut clerk = MySql::login(&my, "clerk", "pw", "acme").await.ok().expect("acme's own login");
-    assert_eq!(clerk.query("SHOW DATABASES").await.unwrap(), [[Some("acme".to_string())]]);
+    let first = |rows: Vec<Vec<Option<String>>>| rows.into_iter().map(|r| r[0].clone().unwrap()).collect::<Vec<_>>();
+    let own = ["acme", "information_schema"];
+    assert_eq!(first(clerk.query("SHOW DATABASES").await.unwrap()), own);
+    let schemata = "SELECT schema_name FROM information_schema.schemata ORDER BY schema_name";
+    assert_eq!(first(clerk.query(schemata).await.unwrap()), own);
     assert!(clerk.query("SHOW CREATE DATABASE acme").await.is_ok());
     assert!(clerk.query("SHOW TABLE STATUS FROM acme").await.is_ok());
     for sql in [
@@ -340,8 +351,15 @@ async fn scenario(dir: &Path) {
     }
 
     // Its connections are none of this one's business either.
-    let mine = |rows: Vec<Vec<Option<String>>>| rows.into_iter().map(|r| r[0].clone().unwrap()).collect::<Vec<_>>();
-    assert_eq!(mine(clerk.query("SHOW FULL PROCESSLIST").await.unwrap()), [clerk.id.to_string()]);
+    // (Its own user's sessions over the other ports are its own: those from
+    // before are closing.)
+    let closed = std::time::Instant::now();
+    while first(clerk.query("SHOW FULL PROCESSLIST").await.unwrap()) != [clerk.id.to_string()] {
+        assert!(closed.elapsed() < Duration::from_secs(10), "more than its own connection is shown");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let processes = "SELECT id FROM information_schema.processlist";
+    assert_eq!(first(clerk.query(processes).await.unwrap()), [clerk.id.to_string()]);
     let got = clerk.refusal(&format!("KILL {}", boss.id)).await;
     assert_eq!(got, (1094, format!("Unknown thread id: {}", boss.id)));
     assert_eq!(clerk.status("Threads_connected").await, 1);
@@ -353,9 +371,15 @@ async fn scenario(dir: &Path) {
 
     // The operator sees them all.
     let mut root = MySql::login(&my, "root", "rootpw", "postgres").await.ok().expect("the operator");
-    let all = mine(root.query("SHOW PROCESSLIST").await.unwrap());
-    for id in [clerk.id, boss.id, root.id] {
-        assert!(all.contains(&id.to_string()), "{id} in {all:?}");
+    for sql in ["SHOW PROCESSLIST", processes] {
+        let all = first(root.query(sql).await.unwrap());
+        for id in [clerk.id, boss.id, root.id] {
+            assert!(all.contains(&id.to_string()), "{sql}: {id} in {all:?}");
+        }
+    }
+    let all = first(root.query(schemata).await.unwrap());
+    for name in ["acme", "globex", "small", "postgres"] {
+        assert!(all.iter().any(|n| n == name), "{name} in {all:?}");
     }
     assert!(root.query("SHOW DATABASES").await.unwrap().len() >= 4);
     assert!(root.status("Threads_connected").await >= 3);
@@ -386,6 +410,18 @@ async fn scenario(dir: &Path) {
         let answer = tokio::time::timeout(wait, timed.message()).await.expect(sql);
         assert!(has_error(&answer, 3980), "{sql}: {answer:?}");
     }
+
+    // A time that is changed holds for the sessions already open.
+    let mut later = MySql::login(&my, "clerk", "pw", "later").await.ok().expect("a login");
+    let (mut later_tds, _) = Tds::login(&ms, "clerk", "pw", "later").await;
+    assert!(later.query("SELECT pg_sleep(0.5)").await.is_ok());
+    LATER_MS.store(200, std::sync::atomic::Ordering::Relaxed);
+    let began = std::time::Instant::now();
+    assert_eq!(later.refusal("SELECT pg_sleep(10)").await.0, 1317);
+    later_tds.send_batch("WHILE 1 = 1 BEGIN CONTINUE END").await;
+    let answer = tokio::time::timeout(wait, later_tds.message()).await.expect("the changed time");
+    assert!(has_error(&answer, 3980), "{answer:?}");
+    assert!(began.elapsed() < Duration::from_secs(8), "{:?}", began.elapsed());
 
     // An attention ends a batch that has no other end, and is acknowledged.
     let (mut tds, _) = Tds::login(&ms, "clerk", "pw", "acme").await;
@@ -494,6 +530,21 @@ async fn scenario(dir: &Path) {
     assert_eq!(MySql::login(&my, "clerk", "pw", "small").await.err().map(|e| e.0), Some(1040));
     assert_eq!(tds_refusal(&ms, "clerk", "pw", "small").await.map(|e| e.0), Some(17809));
     drop(held);
+
+    // A customer that is dropped has no session left on either port, one
+    // that is idle or one at work, before its files go; another's goes on.
+    tds.send_batch(sql).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let began = std::time::Instant::now();
+    catalog.drop_database_force("acme", "postgres").await.expect("its sessions are ended first");
+    assert!(began.elapsed() < Duration::from_secs(4), "{:?}", began.elapsed());
+    for sock in [&mut clerk.sock, &mut tds.sock] {
+        let mut rest = Vec::new();
+        // (Closed by the server; what it says before is its own.)
+        tokio::time::timeout(wait, sock.read_to_end(&mut rest)).await.expect("the connection is closed").ok();
+    }
+    assert!(boss.query("SELECT 1").await.is_ok(), "another customer's session");
+    assert!(MySql::login(&my, "clerk", "pw", "acme").await.is_err(), "it is gone");
 }
 
 #[test]

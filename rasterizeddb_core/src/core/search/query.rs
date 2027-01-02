@@ -79,6 +79,12 @@ pub struct Options {
     pub ratio: f32,
     /// Rows the semantic side proposes.
     pub neighbours: usize,
+    /// Scores weigh a word by how many of the table's texts have it, and a
+    /// text by their mean length. `false` for a table held to row-level
+    /// security, whose figures are of rows the reader may not see: every
+    /// word then weighs the same, and is forgiven by its lexeme's length
+    /// whether or not a text has it.
+    pub measured: bool,
     pub columns: Vec<ColumnOptions>,
 }
 
@@ -94,13 +100,15 @@ pub struct ColumnOptions {
 }
 
 impl Options {
-    /// As one literal: `h|1|1|1|0.5|100|e:s:12,13|s:-:14`.
+    /// As one literal: `h|1|1|1|0.5|100|e:s:12,13|s:-:14`; the mode is a
+    /// capital letter where the scores are not `measured`.
     pub fn encode(&self) -> String {
         let mode = match self.mode {
             Mode::Keyword => 'k',
             Mode::Semantic => 's',
             Mode::Hybrid => 'h',
         };
+        let mode = if self.measured { mode } else { mode.to_ascii_uppercase() };
         let mut out = format!(
             "{mode}|{}|{}|{}|{}|{}",
             u8::from(self.all),
@@ -118,10 +126,13 @@ impl Options {
 
     pub fn decode(text: &str) -> Option<Options> {
         let mut parts = text.split('|');
-        let mode = match parts.next()? {
-            "k" => Mode::Keyword,
-            "s" => Mode::Semantic,
-            "h" => Mode::Hybrid,
+        let (mode, measured) = match parts.next()? {
+            "k" => (Mode::Keyword, true),
+            "s" => (Mode::Semantic, true),
+            "h" => (Mode::Hybrid, true),
+            "K" => (Mode::Keyword, false),
+            "S" => (Mode::Semantic, false),
+            "H" => (Mode::Hybrid, false),
             _ => return None,
         };
         let flag = |p: Option<&str>| match p? {
@@ -155,9 +166,12 @@ impl Options {
         if columns.is_empty() {
             return None;
         }
-        Some(Options { mode, all, typos, prefix, ratio, neighbours, columns })
+        Some(Options { mode, all, typos, prefix, ratio, neighbours, measured, columns })
     }
 }
+
+/// The mean length of a text, in words, where the table's own is not told.
+const UNMEASURED_LENGTH: f32 = 16.0;
 
 /// One word of the text.
 #[derive(Debug, Clone, PartialEq)]
@@ -176,6 +190,49 @@ pub struct Parsed {
     pub excluded: Vec<String>,
     /// Each phrase's words, as typed and lowercased.
     pub phrases: Vec<Vec<String>>,
+    /// The words typed with punctuation that is part of them (`c++`, `c#`,
+    /// `.net`): the word's place, and what a text must have around it.
+    pub marked: Vec<(usize, Marks)>,
+    /// Such words with a minus before them.
+    pub excluded_marked: Vec<(String, Marks)>,
+}
+
+impl Parsed {
+    /// Whether the texts are read to answer it, and not their lexemes alone.
+    pub fn reads_text(&self) -> bool {
+        !self.phrases.is_empty() || !self.marked.is_empty() || !self.excluded_marked.is_empty()
+    }
+}
+
+/// The punctuation that makes a word another one: `+` and `#` after it
+/// (`c++`, `c#`, `notepad++`), one dot before it (`.net`). The lexemes a
+/// column keeps have none, so a word typed with such is looked for by its
+/// lexeme, and then in the text.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Marks {
+    pub dot: bool,
+    pub after: String,
+}
+
+impl Marks {
+    /// The marks of the word at `from..to` of a search box's text; `None`
+    /// for a word without. A sum (`a+b`), a dot within a name (`asp.net`)
+    /// and an ellipsis are none.
+    fn of(text: &str, from: usize, to: usize) -> Option<Marks> {
+        let rest = &text[to..];
+        let run = rest.bytes().take_while(|b| matches!(b, b'+' | b'#')).count();
+        let ends = rest[run..].chars().next().is_none_or(|c| !is_word_char(c, false));
+        let after = if ends { rest[..run].to_string() } else { String::new() };
+        let dot = text[..from].strip_suffix('.').is_some_and(|before| {
+            before.chars().next_back().is_none_or(|c| c.is_whitespace() || matches!(c, '-' | '"' | '(' | ','))
+        });
+        (dot || !after.is_empty()).then_some(Marks { dot, after })
+    }
+
+    /// Whether the word at `from..to` of a row's text has them.
+    fn around(&self, text: &str, from: usize, to: usize) -> bool {
+        text[to..].starts_with(self.after.as_str()) && (!self.dot || text[..from].ends_with('.'))
+    }
 }
 
 fn is_word_char(c: char, started: bool) -> bool {
@@ -217,7 +274,10 @@ pub fn parse(text: &str) -> Parsed {
                     parsed.phrases.push(words.clone());
                     parsed.phrases.len() - 1
                 });
-                for w in words {
+                for (w, (a, b)) in words.into_iter().zip(word_spans(inside)) {
+                    if let Some(marks) = Marks::of(inside, a, b) {
+                        parsed.marked.push((parsed.words.len(), marks));
+                    }
                     parsed.words.push(Word { text: w, open: false, phrase });
                 }
             }
@@ -226,7 +286,9 @@ pub fn parse(text: &str) -> Parsed {
             continue;
         }
         if is_word_char(c, false) {
-            let negated = at > 0 && bytes[at - 1] == b'-' && (at < 2 || !is_word_char(text[..at - 1].chars().next_back().unwrap_or(' '), true));
+            // `-.net`: the minus is before the word's dot.
+            let minus = if at > 1 && bytes[at - 1] == b'.' && bytes[at - 2] == b'-' { at - 1 } else { at };
+            let negated = minus > 0 && bytes[minus - 1] == b'-' && (minus < 2 || !is_word_char(text[..minus - 1].chars().next_back().unwrap_or(' '), true));
             let mut end = at;
             for (offset, ch) in text[at..].char_indices() {
                 if !is_word_char(ch, offset > 0) {
@@ -235,10 +297,17 @@ pub fn parse(text: &str) -> Parsed {
                 end = at + offset + ch.len_utf8();
             }
             let word = text[at..end].to_lowercase();
+            let marks = Marks::of(text, at, end);
             if negated {
-                parsed.excluded.push(word);
+                match marks {
+                    Some(marks) => parsed.excluded_marked.push((word, marks)),
+                    None => parsed.excluded.push(word),
+                }
                 last_closed = true;
             } else {
+                if let Some(marks) = marks {
+                    parsed.marked.push((parsed.words.len(), marks));
+                }
                 parsed.words.push(Word { text: word, open: false, phrase: None });
                 last_closed = end < text.len();
             }
@@ -420,7 +489,7 @@ pub fn compile(options: &Options, text: &str, embed: &dyn Fn(&str) -> Result<Vec
             documents += d;
             length_sum += f64::from(mean) * d as f64;
         }
-        let mean_length = if documents == 0 { 1.0 } else { ((length_sum / documents as f64) as f32).max(1.0) };
+        let mean_length = if !options.measured { UNMEASURED_LENGTH } else if documents == 0 { 1.0 } else { ((length_sum / documents as f64) as f32).max(1.0) };
         let count_of = |term: &str| own.iter().map(|l| u64::from(l.count(term))).sum::<u64>();
         let mut words = Vec::with_capacity(parsed.words.len());
         for word in &parsed.words {
@@ -434,7 +503,10 @@ pub fn compile(options: &Options, text: &str, embed: &dyn Fn(&str) -> Result<Vec
                 let lexeme_length = lexeme.chars().count();
                 // A word no text has is the likelier misspelling: it is
                 // forgiven by its typed length, which stemming may have cut.
-                let limit = if exact == 0 {
+                // Whether one has it is a figure of the table as well, and
+                // not asked where those are left out: the typed length alone
+                // would have `running` find `sun` beside a text with `run`.
+                let limit = if exact == 0 && options.measured {
                     lexicon::forgiven(word.text.chars().count()).max(lexicon::forgiven(lexeme_length))
                 } else {
                     lexicon::forgiven(lexeme_length)
@@ -472,7 +544,11 @@ pub fn compile(options: &Options, text: &str, embed: &dyn Fn(&str) -> Result<Vec
             merged.truncate(1 + lexicon::MAX_FUZZY + lexicon::MAX_PREFIX);
             let in_texts: u64 = merged.iter().map(|v| v.2).sum::<u64>().min(documents);
             // BM25's weight of a term by how many texts have it.
-            let idf = (1.0 + (documents.saturating_sub(in_texts) as f32 + 0.5) / (in_texts as f32 + 0.5)).ln().max(0.05);
+            let idf = if options.measured {
+                (1.0 + (documents.saturating_sub(in_texts) as f32 + 0.5) / (in_texts as f32 + 0.5)).ln().max(0.05)
+            } else {
+                1.0
+            };
             let mut variants: Vec<Variant> = merged.into_iter().map(|(term, keeps, _)| Variant { item: gin_lexeme_item(&term), keeps }).collect();
             variants.sort_by_key(|v| v.item);
             variants.dedup_by_key(|v| v.item);
@@ -523,7 +599,7 @@ struct KeywordScore {
 /// the score, and no further into the row than the answer takes.
 fn keyword_matches(compiled: &Compiled, row: &[RowColumn<'_>]) -> bool {
     let words = compiled.parsed.words.len();
-    if !compiled.parsed.phrases.is_empty() || words > 64 {
+    if compiled.parsed.reads_text() || words > 64 {
         return keyword(compiled, row).matched;
     }
     for (plan, column) in compiled.columns.iter().zip(row) {
@@ -585,6 +661,14 @@ fn keyword_needing(compiled: &Compiled, row: &[RowColumn<'_>], all: bool) -> Key
             return KeywordScore { matched: false, score: 0.0 };
         }
     }
+    let said = |marks: &Marks, finds: &dyn Fn(&ColumnPlan, &str) -> bool| {
+        compiled.columns.iter().zip(row).any(|(plan, column)| column.text.is_some_and(|t| has_marked(t, marks, &|word| finds(plan, word))))
+    };
+    for (word, marks) in &compiled.parsed.excluded_marked {
+        if said(marks, &|plan, found| lexeme_of(found, plan.simple) == lexeme_of(word, plan.simple)) {
+            return KeywordScore { matched: false, score: 0.0 };
+        }
+    }
     let words = compiled.parsed.words.len();
     // Per word, the best a column found of it: (value, column, first
     // position). An earlier column wins a tie, as it is read first.
@@ -617,6 +701,17 @@ fn keyword_needing(compiled: &Compiled, row: &[RowColumn<'_>], all: bool) -> Key
                     at += 1;
                 }
             }
+        }
+    }
+    // `c++` is not found by a `c`: a word typed with marks, or one of its
+    // variants, has them in the text.
+    for (word, marks) in &compiled.parsed.marked {
+        let finds = |plan: &ColumnPlan, found: &str| {
+            lexeme_of(found, plan.simple)
+                .is_some_and(|l| plan.words[*word].variants.binary_search_by_key(&gin_lexeme_item(&l), |v| v.item).is_ok())
+        };
+        if best[*word].is_some() && !said(marks, &finds) {
+            best[*word] = None;
         }
     }
     let Some(score) = compiled.finish_needing(&best, all) else {
@@ -738,6 +833,14 @@ impl Compiled {
     }
 }
 
+/// Whether `text` has a word with `marks` that `finds` takes, given it in
+/// lower case.
+fn has_marked(text: &str, marks: &Marks, finds: &dyn Fn(&str) -> bool) -> bool {
+    // Most texts have no such mark at all.
+    let held = if marks.after.is_empty() { text.contains('.') } else { text.contains(marks.after.as_str()) };
+    held && word_spans(text).into_iter().any(|(a, b)| marks.around(text, a, b) && finds(&text[a..b].to_lowercase()))
+}
+
 /// Whether `text` has the words of `phrase` side by side, compared as the
 /// column's configuration compares them.
 fn has_phrase(text: &str, phrase: &[String], simple: bool) -> bool {
@@ -839,7 +942,15 @@ fn found_spans(compiled: &Compiled, column: usize, text: &str) -> Vec<(usize, us
         .into_iter()
         .filter(|&(a, b)| {
             let Some(lexeme) = lexeme_of(&text[a..b].to_lowercase(), plan.simple) else { return false };
-            items.binary_search(&gin_lexeme_item(&lexeme)).is_ok()
+            let item = gin_lexeme_item(&lexeme);
+            // Not the `c` beside a `c++` that was asked for.
+            items.binary_search(&item).is_ok()
+                && (compiled.parsed.marked.is_empty()
+                    || plan.words.iter().enumerate().any(|(w, word)| {
+                        word.weight > 0.0
+                            && word.variants.binary_search_by_key(&item, |v| v.item).is_ok()
+                            && compiled.parsed.marked.iter().filter(|(at, _)| *at == w).all(|(_, marks)| marks.around(text, a, b))
+                    }))
         })
         .collect()
 }
@@ -978,6 +1089,7 @@ mod tests {
             prefix: true,
             ratio: 0.5,
             neighbours: 100,
+            measured: true,
             columns: lexicons.iter().map(|l| ColumnOptions { simple: false, semantic: false, unread: false, lexicons: vec![l.id()] }).collect(),
         }
     }
@@ -1057,6 +1169,43 @@ mod tests {
     }
 
     #[test]
+    fn a_words_own_punctuation_is_part_of_it() {
+        let marks = |dot: bool, after: &str| Marks { dot, after: after.to_string() };
+        assert_eq!(parse("notepad++ c# .net").marked, vec![(0, marks(false, "++")), (1, marks(false, "#")), (2, marks(true, ""))]);
+        for text in ["a+b", "asp.net", "wait ...what", "end.", "#123", "c ++", "3.5"] {
+            assert!(parse(text).marked.is_empty(), "{text}");
+        }
+        assert_eq!(parse("editor -notepad++").excluded_marked, vec![("notepad".to_string(), marks(false, "++"))]);
+
+        const TOOLS: &[&str] = &["Notepad++ 8.6", "Notepad for Windows", "Learn C++ in a week", "Learn C# in a week", "Vitamin C", "ASP.NET and .NET", "A net for fish"];
+        let found = |query: &str| {
+            let (lexicon, docs) = indexed(TOOLS, false);
+            let compiled = compile(&options(&[&lexicon]), query, &no_model).unwrap();
+            let mut out = Vec::new();
+            for (text, doc) in TOOLS.iter().zip(&docs) {
+                let row = [RowColumn { text: Some(text), terms: Doc::read(doc), vector: None }];
+                assert_eq!(matches(&compiled, &row), score(&compiled, &row) > 0.0, "{query}: {text}");
+                if matches(&compiled, &row) {
+                    out.push(*text);
+                }
+            }
+            out
+        };
+        assert_eq!(found("notepad++"), ["Notepad++ 8.6"]);
+        assert_eq!(found("notepda++"), ["Notepad++ 8.6"], "a misspelling is forgiven");
+        assert_eq!(found("notepad "), ["Notepad++ 8.6", "Notepad for Windows"], "without them, either");
+        assert_eq!(found("c++"), ["Learn C++ in a week"]);
+        assert_eq!(found("c#"), ["Learn C# in a week"]);
+        assert_eq!(found("learn -c++"), ["Learn C# in a week"]);
+        assert_eq!(found(".net "), ["ASP.NET and .NET"]);
+        assert_eq!(found("\"learn c++\""), ["Learn C++ in a week"]);
+
+        let (lexicon, _) = indexed(TOOLS, false);
+        let compiled = compile(&options(&[&lexicon]), "c++", &no_model).unwrap();
+        assert_eq!(highlight(&compiled, 0, "C or C++", "<", ">"), "C or <C>++");
+    }
+
+    #[test]
     fn a_text_of_stop_words_finds_nothing() {
         assert!(ranked("the at a", true).is_empty());
         assert!(ranked("", true).is_empty());
@@ -1091,14 +1240,56 @@ mod tests {
             prefix: false,
             ratio: 0.25,
             neighbours: 300,
+            measured: true,
             columns: vec![
                 ColumnOptions { simple: false, semantic: true, unread: false, lexicons: vec![12, 13] },
                 ColumnOptions { simple: true, semantic: false, unread: true, lexicons: vec![] },
             ],
         };
         assert_eq!(o.encode(), "h|0|1|0|0.25|300|e:s:12,13|s:v:");
+        assert_eq!(Options::decode(&o.encode()), Some(o.clone()));
+        let o = Options { measured: false, ..o };
+        assert_eq!(o.encode(), "H|0|1|0|0.25|300|e:s:12,13|s:v:");
         assert_eq!(Options::decode(&o.encode()), Some(o));
         assert_eq!(Options::decode("x|1"), None);
+    }
+
+    /// Unmeasured, a text scores the same whatever the other texts are.
+    #[test]
+    fn a_score_can_leave_the_other_texts_out() {
+        let scored = |others: &[&str], measured: bool| {
+            let mut texts = vec!["the dark knight"];
+            texts.extend(others);
+            let (lexicon, docs) = indexed(&texts, false);
+            let mut o = options(&[&lexicon]);
+            o.all = false;
+            o.measured = measured;
+            let compiled = compile(&o, "dark castle", &no_model).unwrap();
+            score(&compiled, &[RowColumn { text: Some(texts[0]), terms: Doc::read(&docs[0]), vector: None }])
+        };
+        let others = ["dark", "dark and dark", "a dark night in a rather longer text than the others are"];
+        assert_eq!(scored(&[], false), scored(&others, false));
+        assert_ne!(scored(&[], true), scored(&others, true));
+    }
+
+    /// Unmeasured, a word whose stem is short finds no other short word,
+    /// and what it finds does not tell whether some text has it.
+    #[test]
+    fn an_unmeasured_word_finds_no_more_than_a_measured_one() {
+        let found = |texts: &[&str], query: &str, measured: bool| {
+            let (lexicon, docs) = indexed(texts, false);
+            let mut o = options(&[&lexicon]);
+            o.measured = measured;
+            let compiled = compile(&o, query, &no_model).unwrap();
+            docs.iter().map(|doc| matches(&compiled, &[RowColumn { text: None, terms: Doc::read(doc), vector: None }])).collect::<Vec<_>>()
+        };
+        let texts = ["the sun and a gun", "running in the park", "a forgotten password"];
+        for measured in [true, false] {
+            assert_eq!(found(&texts, "running", measured), [false, true, false], "{measured}");
+            assert_eq!(found(&texts, "pasword", measured), [false, false, true], "{measured}");
+        }
+        assert_eq!(found(&texts[..1], "running", true), [true], "the likelier misspelling");
+        assert_eq!(found(&texts[..1], "running", false), [false]);
     }
 
     #[test]

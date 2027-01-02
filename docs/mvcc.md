@@ -49,12 +49,12 @@ Measured once the record was actually widened, 50k-row sweep:
 |---|---|
 | 21 bytes, pre-MVCC | 227 µs |
 | 37 bytes, this layout | **281 µs (+23.8%)** |
-| 92 bytes, `enable_long_row` | 329 µs |
+| 92 bytes, a longer layout since removed | 329 µs |
 
 **The bandwidth cost is real**, and about 2.4× what was predicted before the
 change was made. That prediction — ~10% — came from fitting a line through the
 21- and 92-byte points, which are not on the same curve: the 92-byte figure is
-`enable_long_row`, a *different decoder* reading eleven fields where the short
+the removed layout's, a *different decoder* reading eleven fields where the short
 layout reads five. The "fixed" term the fit derived therefore absorbed per-record
 decoding work present in only one of the two builds, which inflated it and
 correspondingly understated the marginal cost of bytes. Two real numbers from
@@ -464,6 +464,14 @@ transactions that scan the same table and write it will often have one
 retried even where they touched different rows. Workloads that need the
 level for a few critical transactions get the guarantee; a workload that
 runs everything at `SERIALIZABLE` over wide scans gets retries.
+
+A prepared transaction (`PREPARE TRANSACTION`) keeps its record until its
+outcome, over a restart too (`rdb_prepared.<id>`). Which others it had
+dependencies with is not known after the restart, so, as in PostgreSQL, it
+counts as having them both ways: until it ends, a serializable transaction that
+reads what it wrote or writes what it read gets 40001. One that was prepared by
+a server older than 1.3.0 has no such record and is not checked; the server log
+names it at the start.
 
 Only serializable transactions are tracked and only they are failed;
 anything running at a lower level is neither. With no serializable

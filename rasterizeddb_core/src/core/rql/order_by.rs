@@ -58,8 +58,8 @@ pub fn resolve_ordinals(terms: &mut [SortTerm], labels: &[String]) -> Result<(),
     Ok(())
 }
 
-/// Splits a comma-separated list on the commas that sit outside parentheses and
-/// quotes, so `COUNT(a, b)` stays one term.
+/// Splits a comma-separated list on the commas that sit outside parentheses,
+/// brackets and quotes, so `COUNT(a, b)` and `ARRAY[a, b]` stay one term.
 fn split_terms(clause: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut current = String::new();
@@ -76,11 +76,11 @@ fn split_terms(clause: &str) -> Vec<String> {
                 quote = None;
                 current.push(c);
             }
-            '(' if quote.is_none() => {
+            '(' | '[' if quote.is_none() => {
                 depth += 1;
                 current.push(c);
             }
-            ')' if quote.is_none() => {
+            ')' | ']' if quote.is_none() => {
                 depth = depth.saturating_sub(1);
                 current.push(c);
             }
@@ -105,8 +105,8 @@ fn split_term(term: &str) -> (&str, &str) {
         match c {
             '\'' | '"' if quote.is_none() => quote = Some(c),
             c if Some(c) == quote => quote = None,
-            '(' if quote.is_none() => depth += 1,
-            ')' if quote.is_none() => depth = depth.saturating_sub(1),
+            '(' | '[' if quote.is_none() => depth += 1,
+            ')' | ']' if quote.is_none() => depth = depth.saturating_sub(1),
             c if c.is_whitespace() && quote.is_none() && depth == 0 => {
                 return (&term[..i], term[i..].trim());
             }
@@ -357,6 +357,12 @@ mod tests {
     fn a_quoted_or_qualified_key_keeps_its_reference() {
         assert_eq!(keys("\"salary\" DESC"), vec![("salary".to_string(), true)]);
         assert_eq!(keys("u.salary"), vec![("u.salary".to_string(), false)]);
+    }
+
+    /// An array is one key, commas, spaces and all.
+    #[test]
+    fn an_array_is_one_key() {
+        assert_eq!(keys("ARRAY[a, b] DESC, c"), vec![("ARRAY[a, b]".to_string(), true), ("c".to_string(), false)]);
     }
 
     /// An aggregate call is one term even though it has parentheses.

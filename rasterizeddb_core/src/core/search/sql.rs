@@ -287,6 +287,7 @@ pub fn apply_to_create(sql: &str, ct: &mut crate::core::rql::lexer_ct::CreateTab
             ct.generated.push(GeneratedColumn {
                 column: companion,
                 expression: super::companion_expression(&name, kind),
+                written: None,
                 is_deleted: false,
             });
             Ok(())
@@ -693,12 +694,45 @@ fn wanted_rows(sql: &str, toks: &[Tok<'_>], spans: &[std::ops::Range<usize>]) ->
     Some(wanted)
 }
 
+/// Whether the search that is the tokens `call` is the only condition of a
+/// statement over one table: its whole `WHERE`, with nothing beside the table
+/// in the `FROM` list (a derived table, `VALUES` and a function are named by no
+/// relation), no `HAVING` and no other query combined with it.
+fn is_only_condition(toks: &[Tok<'_>], call: &std::ops::Range<usize>) -> bool {
+    use lock_set::find_at_depth;
+    let one_of = |i: usize, words: &[&str]| words.iter().any(|w| lock_set::is_kw(&toks[i], w));
+    if find_at_depth(toks, 0..toks.len(), |i| one_of(i, &["UNION", "INTERSECT", "EXCEPT", "HAVING"])).is_some() {
+        return false;
+    }
+    let Some(condition) = find_at_depth(toks, 0..call.start, |i| one_of(i, &["WHERE"])) else { return false };
+    let from = find_at_depth(toks, 0..condition, |i| one_of(i, &["FROM"]) && !(i > 0 && one_of(i - 1, &["DISTINCT"])));
+    if let Some(from) = from {
+        // (An `UPDATE` with a `FROM` list reads its target beside it.)
+        let beside = |i: usize| toks[i] == Tok::Punct(',') || one_of(i, &["JOIN", "USING"]);
+        if toks.get(from + 1) == Some(&Tok::Punct('('))
+            || find_at_depth(toks, from + 1..condition, beside).is_some()
+            || find_at_depth(toks, 0..from, |i| one_of(i, &["UPDATE"])).is_some()
+        {
+            return false;
+        }
+    }
+    const ENDS: [&str; 8] = ["GROUP", "WINDOW", "ORDER", "LIMIT", "OFFSET", "FETCH", "FOR", "RETURNING"];
+    let end = find_at_depth(toks, condition + 1..toks.len(), |i| toks[i] == Tok::Punct(';') || one_of(i, &ENDS)).unwrap_or(toks.len());
+    let mut range = condition + 1..end;
+    while range.len() > 1 && toks[range.start] == Tok::Punct('(') && lock_set::past_parens(toks, range.start) == range.end {
+        range = range.start + 1..range.end - 1;
+    }
+    range == *call
+}
+
 fn read_call(
     database: &Database,
     sql: &str,
     toks: &[Tok<'_>],
     spans: &[std::ops::Range<usize>],
     relations: &[String],
+    labels: &[(String, String)],
+    alone: bool,
     args: &[std::ops::Range<usize>],
 ) -> Result<Call, String> {
     let mut positional: Vec<&std::ops::Range<usize>> = Vec::new();
@@ -755,7 +789,17 @@ fn read_call(
         }
         let Some(Tok::Word { text: name, quoted }) = toks.get(arg.end - 1) else { unreachable!() };
         let name = lock_set::word_text(name, *quoted);
-        let Some((decl, ids)) = resolve(database, relations, &name) else {
+        // `d.body` is of the relation that goes by `d`, whichever of the
+        // others has a column of the name. One this statement does not name
+        // so (a derived table's label) is looked for among them all.
+        let labelled: Vec<String> = match arg.len().checked_sub(3).map(|_| &toks[arg.end - 3]) {
+            Some(Tok::Word { text, quoted }) => {
+                let label = lock_set::column_key(text, *quoted);
+                labels.iter().filter(|(l, _)| l.eq_ignore_ascii_case(&label)).map(|(_, relation)| relation.clone()).collect()
+            }
+            _ => Vec::new(),
+        };
+        let Some((decl, ids)) = resolve(database, &labelled, &name).or_else(|| resolve(database, relations, &name)) else {
             return Err(format!("search: column \"{name}\" is not a search_text column"));
         };
         columns.push((written.to_string(), decl));
@@ -770,7 +814,15 @@ fn read_call(
         Some(mode) => mode,
         None => Mode::Hybrid,
     };
-    let neighbours = wanted_rows(sql, toks, spans).map_or(DEFAULT_NEIGHBOURS, |n| n.saturating_mul(4).clamp(DEFAULT_NEIGHBOURS, MAX_NEIGHBOURS));
+    // Beside anything else that chooses among the rows it finds (a join, an
+    // outer `WHERE`), whether the read of the table is told of it or not,
+    // every row near enough is asked for: the nearest hundred could all be
+    // ones that are dropped.
+    let neighbours = if alone {
+        wanted_rows(sql, toks, spans).map_or(DEFAULT_NEIGHBOURS, |n| n.saturating_mul(4).clamp(DEFAULT_NEIGHBOURS, MAX_NEIGHBOURS))
+    } else {
+        0
+    };
     let options = Options {
         mode,
         all,
@@ -778,6 +830,7 @@ fn read_call(
         prefix,
         ratio,
         neighbours,
+        measured: true,
         columns: columns
             .iter()
             .zip(lexicons)
@@ -830,11 +883,17 @@ pub fn rewrite_query(database: &Database, sql: &str) -> Option<String> {
     if !super::enabled() {
         return None;
     }
-    let relations: Vec<String> = {
-        let mut names: Vec<String> = lock_set::relation_references(sql).into_iter().map(|r| crate::core::sql_scan::bare_name(&r.name)).collect();
-        names.dedup();
-        names
-    };
+    let refs = lock_set::relation_references(sql);
+    let mut relations: Vec<String> = refs.iter().map(|r| crate::core::sql_scan::bare_name(&r.name)).collect();
+    // Each relation by the name its columns go by.
+    let labels: Vec<(String, String)> = refs
+        .iter()
+        .zip(&relations)
+        .map(|(r, name)| (lock_set::label_of(&toks, spans.partition_point(|s| s.start < r.span.end), name), name.clone()))
+        .collect();
+    let several = relations.len() > 1;
+    let alone = |at: usize, past: usize| !several && is_only_condition(&toks, &(at..past));
+    relations.dedup();
     // A statement that names no table with a search column is not this
     // module's: `search` is then whatever else defines it.
     let searchable = relations.iter().any(|r| {
@@ -849,7 +908,7 @@ pub fn rewrite_query(database: &Database, sql: &str) -> Option<String> {
     let searches: Vec<&(usize, usize, Vec<std::ops::Range<usize>>, usize)> = calls.iter().filter(|c| c.0 == 0).collect();
     // The call the argument-less functions speak of: the statement's one.
     let the_call: Result<Call, String> = match searches.as_slice() {
-        [one] => read_call(database, sql, &toks, &spans, &relations, &one.2),
+        [one] => read_call(database, sql, &toks, &spans, &relations, &labels, alone(one.1, one.3), &one.2),
         [] => Err("there is no search(...) in the statement for this function to speak of".to_string()),
         _ => Err("a statement with more than one search(...) cannot use search_score(), search_highlight() or search_snippet()".to_string()),
     };
@@ -860,7 +919,7 @@ pub fn rewrite_query(database: &Database, sql: &str) -> Option<String> {
         let replacement = match function {
             0 => {
                 let call = if searches.len() == 1 { the_call.as_ref().map(|c| c.row_arguments()).map_err(Clone::clone) } else {
-                    read_call(database, sql, &toks, &spans, &relations, args).map(|c| c.row_arguments())
+                    read_call(database, sql, &toks, &spans, &relations, &labels, alone(*at, *past), args).map(|c| c.row_arguments())
                 };
                 match call {
                     Ok(arguments) => format!("({}({arguments}) = TRUE)", super::MATCH_FUNCTION),
@@ -919,48 +978,685 @@ pub fn rewrite_query(database: &Database, sql: &str) -> Option<String> {
     Some(out)
 }
 
-/// Whether a `WHERE` clause has the word `OR` or `NOT` anywhere outside a
-/// quoted literal, at any depth: without either, every condition written
-/// in it is one every row of the answer meets.
-pub fn has_or_or_not(where_clause: &str) -> bool {
-    has_word(where_clause, &[b"OR", b"NOT"])
-}
+// ---------------------------------------------------------------------------
+// A rewritten search among a statement's conditions
+// ---------------------------------------------------------------------------
 
-/// Whether a `WHERE` clause joins conditions with `AND`.
-pub fn has_and(where_clause: &str) -> bool {
-    has_word(where_clause, &[b"AND"])
-}
-
-fn has_word(where_clause: &str, words: &[&[u8]]) -> bool {
-    let bytes = where_clause.as_bytes();
-    let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
-    let mut quote: Option<u8> = None;
-    let mut at = 0;
-    while at < bytes.len() {
-        let b = bytes[at];
-        match quote {
-            Some(q) => {
-                if b == q {
-                    quote = None;
+/// The conditions `range` of a statement's tokens joins with `AND` outside
+/// their own parentheses, each without the parentheses around it. A range
+/// that is an `OR` is one condition.
+fn conjuncts(toks: &[Tok<'_>], range: std::ops::Range<usize>, out: &mut Vec<std::ops::Range<usize>>) {
+    crate::core::stack_limit::must();
+    let mut range = range;
+    while range.len() > 1 && toks[range.start] == Tok::Punct('(') && lock_set::past_parens(toks, range.start) == range.end {
+        range = range.start + 1..range.end - 1;
+    }
+    if range.is_empty() {
+        return;
+    }
+    let (mut depth, mut cases, mut betweens) = (0usize, 0usize, 0usize);
+    let mut splits: Vec<usize> = Vec::new();
+    for i in range.clone() {
+        match &toks[i] {
+            Tok::Punct('(') | Tok::Punct('[') => depth += 1,
+            Tok::Punct(')') | Tok::Punct(']') => depth = depth.saturating_sub(1),
+            t if depth == 0 => {
+                if lock_set::is_kw(t, "CASE") {
+                    cases += 1;
+                } else if lock_set::is_kw(t, "END") {
+                    cases = cases.saturating_sub(1);
+                } else if cases > 0 {
+                    continue;
+                } else if lock_set::is_kw(t, "OR") {
+                    out.push(range);
+                    return;
+                } else if lock_set::is_kw(t, "BETWEEN") {
+                    betweens += 1;
+                } else if lock_set::is_kw(t, "AND") {
+                    // `x BETWEEN a AND b`: the `AND` is the `BETWEEN`'s.
+                    if betweens > 0 {
+                        betweens -= 1;
+                    } else {
+                        splits.push(i);
+                    }
                 }
-                at += 1;
             }
-            None if b == b'\'' || b == b'"' => {
-                quote = Some(b);
-                at += 1;
-            }
-            None if word(b) => {
-                let end = at + bytes[at..].iter().take_while(|b| word(**b)).count();
-                let text = &bytes[at..end];
-                if words.iter().any(|w| text.eq_ignore_ascii_case(w)) {
-                    return true;
-                }
-                at = end;
-            }
-            None => at += 1,
+            _ => {}
         }
     }
-    false
+    if splits.is_empty() {
+        out.push(range);
+        return;
+    }
+    let mut start = range.start;
+    for at in splits.into_iter().chain([range.end]) {
+        conjuncts(toks, start..at, out);
+        start = at + 1;
+    }
+}
+
+/// Whether `condition` is one `search(...)` call as [`rewrite_query`]
+/// writes it: `__rdb_search_match(…) = TRUE`. The call's name is its first
+/// token.
+fn is_search(toks: &[Tok<'_>], condition: &std::ops::Range<usize>) -> bool {
+    let at = condition.start;
+    if !lock_set::is_kw(&toks[at], super::MATCH_FUNCTION) || toks.get(at + 1) != Some(&Tok::Punct('(')) {
+        return false;
+    }
+    let past = lock_set::past_parens(toks, at + 1);
+    past + 2 == condition.end && toks[past] == Tok::Punct('=') && lock_set::is_kw(&toks[past + 1], "TRUE")
+}
+
+/// `where_clause` with each search lifted for the expression evaluator
+/// (`predicate_rewrite::LIFTED_OPEN`), which the executor holds compared
+/// with `1`, as [`rewrite_query`] writes it: `__rdb_search_match(…) = TRUE`.
+/// Another lifted operand becomes a `NULL`, a value like any other here.
+fn searches_written_back(where_clause: &str) -> std::borrow::Cow<'_, str> {
+    use crate::core::tokenizer::predicate_rewrite::{LIFTED_OPEN, read_lifted};
+    let bytes = where_clause.as_bytes();
+    if !bytes.contains(&LIFTED_OPEN) {
+        return std::borrow::Cow::Borrowed(where_clause);
+    }
+    let mut out = String::with_capacity(where_clause.len());
+    let (mut copied, mut at) = (0, 0);
+    while at < bytes.len() {
+        if let Some(end) = crate::core::sql_scan::skip_quoted(bytes, at) {
+            at = end.max(at + 1);
+            continue;
+        }
+        let Some((text, end)) = read_lifted(where_clause, at) else {
+            at += 1;
+            continue;
+        };
+        out.push_str(&where_clause[copied..at]);
+        (copied, at) = (end, end);
+        let (toks, _) = lock_set::tokens_spanned(&text);
+        let call = toks.len() > 2
+            && lock_set::is_kw(&toks[0], super::MATCH_FUNCTION)
+            && toks[1] == Tok::Punct('(')
+            && lock_set::past_parens(&toks, 1) == toks.len();
+        if !call {
+            out.push_str("NULL");
+            continue;
+        }
+        out.push_str(&text);
+        let one = where_clause[end..].trim_start().strip_prefix('=').and_then(|rest| rest.trim_start().strip_prefix('1'));
+        if let Some(rest) = one.filter(|rest| !rest.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.'))) {
+            out.push_str(" = TRUE");
+            copied = where_clause.len() - rest.len();
+            at = copied;
+        }
+    }
+    out.push_str(&where_clause[copied.min(where_clause.len())..]);
+    std::borrow::Cow::Owned(out)
+}
+
+/// Whether a `WHERE` clause, as it is written or as the executor holds it,
+/// keeps only rows one search finds, the search being one of the conditions
+/// it joins with `AND`: `Some(true)` when it is the only one, `Some(false)`
+/// with others beside it. The guard the rewriter puts beside a search of one
+/// nullable column drops no row the search finds, and is no condition.
+pub fn search_condition(where_clause: &str) -> Option<bool> {
+    let clause = searches_written_back(where_clause);
+    let (toks, spans) = lock_set::tokens_spanned(&clause);
+    let mut conditions = Vec::new();
+    conjuncts(&toks, 0..toks.len(), &mut conditions);
+    let mut searches = conditions.iter().filter(|c| is_search(&toks, c));
+    let search = searches.next()?;
+    let guarded = match searches.next() {
+        None => only_column(&clause, &toks, &spans, search.start),
+        Some(_) => None,
+    };
+    let guard = |c: &std::ops::Range<usize>| match (&toks[c.clone()], &guarded) {
+        ([Tok::Word { text, quoted }, Tok::Punct('='), Tok::Other], Some(column)) => {
+            &clause[spans[c.end - 1].clone()] == "0"
+                && crate::core::rql::nullable::is_flag_name_of(&lock_set::word_text(text, *quoted), column)
+        }
+        _ => false,
+    };
+    Some(conditions.iter().filter(|&c| !guard(c)).count() == 1)
+}
+
+/// The column the search whose name is the token `at` reads, when it is one.
+fn only_column(sql: &str, toks: &[Tok<'_>], spans: &[std::ops::Range<usize>], at: usize) -> Option<String> {
+    let (args, _) = arguments(toks, at + 1)?;
+    let options = Options::decode(&unquoted_literal(text_between(sql, spans, args.first()?))?)?;
+    if options.columns.len() != 1 {
+        return None;
+    }
+    match toks[args.get(2)?.clone()].last()? {
+        Tok::Word { text, quoted } => Some(lock_set::word_text(text, *quoted)),
+        _ => None,
+    }
+}
+
+/// What [`held_conditions`] says of a query's `WHERE`.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct HeldConditions {
+    /// The searches it makes every row meet, over the table's own columns
+    /// under its own name: the condition a read of the table may be held to
+    /// ahead of the rest. `None` when it has none.
+    pub search: Option<String>,
+    /// Whether every other condition is a comparison of the table's plain
+    /// columns with constants ([`plain_condition`]).
+    pub plain: bool,
+}
+
+/// The conditions `range` (tokens of `sql`, a query's `WHERE`) for a table
+/// held to row-level security: `label` is the name its columns go by in the
+/// query, `alone` whether the query reads nothing beside it, `schema` the
+/// table's.
+///
+/// A search is taken only when it is, argument by argument, what
+/// [`rewrite_query`] writes for this table: the options and the text
+/// literals, each column a `search_text` one followed by its own companions.
+/// Such a call reads the row and says yes or no; it raises nothing that
+/// depends on it, so it may be asked of a row before the policy has been.
+pub(crate) fn held_conditions(
+    sql: &str,
+    toks: &[Tok<'_>],
+    spans: &[std::ops::Range<usize>],
+    range: std::ops::Range<usize>,
+    label: &str,
+    alone: bool,
+    schema: &crate::core::row::schema::TableSchema,
+) -> HeldConditions {
+    let decls = super::declared(&schema.fields, &schema.generated);
+    let mut conditions = Vec::new();
+    conjuncts(toks, range, &mut conditions);
+    let mut searches: Vec<String> = Vec::new();
+    let mut plain = true;
+    for condition in &conditions {
+        if is_search(toks, condition)
+            && let Some(call) = own_search(sql, toks, spans, condition.start, label, alone, &decls, &schema.name)
+        {
+            searches.push(call);
+        } else {
+            plain = plain && plain_condition(sql, toks, spans, condition.clone(), label, &schema.fields);
+        }
+    }
+    HeldConditions { search: (!searches.is_empty()).then(|| searches.join(" AND ")), plain }
+}
+
+/// The search whose name is the token `at`, over the table `table` whose
+/// search columns are `decls`, written under the table's own name and with
+/// no bound on the rows its meaning side proposes: other conditions choose
+/// among them. Its options are as [`unmeasured`] writes them. `None` when it
+/// is anything but what [`rewrite_query`] writes.
+#[allow(clippy::too_many_arguments)]
+fn own_search(
+    sql: &str,
+    toks: &[Tok<'_>],
+    spans: &[std::ops::Range<usize>],
+    at: usize,
+    label: &str,
+    alone: bool,
+    decls: &[Decl],
+    table: &str,
+) -> Option<String> {
+    let (args, _) = arguments(toks, at + 1)?;
+    let written = |arg: &std::ops::Range<usize>| text_between(sql, spans, arg);
+    let literal = |arg: &std::ops::Range<usize>| if arg.len() == 1 { unquoted_literal(written(arg)) } else { None };
+    let mut options = Options::decode(&literal(args.first()?)?)?;
+    let text = args.get(1)?;
+    if literal(text).is_none() && !(text.len() == 1 && lock_set::is_kw(&toks[text.start], "NULL")) {
+        return None;
+    }
+    // `column` or `label.column`, by its name.
+    let column = |arg: &std::ops::Range<usize>| own_column(toks, arg.clone(), label, alone);
+    let mut out = String::new();
+    let mut at = 2;
+    for of in &options.columns {
+        let name = column(args.get(at)?)?;
+        let decl = decls.iter().find(|d| d.column.eq_ignore_ascii_case(&name))?;
+        let mut companions = vec![decl.terms_column()];
+        if of.semantic {
+            companions.push(decl.vector_column()?);
+        }
+        out.push_str(&format!(", {}.{}", ident(table), ident(&decl.column)));
+        for (i, companion) in companions.iter().enumerate() {
+            if !column(args.get(at + 1 + i)?)?.eq_ignore_ascii_case(companion) {
+                return None;
+            }
+            out.push_str(&format!(", {}.{}", ident(table), ident(companion)));
+        }
+        at += 1 + companions.len();
+    }
+    if at != args.len() || options.columns.is_empty() {
+        return None;
+    }
+    options.neighbours = 0;
+    options.measured = false;
+    Some(format!(
+        "({}({}, {}{out}) = TRUE)",
+        super::MATCH_FUNCTION,
+        crate::core::value_codec::quote_sql(&options.encode()),
+        written(text)
+    ))
+}
+
+/// The name of the column the tokens `range` are, bare or under `label`. A
+/// bare one only when the query reads one table: beside another the name
+/// may be the other's.
+fn own_column(toks: &[Tok<'_>], range: std::ops::Range<usize>, label: &str, alone: bool) -> Option<String> {
+    match &toks[range] {
+        [Tok::Word { text, quoted }] if alone => Some(lock_set::word_text(text, *quoted)),
+        [Tok::Word { text: q, quoted: q_quoted }, Tok::Punct('.'), Tok::Word { text, quoted }]
+            if lock_set::column_key(q, *q_quoted) == label =>
+        {
+            Some(lock_set::word_text(text, *quoted))
+        }
+        _ => None,
+    }
+}
+
+/// Whether the condition `range` is made of comparisons of plain columns of
+/// one table (`fields`, under `label`) with constants, under `AND`, `OR` and
+/// `NOT`: `=`, `<>`, `<` and the like, `IS [NOT] NULL|TRUE|FALSE`,
+/// `[NOT] IN (constants)` and `[NOT] BETWEEN`.
+///
+/// What such a condition says of a row reaches nobody but by keeping or
+/// leaving out the row: it calls nothing, and no value a row can hold makes
+/// it raise. So it may be asked of a row a policy hides, beside the policy.
+/// Anything else (a call, a cast, arithmetic, a pattern, a subquery, a
+/// parameter) is not of this shape, and is asked only of the rows the
+/// policy has let through.
+fn plain_condition(
+    sql: &str,
+    toks: &[Tok<'_>],
+    spans: &[std::ops::Range<usize>],
+    range: std::ops::Range<usize>,
+    label: &str,
+    fields: &[crate::core::row::schema::SchemaField],
+) -> bool {
+    struct Reader<'a> {
+        sql: &'a str,
+        toks: &'a [Tok<'a>],
+        spans: &'a [std::ops::Range<usize>],
+        end: usize,
+        label: &'a str,
+        fields: &'a [crate::core::row::schema::SchemaField],
+    }
+    impl Reader<'_> {
+        fn kw(&self, at: usize, word: &str) -> bool {
+            at < self.end && lock_set::is_kw(&self.toks[at], word)
+        }
+        fn punct(&self, at: usize, c: char) -> bool {
+            at < self.end && self.toks[at] == Tok::Punct(c)
+        }
+        // Each reads from `at` and answers the token past what it read.
+        fn or(&self, at: usize) -> Option<usize> {
+            let mut at = self.and(at)?;
+            while self.kw(at, "OR") {
+                at = self.and(at + 1)?;
+            }
+            Some(at)
+        }
+        fn and(&self, at: usize) -> Option<usize> {
+            let mut at = self.one(at)?;
+            while self.kw(at, "AND") {
+                at = self.one(at + 1)?;
+            }
+            Some(at)
+        }
+        fn one(&self, at: usize) -> Option<usize> {
+            crate::core::stack_limit::must();
+            if self.kw(at, "NOT") {
+                return self.one(at + 1);
+            }
+            if self.punct(at, '(') {
+                let past = self.or(at + 1)?;
+                return self.punct(past, ')').then_some(past + 1);
+            }
+            if let Some(past) = self.constant(at) {
+                return self.column(self.operator(past)?);
+            }
+            let at = self.column(at)?;
+            if self.kw(at, "IS") {
+                let at = if self.kw(at + 1, "NOT") { at + 2 } else { at + 1 };
+                return ["NULL", "TRUE", "FALSE"].iter().any(|w| self.kw(at, w)).then_some(at + 1);
+            }
+            let at = if self.kw(at, "NOT") && (self.kw(at + 1, "IN") || self.kw(at + 1, "BETWEEN")) { at + 1 } else { at };
+            if self.kw(at, "IN") {
+                if !self.punct(at + 1, '(') {
+                    return None;
+                }
+                let mut at = self.constant(at + 2)?;
+                while self.punct(at, ',') {
+                    at = self.constant(at + 1)?;
+                }
+                return self.punct(at, ')').then_some(at + 1);
+            }
+            if self.kw(at, "BETWEEN") {
+                let at = self.constant(at + 1)?;
+                return if self.kw(at, "AND") { self.constant(at + 1) } else { None };
+            }
+            self.constant(self.operator(at)?)
+        }
+        fn operator(&self, at: usize) -> Option<usize> {
+            let mut past = at;
+            let mut op = String::new();
+            // As written: `< >` is no operator, and `<-` is another one's
+            // beginning (or a minus: then the condition is not read).
+            while past < self.end
+                && past < at + 3
+                && let Tok::Punct(c @ ('=' | '<' | '>' | '!' | '~' | '@' | '#' | '%' | '^' | '&' | '|' | '?' | '*' | '/' | '+' | ':')) = self.toks[past]
+                && (past == at || self.spans[past].start == self.spans[past - 1].end)
+            {
+                op.push(c);
+                past += 1;
+            }
+            ["=", "<", ">", "<=", ">=", "<>", "!="].contains(&op.as_str()).then_some(past)
+        }
+        fn constant(&self, at: usize) -> Option<usize> {
+            let at = if self.punct(at, '-') { at + 1 } else { at };
+            if at >= self.end {
+                return None;
+            }
+            match &self.toks[at] {
+                Tok::Other => {
+                    let text = self.sql.get(self.spans[at].clone())?;
+                    let quoted = text.len() >= 2 && text.starts_with('\'') && text.ends_with('\'');
+                    let number = text.starts_with(|c: char| c.is_ascii_digit()) && text.bytes().all(|b| b.is_ascii_digit() || b == b'.');
+                    (quoted || number).then_some(at + 1)
+                }
+                t => ["TRUE", "FALSE", "NULL"].iter().any(|w| lock_set::is_kw(t, w)).then_some(at + 1),
+            }
+        }
+        fn column(&self, at: usize) -> Option<usize> {
+            use crate::core::db_type::DbType;
+            let past = if self.punct(at + 1, '.') { at + 3 } else { at + 1 };
+            if past > self.end || self.punct(past, '.') || self.punct(past, '(') {
+                return None;
+            }
+            let name = own_column(self.toks, at..past, self.label, true)?;
+            let field = self.fields.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(&name))?;
+            let scalar = matches!(
+                field.db_type,
+                DbType::I8
+                    | DbType::I16
+                    | DbType::I32
+                    | DbType::I64
+                    | DbType::I128
+                    | DbType::U8
+                    | DbType::U16
+                    | DbType::U32
+                    | DbType::U64
+                    | DbType::U128
+                    | DbType::F32
+                    | DbType::F64
+                    | DbType::DECIMAL
+                    | DbType::BOOL
+                    | DbType::UUID
+                    | DbType::STRING
+                    | DbType::DATE
+                    | DbType::TIME
+                    | DbType::DATETIME
+            );
+            (scalar && !crate::core::rql::nullable::is_hidden(&field.name)).then_some(past)
+        }
+    }
+    let end = range.end;
+    Reader { sql, toks, spans, end, label, fields }.or(range.start) == Some(end)
+}
+
+/// The companions of `search_text` columns a statement names, as written,
+/// in its text `before` a derived table and `after` it.
+pub(crate) fn named_companions(before: &str, after: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for part in [before, after] {
+        if !contains_ignore_ascii_case(part, b"__st") && !contains_ignore_ascii_case(part, b"__sv") {
+            continue;
+        }
+        for t in lock_set::tokens_spanned(part).0 {
+            if let Tok::Word { text, quoted } = t {
+                let name = lock_set::word_text(text, quoted);
+                if super::is_companion(&name) && !out.contains(&name) {
+                    out.push(name);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// `body` (one of a statement's derived tables) with those of `companions`
+/// its rows can carry added to its select list, for the search the statement
+/// makes over them: a derived table's rows are its visible columns, and a
+/// search reads each column's lexemes and vector beside it. `None` when it
+/// can carry none: it is not the rows of one relation that has them, or
+/// does not give the column under its own name.
+pub(crate) fn carrying(body: &str, companions: &[String], database: &Database) -> Option<String> {
+    let (list_end, additions) = carried(body, companions, database)?;
+    let list = format!("{}, {} ", body[..list_end].trim_end(), additions.join(", "));
+    Some(format!("{list}{}", &body[list_end..]))
+}
+
+/// Where the select list of `body` ends, and what [`carrying`] adds there.
+fn carried(body: &str, companions: &[String], database: &Database) -> Option<(usize, Vec<String>)> {
+    crate::core::stack_limit::must();
+    let (toks, spans) = lock_set::tokens_spanned(body);
+    if companions.is_empty() || !lock_set::is_kw(toks.first()?, "SELECT") {
+        return None;
+    }
+    let whole = 0..toks.len();
+    // One relation's own rows: nothing that joins, groups or combines them.
+    const OTHER: [&str; 10] = ["JOIN", "GROUP", "HAVING", "UNION", "INTERSECT", "EXCEPT", "DISTINCT", "INTO", "WINDOW", "TABLESAMPLE"];
+    if lock_set::find_at_depth(&toks, whole.clone(), |i| {
+        // `x IS DISTINCT FROM y` is a condition.
+        OTHER.iter().any(|w| lock_set::is_kw(&toks[i], w)) && !(i > 0 && (lock_set::is_kw(&toks[i - 1], "IS") || lock_set::is_kw(&toks[i - 1], "NOT")))
+    })
+    .is_some()
+    {
+        return None;
+    }
+    let from = lock_set::find_at_depth(&toks, whole.clone(), |i| lock_set::is_kw(&toks[i], "FROM") && !lock_set::is_kw(&toks[i - 1], "DISTINCT"))?;
+    // The relation: a name, or a query of its own.
+    let inner: Option<&str>;
+    let relation: Option<String>;
+    let next = if toks.get(from + 1) == Some(&Tok::Punct('(')) {
+        let past = lock_set::past_parens(&toks, from + 1);
+        inner = Some(body.get(spans.get(from + 1)?.end..spans.get(past.checked_sub(1)?)?.start)?);
+        relation = None;
+        past
+    } else {
+        let (_, _, next) = lock_set::relation_span_at(&toks, from + 1)?;
+        inner = None;
+        // Its last word, folded as the statement's other names are.
+        relation = match toks.get(next - 1) {
+            Some(Tok::Word { text, quoted }) => Some(lock_set::column_key(text, *quoted)),
+            _ => return None,
+        };
+        next
+    };
+    let label = match &relation {
+        Some(name) => lock_set::label_of(&toks, next, name),
+        None => lock_set::label_of(&toks, next, ""),
+    };
+    // Past the alias, the query's end or the word of a clause.
+    let aliased = {
+        let named = |t: Option<&Tok<'_>>| matches!(t, Some(Tok::Word { text, quoted }) if lock_set::column_key(text, *quoted) == label);
+        if toks.get(next).is_some_and(|t| lock_set::is_kw(t, "AS")) {
+            next + 2
+        } else if named(toks.get(next)) {
+            next + 1
+        } else {
+            next
+        }
+    };
+    const CLAUSES: [&str; 6] = ["WHERE", "ORDER", "LIMIT", "OFFSET", "FETCH", "FOR"];
+    if label.is_empty() || toks.get(aliased).is_some_and(|t| !CLAUSES.iter().any(|w| lock_set::is_kw(t, w))) {
+        return None;
+    }
+    // The items of the select list.
+    let mut items: Vec<std::ops::Range<usize>> = Vec::new();
+    let (mut depth, mut start) = (0usize, 1usize);
+    for i in 1..from {
+        match toks[i] {
+            Tok::Punct('(') | Tok::Punct('[') => depth += 1,
+            Tok::Punct(')') | Tok::Punct(']') => depth = depth.saturating_sub(1),
+            Tok::Punct(',') if depth == 0 => {
+                items.push(start..i);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    items.push(start..from);
+    let under = |t: &Tok<'_>| matches!(t, Tok::Word { text, quoted } if lock_set::column_key(text, *quoted) == label);
+    let starred = items.iter().any(|item| match &toks[item.clone()] {
+        [Tok::Punct('*')] => true,
+        [q, Tok::Punct('.'), Tok::Punct('*')] => under(q),
+        _ => false,
+    });
+    // The name an item gives a column under: its own, or what `AS` says.
+    let gives = |item: &std::ops::Range<usize>, name: &str| {
+        let is = |t: &Tok<'_>| matches!(t, Tok::Word { text, quoted } if lock_set::word_text(text, *quoted).eq_ignore_ascii_case(name));
+        match &toks[item.clone()] {
+            [t] => is(t),
+            [q, Tok::Punct('.'), t] => under(q) && is(t),
+            _ => false,
+        }
+    };
+    let labelled = |name: &str| {
+        items.iter().any(|item| {
+            item.len() > 1
+                && matches!(&toks[item.end - 1], Tok::Word { text, quoted } if lock_set::word_text(text, *quoted).eq_ignore_ascii_case(name))
+        })
+    };
+    let mut additions = Vec::new();
+    for companion in companions {
+        let Some((base, kind)) = super::companion_of(companion) else { continue };
+        if labelled(companion) || !(starred || items.iter().any(|item| gives(item, base))) {
+            continue;
+        }
+        let held = match (&relation, inner) {
+            (Some(relation), _) => database.schema_view(relation).and_then(|view| {
+                view.schema().fields.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(companion)).map(|f| f.name.clone())
+            }),
+            // A query that names it already, or can carry it.
+            (None, Some(inner)) => (selects_as(inner, companion) || carried(inner, std::slice::from_ref(companion), database).is_some())
+                .then(|| companion.clone()),
+            _ => None,
+        };
+        let Some(name) = held else { continue };
+        additions.push(companion_item(Some(&label), &name, kind));
+    }
+    (!additions.is_empty()).then(|| (spans[from].start, additions))
+}
+
+/// Whether the select list of `query` names an item `name` with `AS`.
+fn selects_as(query: &str, name: &str) -> bool {
+    let (toks, _) = lock_set::tokens_spanned(query);
+    lock_set::find_at_depth(&toks, 1..toks.len(), |i| {
+        lock_set::is_kw(&toks[i], "FROM")
+            || (lock_set::is_kw(&toks[i - 1], "AS")
+                && matches!(&toks[i], Tok::Word { text, quoted } if lock_set::word_text(text, *quoted).eq_ignore_ascii_case(name)))
+    })
+    .is_some_and(|i| !lock_set::is_kw(&toks[i], "FROM"))
+}
+
+/// The companion `name` as an item of a select list. A hidden column is not
+/// one by its name, so it is read as a value and named as it was.
+pub(crate) fn companion_item(label: Option<&str>, name: &str, kind: Kind) -> String {
+    let quoted = |name: &str| format!("\"{}\"", name.replace('"', "\"\""));
+    let of = label.map(|l| format!("{}.", quoted(l))).unwrap_or_default();
+    let sql_type = match kind {
+        Kind::Terms { .. } => "bytea",
+        Kind::Vector(_) => "vector",
+    };
+    format!("CAST({of}{} AS {sql_type}) AS {}", quoted(name), quoted(name))
+}
+
+/// The functions a rewritten statement calls, each with its options first.
+const CALLS: [&str; 4] = [super::MATCH_FUNCTION, super::SCORE_FUNCTION, super::HIGHLIGHT_FUNCTION, super::SNIPPET_FUNCTION];
+
+/// Whether the token `at` is the options of one of [`CALLS`].
+fn is_options(toks: &[Tok<'_>], at: usize) -> bool {
+    at >= 2 && toks[at] == Tok::Other && toks[at - 1] == Tok::Punct('(') && CALLS.iter().any(|f| lock_set::is_kw(&toks[at - 2], f))
+}
+
+/// The options of every search call of `sql` (tokens `toks`) written so that
+/// the scores leave the figures of the whole table out
+/// (`Options::measured`): where each stands, and what is to stand there.
+pub(crate) fn unmeasured(sql: &str, toks: &[Tok<'_>], spans: &[std::ops::Range<usize>]) -> Vec<(std::ops::Range<usize>, String)> {
+    let mut out = Vec::new();
+    for at in (0..toks.len()).filter(|&at| is_options(toks, at)) {
+        let Some(mut options) = unquoted_literal(&sql[spans[at].clone()]).and_then(|o| Options::decode(&o)) else { continue };
+        if options.measured {
+            options.measured = false;
+            out.push((spans[at].clone(), crate::core::value_codec::quote_sql(&options.encode())));
+        }
+    }
+    out
+}
+
+/// `sql`, a rewritten statement that searches the partitioned table
+/// `parent`, with each search's lexicons those of `partitions`: the parent
+/// holds no row, so its own have no word, and a search asked with them
+/// corrected no typing error and completed no word. A column whose lexicons
+/// are not the parent's own is another table's, joined to it, and keeps them.
+pub(crate) fn with_lexicons_of(database: &Database, sql: &str, parent: &str, partitions: &[&str]) -> Option<String> {
+    if !sql.contains(super::MATCH_FUNCTION) && !sql.contains(super::SCORE_FUNCTION) {
+        return None;
+    }
+    let decls = {
+        let view = database.schema_view(parent)?;
+        let schema = view.schema();
+        super::declared(&schema.fields, &schema.generated)
+    };
+    if decls.is_empty() {
+        return None;
+    }
+    let (toks, spans) = lock_set::tokens_spanned(sql);
+    // Each options literal of a search of the parent, as it was and as it is.
+    let mut renamed: Vec<(String, String)> = Vec::new();
+    for at in 0..toks.len() {
+        if !(lock_set::is_kw(&toks[at], super::MATCH_FUNCTION) || lock_set::is_kw(&toks[at], super::SCORE_FUNCTION)) || toks.get(at + 1) != Some(&Tok::Punct('(')) {
+            continue;
+        }
+        let Some((args, _)) = arguments(&toks, at + 1) else { continue };
+        let Some(first) = args.first() else { continue };
+        let was = text_between(sql, &spans, first);
+        if renamed.iter().any(|(w, _)| w == was) {
+            continue;
+        }
+        let Some(mut options) = unquoted_literal(was).and_then(|o| Options::decode(&o)) else { continue };
+        let mut i = 2;
+        for column in &mut options.columns {
+            let name = args.get(i).and_then(|arg| match &toks[arg.end - 1] {
+                Tok::Word { text, quoted } => Some(lock_set::word_text(text, *quoted)),
+                _ => None,
+            });
+            if let Some(decl) = name.and_then(|name| decls.iter().find(|d| d.column.eq_ignore_ascii_case(&name)))
+                && (column.lexicons.is_empty() || resolve(database, &[parent.to_string()], &decl.column).is_some_and(|(_, own)| own == column.lexicons))
+            {
+                column.lexicons = partitions
+                    .iter()
+                    .filter_map(|p| resolve(database, &[p.to_string()], &decl.column))
+                    .flat_map(|(_, ids)| ids)
+                    .collect();
+            }
+            i += if column.semantic { 3 } else { 2 };
+        }
+        let is = crate::core::value_codec::quote_sql(&options.encode());
+        if is != was {
+            renamed.push((was.to_string(), is));
+        }
+    }
+    if renamed.is_empty() {
+        return None;
+    }
+    // By token, so a text the statement searches for is never taken for one.
+    let mut out = sql.to_string();
+    for at in (0..toks.len()).rev() {
+        if is_options(&toks, at)
+            && let Some((_, is)) = renamed.iter().find(|(was, _)| *was == sql[spans[at].clone()])
+        {
+            out.replace_range(spans[at].clone(), is);
+        }
+    }
+    Some(out)
 }
 
 /// A line of a plan with each search call as it is written: the engine's
@@ -1141,12 +1837,220 @@ mod tests {
         assert!(alter_statements("ALTER TABLE p ADD COLUMN n int", &none).is_none());
     }
 
+    const CALL: &str = "(__rdb_search_match('k|1|1|1|0.5|100|s:-:7', 'a OR b', body, __sts_body) = TRUE)";
+
+    /// The search is a condition every row meets only where nothing but
+    /// `AND` is between it and the clause.
     #[test]
-    fn or_and_not_are_seen_at_any_depth_outside_literals() {
-        assert!(!has_or_or_not("a = 1 AND f('x OR y', 'NOT') = 1 AND border = 2 AND \"or\" = 3"));
-        assert!(has_or_or_not("a = 1 AND (b = 2 or c = 3)"));
-        assert!(has_or_or_not("a IS NOT NULL"));
-        assert!(has_or_or_not("NOT(a = 1)"));
-        assert!(!has_or_or_not("note = 'it''s OR not' AND x = 1"));
+    fn a_search_is_seen_among_the_conditions() {
+        let with = |clause: &str| search_condition(&clause.replace("@s", CALL));
+        assert_eq!(with("@s"), Some(true));
+        assert_eq!(with("((@s))"), Some(true));
+        assert_eq!(with("@s AND x = 1"), Some(false));
+        assert_eq!(with("(x = 1 or y = 2) AND (z = 3 AND @s)"), Some(false));
+        assert_eq!(with("x BETWEEN 1 AND 2 AND @s"), Some(false));
+        assert_eq!(with("CASE WHEN x = 1 AND y = 2 THEN true END AND @s"), Some(false));
+        assert_eq!(with("@s or x = 1"), None);
+        assert_eq!(with("x = 1 AND (@s or y = 2)"), None);
+        assert_eq!(with("NOT @s"), None);
+        assert_eq!(with("NOT (x = 1 AND @s)"), None);
+        assert_eq!(with("CASE WHEN @s THEN x = 1 ELSE true END"), None);
+        assert_eq!(with("x = 1"), None);
+        assert_eq!(search_condition(""), None);
+    }
+
+    /// The executor's clause holds the search lifted for the evaluator, and
+    /// asks the same of it.
+    #[test]
+    fn a_search_is_seen_in_the_executors_clause() {
+        use crate::core::tokenizer::predicate_rewrite::{LIFTED_OPEN, rewrite_scan_where};
+        let schema: smallvec::SmallVec<[crate::core::row::schema::SchemaField; 20]> = table().fields.into_iter().collect();
+        let held = |clause: &str| {
+            let out = rewrite_scan_where(&clause.replace("@s", CALL), &schema).unwrap();
+            assert_eq!(out.as_bytes().contains(&LIFTED_OPEN), clause.contains("@s"), "{out:?}");
+            search_condition(&out)
+        };
+        assert_eq!(held("@s"), Some(true));
+        assert_eq!(held("@s AND tenant_id = 1"), Some(false));
+        assert_eq!(held("tenant_id = 2 AND @s"), Some(false));
+        assert_eq!(held("@s AND tenant_id % 61 = 5"), Some(false));
+        assert_eq!(held("(@s OR tenant_id = 1)"), None);
+        assert_eq!(held("NOT @s"), None);
+        assert_eq!(held("tenant_id = 1"), None);
+        // The guard of the one column it reads is no condition; another's is.
+        let with = |clause: &str| search_condition(&clause.replace("@s", CALL));
+        assert_eq!(with("(__null_body = 0 AND @s)"), Some(true));
+        assert_eq!(with("(__null_body = 0 AND @s) AND tenant_id = 0"), Some(false));
+        assert_eq!(with("__null_tags = 0 AND @s"), Some(false));
+        assert_eq!(with("__null_body = 1 AND @s"), Some(false));
+    }
+
+    fn table() -> crate::core::row::schema::TableSchema {
+        use crate::core::db_type::DbType;
+        use crate::core::row::schema::{SchemaField, TableSchema};
+        let mut schema = TableSchema::new("docs".to_string(), false);
+        for (i, (name, ty)) in [
+            ("id", DbType::STRING),
+            ("tenant_id", DbType::I32),
+            ("body", DbType::STRING),
+            ("tags", DbType::ARRAY),
+            ("__sts_body", DbType::BYTEA),
+            ("__svi_body", DbType::VECTOR),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let size = ty.get_size();
+            schema.fields.push(SchemaField::new(name.to_string(), ty, size, 0, i as u64, false));
+        }
+        for (column, kind) in [("__sts_body", Kind::Terms { simple: true }), ("__svi_body", Kind::Vector(Embed::Now))] {
+            schema.generated.push(crate::core::rql::generated::GeneratedColumn {
+                column: column.to_string(),
+                expression: super::super::companion_expression("body", kind),
+                written: None,
+                is_deleted: false,
+            });
+        }
+        schema
+    }
+
+    fn held(clause: &str, label: &str, alone: bool) -> HeldConditions {
+        let (toks, spans) = lock_set::tokens_spanned(clause);
+        held_conditions(clause, &toks, &spans, 0..toks.len(), label, alone, &table())
+    }
+
+    /// Only the call the rewrite writes, over this table's own columns, is
+    /// asked of a row ahead of its policy.
+    #[test]
+    fn a_search_is_held_only_as_it_is_written() {
+        let own = held(CALL, "docs", true);
+        assert_eq!(
+            own.search.as_deref(),
+            Some("(__rdb_search_match('K|1|1|1|0.5|0|s:-:7', 'a OR b', docs.body, docs.__sts_body) = TRUE)")
+        );
+        assert!(own.plain);
+        assert!(held(CALL, "docs", false).search.is_none(), "a bare name beside another relation");
+        let d = "__rdb_search_match('s|1|1|1|0.5|100|s:s:7', 'x', d.body, d.__sts_body, d.__svi_body) = TRUE";
+        assert!(held(d, "d", false).search.is_some());
+        assert!(held(d, "docs", false).search.is_none(), "another relation's");
+        for other in [
+            // An option string that is none, a text that is computed, a
+            // column in a companion's place, one argument more, the parts
+            // of another call.
+            "__rdb_search_match('!no', 'x', body, __sts_body) = TRUE",
+            "__rdb_search_match('k|1|1|1|0.5|100|s:-:7', f(id), body, __sts_body) = TRUE",
+            "__rdb_search_match('k|1|1|1|0.5|100|s:-:7', $1, body, __sts_body) = TRUE",
+            "__rdb_search_match('k|1|1|1|0.5|100|s:-:7', 'x', id, __sts_body) = TRUE",
+            "__rdb_search_match('k|1|1|1|0.5|100|s:-:7', 'x', body, id) = TRUE",
+            "__rdb_search_match('k|1|1|1|0.5|100|s:-:7', 'x', body, __sts_body, 1/tenant_id) = TRUE",
+            "__rdb_search_match('s|1|1|1|0.5|100|s:s:7', 'x', body, __sts_body, tags) = TRUE",
+            "__rdb_search_match('k|1|1|1|0.5|100|s:-:7', 'x', body, __sts_body) = f(id)",
+        ] {
+            let found = held(other, "docs", true);
+            assert!(found.search.is_none() && !found.plain, "{other}");
+        }
+    }
+
+    #[test]
+    fn every_call_of_a_statement_is_unmeasured() {
+        let sql = "SELECT __rdb_search_score('k|1|1|1|0.5|100|s:-:7', 'k|1', body, __sts_body), 'k|1|1|1|0.5|100|s:-:7' FROM docs WHERE \
+                   __rdb_search_match('k|1|1|1|0.5|100|s:-:7', 'k|1', body, __sts_body) = TRUE";
+        let (toks, spans) = lock_set::tokens_spanned(sql);
+        let edits = unmeasured(sql, &toks, &spans);
+        assert_eq!(edits.len(), 2);
+        assert!(edits.iter().all(|(span, is)| sql[span.clone()] == *"'k|1|1|1|0.5|100|s:-:7'" && is == "'K|1|1|1|0.5|100|s:-:7'"), "{edits:?}");
+    }
+
+    #[test]
+    fn plain_conditions_call_nothing() {
+        let plain = |clause: &str| held(&format!("{CALL} AND {clause}"), "docs", true).plain;
+        for clause in [
+            "tenant_id = 2",
+            "docs.tenant_id <> -2",
+            "2 <= tenant_id",
+            "(id = 'a' OR NOT id = 'b')",
+            "id IN ('a', 'b') AND tenant_id NOT IN (1, 2)",
+            "tenant_id BETWEEN 1 AND 3 AND id IS NOT NULL",
+            "\"tenant_id\" = 1.5",
+        ] {
+            assert!(plain(clause), "{clause}");
+        }
+        for clause in [
+            "1/(tenant_id-1) > 0",
+            "leak(id)",
+            "leak(id) = 1",
+            "id::int = 1",
+            "id = 'a'::text",
+            "id LIKE 'a%'",
+            "id ~ 'a'",
+            "tenant_id = $1",
+            "tenant_id = (SELECT 1)",
+            "tenant_id IN (SELECT 1)",
+            "tenant_id = id",
+            "tags = '{a}'",
+            "body @@ 'x'",
+            "other.tenant_id = 1",
+            "nosuch = 1",
+            "__sts_body IS NULL",
+            "tenant_id = 1 + 1",
+            "tenant_id",
+            "(tenant_id = 1 OR leak(id))",
+            "id = E'a'",
+        ] {
+            assert!(!plain(clause), "{clause}");
+        }
+    }
+
+    /// Mutation: the `FROM` list, the set operations or the rest of the
+    /// `WHERE` not looked at.
+    #[test]
+    fn a_search_is_alone_only_over_one_table() {
+        let alone = |sql: &str| {
+            let (toks, _) = lock_set::tokens_spanned(sql);
+            let at = toks.iter().position(|t| lock_set::is_kw(t, "search")).unwrap();
+            is_only_condition(&toks, &(at..lock_set::past_parens(&toks, at + 1)))
+        };
+        for sql in [
+            "SELECT id, a IS DISTINCT FROM b, c FROM t WHERE search(body, 'x')",
+            "SELECT count(*) FROM t AS d WHERE ((search(d.body, 'x', mode => 'semantic')));",
+            "SELECT id FROM t WHERE search(body, 'x') ORDER BY search_score() DESC, id LIMIT 5 OFFSET 2",
+            "SELECT g, count(*) FROM t WHERE (search(body, 'x')) GROUP BY g",
+            "SELECT id FROM t WHERE search(body, 'x') FOR UPDATE",
+            "UPDATE t SET a = 1, b = 2 WHERE search(body, 'x') RETURNING id",
+            "DELETE FROM t WHERE search(body, 'x')",
+        ] {
+            assert!(alone(sql), "{sql}");
+        }
+        for sql in [
+            "SELECT id FROM t JOIN (SELECT 2 AS n) x ON x.n = t.n WHERE search(body, 'x')",
+            "SELECT id FROM (SELECT 2 AS n) x JOIN t ON x.n = t.n AND search(body, 'x')",
+            "SELECT id FROM t NATURAL JOIN (VALUES (2)) x(n) WHERE search(body, 'x')",
+            "SELECT id FROM t, generate_series(2, 2) g WHERE search(body, 'x')",
+            "SELECT id FROM (SELECT * FROM t) q WHERE search(body, 'x')",
+            "SELECT id FROM t WHERE search(body, 'x') AND n = 2",
+            "SELECT id FROM t WHERE n = 2 OR search(body, 'x')",
+            "SELECT id FROM t WHERE NOT search(body, 'x')",
+            "SELECT id FROM t WHERE search(body, 'x') INTERSECT SELECT 2",
+            "SELECT n FROM t WHERE search(body, 'x') GROUP BY n HAVING n = 2",
+            "SELECT q.id FROM (SELECT * FROM t WHERE search(body, 'x')) q WHERE q.n = 2",
+            "WITH q AS (SELECT * FROM t WHERE search(body, 'x')) SELECT id FROM q WHERE n = 2",
+            "SELECT 2 WHERE 2 IN (SELECT n FROM t WHERE search(body, 'x'))",
+            "UPDATE t SET a = 1 FROM (SELECT 2 AS n) x WHERE search(body, 'x')",
+            "DELETE FROM t USING (SELECT 2 AS n) x WHERE search(body, 'x')",
+            "SELECT search(body, 'x') FROM t",
+        ] {
+            assert!(!alone(sql), "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_derived_table_names_what_it_gives() {
+        assert!(selects_as("SELECT id, CAST(a AS bytea) AS \"__sts_body\" FROM t", "__sts_body"));
+        assert!(!selects_as("SELECT id FROM (SELECT 1 AS __sts_body) AS __sts_body", "__sts_body"));
+        assert_eq!(
+            companion_item(Some("d"), "__svi_body", Kind::Vector(Embed::Now)),
+            "CAST(\"d\".\"__svi_body\" AS vector) AS \"__svi_body\""
+        );
+        assert_eq!(named_companions("SELECT f(__sts_a, 'x __sts_b'), \"__svi_c\" FROM t", " WHERE __sts_a = 1"), vec!["__sts_a".to_string(), "__svi_c".to_string()]);
     }
 }

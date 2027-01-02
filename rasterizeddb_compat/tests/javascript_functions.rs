@@ -24,6 +24,22 @@ async fn error(c: &tokio_postgres::Client, sql: &str) -> (String, String) {
     (db.code().code().to_string(), db.message().to_string())
 }
 
+/// This test binary as a worker: what the server inside it starts, as there
+/// is no server executable here.
+#[test]
+fn js_worker_process() {
+    rasterizeddb_core::core::js::worker_of_a_test();
+}
+
+/// A server whose JavaScript workers are this binary ([`js_worker_process`]).
+async fn started() -> TestServer {
+    rasterizeddb_core::core::js::use_program(
+        std::env::current_exe().expect("this test binary"),
+        ["js_worker_process", "--exact", "--nocapture", "--test-threads=1"].map(Into::into).to_vec(),
+    );
+    TestServer::start().await.expect("server")
+}
+
 async fn client(server: &TestServer) -> tokio_postgres::Client {
     let (c, conn) = tokio_postgres::connect(&server.url(), tokio_postgres::NoTls).await.expect("connect");
     tokio::spawn(conn);
@@ -36,7 +52,7 @@ static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(())
 #[tokio::test(flavor = "multi_thread")]
 async fn javascript_functions_run_over_rows() {
     let _turn = ONE_AT_A_TIME.lock().await;
-    let server = TestServer::start().await.expect("server");
+    let server = started().await;
     let c = client(&server).await;
 
     // A preview: off until asked for.
@@ -182,8 +198,7 @@ async fn javascript_functions_run_over_rows() {
     assert_eq!(rows(&c, "SELECT id, v FROM st ORDER BY id").await, ["1|q", "2|it's"]);
     let (_, message) = error(&c, "SELECT * FROM notarray()").await;
     assert!(message.contains("must return an array"), "{message}");
-    let (code, _) = error(&c, "SELECT nums(2)").await;
-    assert_eq!(code, "0A000");
+    assert_eq!(rows(&c, "SELECT nums(2)").await, ["1", "2"]);
 
     // Procedures.
     c.batch_execute("CREATE PROCEDURE jp(a int) LANGUAGE javascript AS 'if (a < 0) throw new Error(\"negative\")'")
@@ -498,7 +513,7 @@ $$;
 #[tokio::test(flavor = "multi_thread")]
 async fn the_article_examples_answer_as_printed() {
     let _turn = ONE_AT_A_TIME.lock().await;
-    let server = TestServer::start().await.expect("server");
+    let server = started().await;
     let c = client(&server).await;
     c.batch_execute("SET CONFIG js.enabled = on").await.expect("enable");
     c.batch_execute(ARTICLE_SETUP).await.unwrap_or_else(|e| panic!("setup: {:?}", e.as_db_error().map(|d| d.message().to_string())));
@@ -581,4 +596,234 @@ async fn the_article_examples_answer_as_printed() {
         assert_eq!(code, "38000", "{sql}: {message}");
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
+}
+
+/// A JavaScript trigger writes back what its body changed and nothing else,
+/// and sees what a column defaults to.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_javascript_trigger_changes_what_it_names() {
+    let _turn = ONE_AT_A_TIME.lock().await;
+    let server = started().await;
+    let c = client(&server).await;
+    c.batch_execute("SET CONFIG js.enabled = on").await.expect("enable");
+    c.batch_execute(
+        "CREATE TABLE k (id INT PRIMARY KEY, name TEXT, j JSON, b JSONB, m NUMERIC, f FLOAT8, \
+                         total NUMERIC(12,2) GENERATED ALWAYS AS (id * 1.50) STORED); \
+         CREATE FUNCTION upper_name() RETURNS trigger LANGUAGE javascript AS 'NEW.name = NEW.name.toUpperCase()'; \
+         CREATE TRIGGER t BEFORE INSERT OR UPDATE ON k FOR EACH ROW EXECUTE FUNCTION upper_name()",
+    )
+    .await
+    .expect("trigger");
+    for (id, document) in [(1, "null"), (2, "\"5\""), (3, "\"{}\""), (4, "{\"id\": 12345678901234567890}"), (5, "true"), (6, "\"abc\"")] {
+        c.batch_execute(&format!("INSERT INTO k VALUES ({id}, 'a', '{{\"b\":1, \"a\":1.10}}', '{document}', 1.500, 0.1)")).await.expect(document);
+        c.batch_execute(&format!("UPDATE k SET name = 'b' WHERE id = {id}")).await.expect(document);
+        assert_eq!(
+            rows(&c, &format!("SELECT name, j::text, b::text, m, total = id * 1.5 FROM k WHERE id = {id}")).await,
+            [format!("B|{{\"b\":1, \"a\":1.10}}|{document}|1.500|t")]
+        );
+    }
+    // A document the body sets is the JSON it set; a boolean is no number.
+    c.batch_execute(
+        "CREATE TABLE d (id SERIAL PRIMARY KEY, qty INT DEFAULT 5, doc JSONB, bo BOOLEAN, say TEXT); \
+         CREATE FUNCTION fill() RETURNS trigger LANGUAGE javascript AS \
+           $$ NEW.qty += 1; NEW.doc = 'n' + NEW.id; if (NEW.say) NEW.bo = NEW.say === 'one' ? 1 : NEW.say; $$; \
+         CREATE TRIGGER t BEFORE INSERT ON d FOR EACH ROW EXECUTE FUNCTION fill()",
+    )
+    .await
+    .expect("defaults");
+    assert_eq!(rows(&c, "INSERT INTO d DEFAULT VALUES RETURNING id, qty, doc").await, ["1|6|\"n1\""]);
+    assert_eq!(rows(&c, "INSERT INTO d (say) VALUES ('yes') RETURNING id, bo").await, ["2|t"]);
+    let (code, message) = error(&c, "INSERT INTO d (say) VALUES ('one')").await;
+    assert_eq!(code, "42804", "{message}");
+    let (code, message) = error(&c, "INSERT INTO d (say) VALUES ('maybe')").await;
+    assert_eq!(code, "22P02", "{message}");
+}
+
+/// What JavaScript cannot hold, and what a type reads otherwise, crosses
+/// whole; and a worker's end is one statement's error.
+#[tokio::test(flavor = "multi_thread")]
+async fn values_cross_whole_and_a_crash_is_one_statement() {
+    let _turn = ONE_AT_A_TIME.lock().await;
+    let server = started().await;
+    let c = client(&server).await;
+    c.batch_execute("SET CONFIG js.enabled = on").await.expect("enable");
+    c.batch_execute(
+        "CREATE FUNCTION show_time(a time) RETURNS text LANGUAGE javascript AS 'return a'; \
+         CREATE FUNCTION show_inet(a inet) RETURNS text LANGUAGE javascript AS 'return a'; \
+         CREATE FUNCTION millis(a timestamptz) RETURNS double precision LANGUAGE javascript AS 'return new Date(a).getTime()'; \
+         CREATE FUNCTION p70() RETURNS double precision LANGUAGE javascript AS 'return 2n ** 70n'; \
+         CREATE FUNCTION ints() RETURNS int[] LANGUAGE javascript AS 'return [1, null, 3]'; \
+         CREATE FUNCTION empty_list() RETURNS int[] LANGUAGE javascript AS 'return []'; \
+         CREATE FUNCTION bytes() RETURNS bytea LANGUAGE javascript AS 'return new Uint8Array([1, 2, 255])'; \
+         CREATE FUNCTION floats() RETURNS SETOF double precision LANGUAGE javascript AS 'return [NaN, Infinity, 1]'; \
+         CREATE FUNCTION bigs() RETURNS SETOF bigint LANGUAGE javascript AS 'return [2 ** 60, 9007199254740993n]'; \
+         CREATE FUNCTION cols() RETURNS TABLE(orderid int, doc jsonb) LANGUAGE javascript AS 'return [{orderId: 3, doc: null}]'; \
+         CREATE FUNCTION nul() RETURNS text LANGUAGE javascript AS $$ return 'a\\u0000b' $$; \
+         CREATE FUNCTION spaced(\"my arg\" text) RETURNS text LANGUAGE javascript AS 'return $1'; \
+         CREATE FUNCTION forever() RETURNS int LANGUAGE javascript AS 'return new Array(4294967295).indexOf(1)'",
+    )
+    .await
+    .expect("functions");
+    for (sql, expected) in [
+        ("SELECT show_time('12:34:56'), show_inet('10.0.0.1/8')", &["12:34:56|10.0.0.1/8"][..]),
+        ("SELECT millis('2024-02-29 10:34:56+00') = 1709202896000", &["t"]),
+        ("SELECT p70() = 1180591620717411303424", &["t"]),
+        ("SELECT ints(), empty_list(), bytes()", &["{1,NULL,3}|{}|\\x0102ff"]),
+        ("SELECT * FROM floats()", &["NaN", "Infinity", "1"]),
+        ("SELECT * FROM bigs()", &["1152921504606846976", "9007199254740993"]),
+        ("SELECT orderid, doc IS NULL FROM cols()", &["3|t"]),
+        ("SELECT spaced('x')", &["x"]),
+    ] {
+        assert_eq!(rows(&c, sql).await, expected, "{sql}");
+    }
+    let (code, message) = error(&c, "SELECT nul()").await;
+    assert_eq!(code, "38000", "{message}");
+
+    // A trigger's row: a column the body never touched keeps its own value,
+    // digits JavaScript has no number for included.
+    c.batch_execute(
+        "CREATE TABLE kept (id INT PRIMARY KEY, at TIMESTAMP, n NUMERIC(30,10), v TEXT, big BIGINT); \
+         CREATE FUNCTION touch() RETURNS trigger LANGUAGE javascript AS 'NEW.v = NEW.v + \"!\"; NEW.big = 2 ** 60; return NEW'; \
+         CREATE TRIGGER kept_touch BEFORE INSERT ON kept FOR EACH ROW EXECUTE FUNCTION touch(); \
+         INSERT INTO kept VALUES (1, '2024-01-01 00:00:00.123456', 12345678901234567890.0123456789, 'a', 1)",
+    )
+    .await
+    .expect("trigger");
+    assert_eq!(
+        rows(&c, "SELECT at, n, v, big FROM kept").await,
+        ["2024-01-01 00:00:00.123456|12345678901234567890.0123456789|a!|1152921504606846976"]
+    );
+
+    // Native code that asks nobody is ended, on time and with its statement.
+    c.batch_execute("SET CONFIG js.timeout_ms = 200").await.expect("timeout");
+    let started = std::time::Instant::now();
+    let (code, message) = error(&c, "SELECT forever()").await;
+    assert_eq!(code, "38000", "{message}");
+    assert!(started.elapsed() < std::time::Duration::from_secs(5), "{:?}", started.elapsed());
+    assert_eq!(rows(&c, "SELECT spaced('after')").await, ["after"]);
+    c.batch_execute("SET CONFIG js.timeout_ms = 0; SET statement_timeout = 200").await.expect("timeouts");
+    let started = std::time::Instant::now();
+    let (code, message) = error(&c, "SELECT forever()").await;
+    assert_eq!(code, "57014", "{message}");
+    assert!(started.elapsed() < std::time::Duration::from_secs(5), "{:?}", started.elapsed());
+    c.batch_execute("SET statement_timeout = 0; SET CONFIG js.timeout_ms = 5000").await.expect("timeouts back");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn declared_types_and_names_are_the_users() {
+    let _turn = ONE_AT_A_TIME.lock().await;
+    let server = started().await;
+    let c = client(&server).await;
+    c.batch_execute("SET CONFIG js.enabled = on").await.expect("enable");
+    c.batch_execute("CREATE TYPE mood AS ENUM ('sad', 'ok')").await.expect("enum");
+    c.batch_execute("CREATE DOMAIN posint AS int CHECK (VALUE > 0)").await.expect("domain");
+    c.batch_execute(
+        r#"CREATE FUNCTION orders() RETURNS TABLE("OrderId" int, "My Col" text, plain int) LANGUAGE javascript AS
+           $$ return [{OrderId: 1, 'My Col': 'a', plain: 3}] $$"#,
+    )
+    .await
+    .expect("quoted columns");
+    assert_eq!(rows(&c, r#"SELECT "OrderId", "My Col", plain FROM orders()"#).await, ["1|a|3"]);
+
+    // An enum type and a domain, as a parameter and as the result.
+    c.batch_execute("CREATE FUNCTION same_mood(m mood) RETURNS mood LANGUAGE javascript AS 'return m'").await.expect("f");
+    c.batch_execute("CREATE FUNCTION any_mood(m text) RETURNS mood LANGUAGE javascript AS 'return m'").await.expect("f");
+    assert_eq!(rows(&c, "SELECT same_mood('ok'), same_mood(NULL), any_mood('sad')").await, ["ok|NULL|sad"]);
+    let refused = ("22P02".to_string(), "invalid input value for enum mood: \"nope\"".to_string());
+    assert_eq!(error(&c, "SELECT same_mood('nope')").await, refused);
+    assert_eq!(error(&c, "SELECT any_mood('nope')").await, refused);
+    c.batch_execute("CREATE FUNCTION less(n posint) RETURNS posint IMMUTABLE LANGUAGE javascript AS 'return n - 1'").await.expect("f");
+    assert_eq!(rows(&c, "SELECT less(5)").await, ["4"]);
+    for call in ["SELECT less(1)", "SELECT less(0)"] {
+        let (code, message) = error(&c, call).await;
+        assert_eq!((code.as_str(), message.contains("posint_check")), ("23514", true), "{call}: {message}");
+    }
+    c.batch_execute("CREATE FUNCTION less_v(n posint) RETURNS posint LANGUAGE javascript AS 'return n - 1'").await.expect("f");
+    assert_eq!(error(&c, "SELECT less_v(5)").await.0, "0A000");
+    c.batch_execute("CREATE FUNCTION sql_mood(m mood) RETURNS mood LANGUAGE sql AS 'SELECT m'").await.expect("f");
+    assert_eq!(rows(&c, "SELECT sql_mood('ok')").await, ["ok"]);
+    assert_eq!(error(&c, "SELECT sql_mood('nope')").await.0, "22P02");
+
+    // One value in a FROM list keeps what its type keeps.
+    c.batch_execute("CREATE FUNCTION price() RETURNS numeric LANGUAGE javascript AS $$ return '1.500' $$").await.expect("f");
+    c.batch_execute("CREATE FUNCTION long() RETURNS numeric LANGUAGE javascript AS $$ return '12345678901234567890.5' $$").await.expect("f");
+    c.batch_execute("CREATE FUNCTION nan() RETURNS float8 LANGUAGE javascript AS 'return NaN'").await.expect("f");
+    assert_eq!(rows(&c, "SELECT * FROM price()").await, ["1.500"]);
+    assert_eq!(rows(&c, "SELECT x.price FROM price() AS x(price)").await, ["1.500"]);
+    assert_eq!(rows(&c, "SELECT * FROM long()").await, ["12345678901234567890.5"]);
+    assert_eq!(rows(&c, "SELECT * FROM nan()").await, ["NaN"]);
+
+    // Rows of a table: an array column is read as one.
+    c.batch_execute("CREATE TABLE tagged (id int PRIMARY KEY, tags text[], at timestamptz)").await.expect("table");
+    c.batch_execute(
+        "CREATE FUNCTION some_tagged() RETURNS SETOF tagged LANGUAGE javascript AS \
+         $$ return [{id: 1, tags: ['a b', 'c'], at: new Date(0)}] $$",
+    )
+    .await
+    .expect("f");
+    assert_eq!(rows(&c, "SELECT * FROM some_tagged()").await, ["1|{\"a b\",c}|1970-01-01 00:00:00+00"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_takes_named_arguments() {
+    let _turn = ONE_AT_A_TIME.lock().await;
+    let server = started().await;
+    let c = client(&server).await;
+    c.batch_execute("CREATE TABLE said (a int, b text)").await.expect("table");
+    c.batch_execute("CREATE PROCEDURE say(a int, b text) LANGUAGE sql AS 'INSERT INTO said VALUES (a, b)'").await.expect("procedure");
+    for call in ["CALL say(1, 'p')", "CALL say(b => 'n', a => 2)", "CALL say(3, b := 'c')"] {
+        c.batch_execute(call).await.unwrap_or_else(|e| panic!("{call}: {e}"));
+    }
+    assert_eq!(rows(&c, "SELECT a, b FROM said ORDER BY a").await, ["1|p", "2|n", "3|c"]);
+    for (call, code, message) in [
+        ("CALL say(a => 1, 'x')", "42601", "positional argument cannot follow named argument"),
+        ("CALL say(a => 1, a => 2)", "42601", "argument name \"a\" used more than once"),
+        ("CALL say(1, c => 'x')", "42883", "procedure say(integer, c => unknown) does not exist"),
+        ("CALL say(1)", "42883", "procedure say(integer) does not exist"),
+    ] {
+        assert_eq!(error(&c, call).await, (code.to_string(), message.to_string()), "{call}");
+    }
+}
+
+/// PostgreSQL 18's answers.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_value_beside_text_is_its_text() {
+    let server = TestServer::start().await.expect("server");
+    let c = client(&server).await;
+    for (sql, answer) in [
+        ("SELECT 'x' || time '10:20:30'", "x10:20:30"),
+        ("SELECT 'x' || interval '1 day 02:00'", "x1 day 02:00:00"),
+        ("SELECT 'x' || inet '10.0.0.1'", "x10.0.0.1/32"),
+        ("SELECT 'x' || inet '10.0.0.0/8'", "x10.0.0.0/8"),
+        ("SELECT concat('x', inet '10.0.0.1')", "x10.0.0.1"),
+        ("SELECT 'x' || macaddr '08:00:2b:01:02:03'", "x08:00:2b:01:02:03"),
+        ("SELECT 'x' || point '(1,2)'", "x(1,2)"),
+        ("SELECT concat('x', int4range '[1,5)')", "x[1,5)"),
+    ] {
+        assert_eq!(rows(&c, sql).await, [answer], "{sql}");
+    }
+}
+
+/// A trigger function reads an instant as one, and what it leaves alone or
+/// takes from `OLD` is the row's own value.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_javascript_trigger_reads_instants_and_keeps_values() {
+    let _turn = ONE_AT_A_TIME.lock().await;
+    let server = started().await;
+    let c = client(&server).await;
+    c.batch_execute("SET CONFIG js.enabled = on").await.expect("enable");
+    c.batch_execute("CREATE TABLE seen (id int PRIMARY KEY, at timestamptz, ms bigint, f float8, n numeric, was numeric)").await.expect("table");
+    c.batch_execute(
+        "CREATE FUNCTION look() RETURNS trigger LANGUAGE javascript AS $$ \
+           NEW.ms = new Date(NEW.at).getTime(); NEW.f = 0 / 0; \
+           if (OLD) NEW.n = OLD.n; \
+           return NEW $$",
+    )
+    .await
+    .expect("function");
+    c.batch_execute("CREATE TRIGGER looks BEFORE INSERT OR UPDATE ON seen FOR EACH ROW EXECUTE FUNCTION look()").await.expect("trigger");
+    c.batch_execute("INSERT INTO seen (id, at, n) VALUES (1, '1970-01-01 00:00:01.000001+00', 1.500)").await.expect("insert");
+    assert_eq!(rows(&c, "SELECT at, ms, f, n FROM seen").await, ["1970-01-01 00:00:01.000001+00|1000|NaN|1.500"]);
+    c.batch_execute("UPDATE seen SET n = 7 WHERE id = 1").await.expect("update");
+    assert_eq!(rows(&c, "SELECT at, n FROM seen").await, ["1970-01-01 00:00:01.000001+00|1.500"]);
 }

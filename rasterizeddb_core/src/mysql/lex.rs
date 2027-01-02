@@ -123,6 +123,7 @@ pub(crate) fn lex(sql: &[u8], mode: Mode) -> Result<Vec<Token>, LexError> {
     let mut i = 0usize;
     let n = sql.len();
     let mut space = false;
+    let mut binary = false;
     let mut params = 0usize;
     // Inside `/*! … */`: its closing `*/` is skipped, not lexed.
     let mut exec_comment = 0usize;
@@ -384,6 +385,7 @@ pub(crate) fn lex(sql: &[u8], mode: Mode) -> Result<Vec<Token>, LexError> {
                     {
                         i = j;
                         space = true;
+                        binary = word.eq_ignore_ascii_case("_binary");
                         continue;
                     }
                 }
@@ -399,7 +401,9 @@ pub(crate) fn lex(sql: &[u8], mode: Mode) -> Result<Vec<Token>, LexError> {
             tok,
             space,
             span: (start, i),
-            national: false,
+            // Here: written `_binary '…'`, the string's bytes rather than
+            // its text (a dump's BIT values).
+            national: std::mem::take(&mut binary),
         });
         space = false;
     }
@@ -644,6 +648,17 @@ mod tests {
             lex(br"'a\n'", raw).unwrap()[0].tok,
             Tok::Str(br"a\n".to_vec())
         );
+    }
+
+    /// As MySQL's own lexer (`sql/sql_lex.cc`) reads them.
+    #[test]
+    fn a_comment_ends_at_a_line_feed_and_has_to_be_closed() {
+        for text in ["1 -- 2\r3", "1 # 2\r3", "1 -- 2\r3\n"] {
+            assert_eq!(toks(text), vec![Tok::Num("1".into())], "{text:?}");
+        }
+        for text in ["1 /* 2", "1 /* 2 *", "1 /*! 2", "1 /*!99999 2"] {
+            assert!(lex(text.as_bytes(), Mode::default()).is_err(), "{text:?}");
+        }
     }
 
     #[test]

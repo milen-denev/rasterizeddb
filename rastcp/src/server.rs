@@ -44,7 +44,9 @@ const DEFAULT_MAX_IN_FLIGHT: usize = 256;
 const ACCEPT_POLL_INTERVAL: Duration = Duration::from_secs(1);
 const DRAIN_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
-fn runtime_connection_budget() -> usize {
+/// How many connections this process has descriptors for, two for each and
+/// some left for the rest of it.
+pub fn connections_the_files_allow() -> usize {
     #[cfg(unix)]
     {
         let mut limit = libc::rlimit {
@@ -62,11 +64,30 @@ fn runtime_connection_budget() -> usize {
             return soft_limit
                 .saturating_sub(RESERVED_SERVER_FDS)
                 .saturating_div(2)
-                .clamp(1, HARD_MAX_CONNECTIONS);
+                .max(1);
         }
     }
 
     DEFAULT_MAX_CONNECTIONS
+}
+
+fn runtime_connection_budget() -> usize {
+    connections_the_files_allow().min(HARD_MAX_CONNECTIONS)
+}
+
+/// Who may begin a connection ([`TcpServerBuilder::admission`]).
+pub trait Admission: Send + Sync {
+    /// Asked at the accept, before anything is read: a place among those
+    /// that have not logged in, or `None` and the connection is closed.
+    fn admit(&self, peer: Peer) -> Option<Box<dyn Admitted>>;
+}
+
+/// A connection's place until its caller has authenticated: dropped then, or
+/// when the connection ends before that.
+pub trait Admitted: Send + Sync {
+    /// Returns when the place is needed for another, which ends the
+    /// connection.
+    fn ended(&self) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send + '_>>;
 }
 
 fn normalize_max_connections_with_budget(
@@ -94,9 +115,25 @@ fn normalize_max_connections(requested_max_connections: Option<usize>) -> usize 
 #[derive(Clone)]
 pub struct ShutdownHandle {
     signal: Arc<StopSignal>,
+    accepting: Arc<StopSignal>,
+    connections: Arc<CacheGuard<std::sync::atomic::AtomicUsize>>,
 }
 
 impl ShutdownHandle {
+    /// Connections open now, those still in their handshake too.
+    pub fn active_connections(&self) -> usize {
+        self.connections.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Stops accepting and leaves every connection as it is: the first half
+    /// of [`Self::shutdown`], for a caller that ends the connections itself
+    /// ([`ConnectionCloser`]). Connections arriving afterwards wait in the
+    /// socket's queue. The `run*` call returns when the last connection has
+    /// ended, or as after a shutdown once that is asked for too.
+    pub fn stop_accepting(&self) {
+        self.accepting.stop();
+    }
+
     /// Asks the server to stop. Idempotent, and safe to call from a signal
     /// handler task while the server is still accepting. It sticks: an accept
     /// loop that starts afterwards stops at once.
@@ -146,6 +183,7 @@ pub struct TcpServerBuilder {
     /// `addr:port`. See [`TcpServerBuilder::with_listener`].
     listener: Option<std::net::TcpListener>,
     reuse_port: bool,
+    admission: Option<Arc<dyn Admission>>,
     /// Listen on this unix socket instead of a TCP address. See
     /// [`TcpServerBuilder::unix`].
     unix_path: Option<PathBuf>,
@@ -184,7 +222,10 @@ pub struct TcpServer {
     shutdown_grace: Duration,
     auth_timeout: Duration,
     authenticator: Option<Arc<dyn ServerAuthenticator>>,
+    admission: Option<Arc<dyn Admission>>,
     stop: Arc<StopSignal>,
+    /// Stops the accept loop alone ([`ShutdownHandle::stop_accepting`]).
+    accepting: Arc<StopSignal>,
     /// SHA-256 of the certificate this server presents, so an operator can pin
     /// it on the other nodes without going and finding the file. `None` for a
     /// unix socket, which presents none.
@@ -224,6 +265,7 @@ impl TcpServerBuilder {
             early_data: false,
             listener: None,
             reuse_port: false,
+            admission: None,
             unix_path: None,
             unix_mode: DEFAULT_UNIX_MODE,
             unix_group: None,
@@ -368,6 +410,14 @@ impl TcpServerBuilder {
 
     pub fn max_connections(mut self, max: usize) -> Self {
         self.max_connections = Some(max);
+        self
+    }
+
+    /// Asks `admission` for each connection until its caller has
+    /// authenticated. It bounds them, so [`Self::max_connections`] is held to
+    /// what the process's descriptors allow and to no other number.
+    pub fn admission(mut self, admission: Arc<dyn Admission>) -> Self {
+        self.admission = Some(admission);
         self
     }
 
@@ -540,7 +590,10 @@ impl TcpServerBuilder {
     pub fn build_sync(self) -> Result<TcpServer, RastcpError> {
         crate::tls::install_default_provider();
         
-        let max_connections = normalize_max_connections(self.max_connections);
+        let max_connections = match self.admission {
+            Some(_) => self.max_connections.unwrap_or(DEFAULT_MAX_CONNECTIONS).clamp(1, connections_the_files_allow()),
+            None => normalize_max_connections(self.max_connections),
+        };
 
         if let Some(requested_max_connections) = self.max_connections {
             if max_connections < requested_max_connections {
@@ -593,7 +646,9 @@ impl TcpServerBuilder {
                 shutdown_grace: self.shutdown_grace,
                 auth_timeout: self.auth_timeout,
                 authenticator: self.authenticator,
+                admission: self.admission,
                 stop: StopSignal::new(),
+            accepting: StopSignal::new(),
                 certificate_fingerprint: None,
             });
         }
@@ -690,7 +745,9 @@ impl TcpServerBuilder {
             shutdown_grace: self.shutdown_grace,
             auth_timeout: self.auth_timeout,
             authenticator: self.authenticator,
+            admission: self.admission,
             stop: StopSignal::new(),
+            accepting: StopSignal::new(),
             certificate_fingerprint,
         })
     }
@@ -720,6 +777,12 @@ impl TcpServerBuilder {
         })?;
 
         let addr = SocketAddr::from((ip_addr, port));
+
+        // The socket the process before this one left for it.
+        #[cfg(unix)]
+        if let Some(listener) = crate::handover::take_tcp(addr) {
+            return Self::adopt(listener);
+        }
 
         // The address's own family: an IPv6 address (a shard's public one,
         // which gateways dial to save an IPv4 address) needs an IPv6 socket.
@@ -756,9 +819,15 @@ impl TcpServerBuilder {
         }
         // Not `_ =`: a bind that failed has to reach the caller, or the server
         // reports itself started while holding no port.
-        socket
-            .bind(&SockAddr::from(addr))
-            .map_err(|e| RastcpError::SocketBindingError(format!("{}: {}", addr, e)))?;
+        if let Err(e) = socket.bind(&SockAddr::from(addr)) {
+            // Held by a socket left for this process on another address of
+            // the port: that one is not wanted, then.
+            #[cfg(unix)]
+            if e.kind() == std::io::ErrorKind::AddrInUse && crate::handover::give_up_port(port) {
+                return Self::bind_socket(&ip_addr.to_string(), port, reuse_port);
+            }
+            return Err(RastcpError::SocketBindingError(format!("{}: {}", addr, e)));
+        }
         socket
             .listen(i32::MAX)
             .map_err(|e| RastcpError::SocketListeningError(e.to_string()))?;
@@ -806,6 +875,8 @@ impl TcpServer {
     pub fn shutdown_handle(&self) -> ShutdownHandle {
         ShutdownHandle {
             signal: self.stop.clone(),
+            accepting: self.accepting.clone(),
+            connections: self.current_connections.clone(),
         }
     }
 
@@ -834,11 +905,12 @@ impl TcpServer {
     /// The accept still carries its own timeout so a loop that is not watching
     /// anything else cannot park forever, and the shutdown branch is `biased`
     /// so a pending stop wins over a connection that arrives in the same tick.
-    async fn next_connection(&self, shutdown: &mut StopListener) -> AcceptStep {
+    async fn next_connection(&self, shutdown: &mut StopListener, accepting: &mut StopListener) -> AcceptStep {
         tokio::select! {
             biased;
 
             _ = shutdown.stopped() => AcceptStep::Shutdown,
+            _ = accepting.stopped() => AcceptStep::Shutdown,
 
             accepted = tokio::time::timeout(ACCEPT_POLL_INTERVAL, self.listener.accept()) => {
                 match accepted {
@@ -922,10 +994,11 @@ impl TcpServer {
         Fut: Future<Output = ()> + Send + 'static,
     {
         let mut shutdown = self.stop.listen();
+        let mut accepting = self.accepting.listen();
         let mut consecutive_max_connections = 0;
 
         loop {
-            if self.is_shutting_down() {
+            if self.is_shutting_down() || self.accepting.is_stopping() {
                 break;
             }
 
@@ -958,7 +1031,7 @@ impl TcpServer {
                 consecutive_max_connections = 0;
             }
 
-            let (stream, addr) = match self.next_connection(&mut shutdown).await {
+            let (stream, addr) = match self.next_connection(&mut shutdown, &mut accepting).await {
                 AcceptStep::Connection(stream, peer) => (stream, peer),
                 AcceptStep::Retry => continue,
                 AcceptStep::Shutdown => break,
@@ -990,6 +1063,9 @@ impl TcpServer {
             });
         }
 
+        while !self.is_shutting_down() && self.active_connections() > 0 {
+            self.sleep_or_shutdown(DRAIN_POLL_INTERVAL, &mut shutdown).await;
+        }
         self.drain_connections().await;
 
         Ok(())
@@ -1019,13 +1095,23 @@ impl TcpServer {
         let inline_handlers = self.inline_handlers;
         let drive_alone = self.drive_alone;
         let authenticator = self.authenticator.clone();
+        let admission = self.admission.clone();
 
         self.accept_loop(move |stream, peer, connection_shutdown| {
             let acceptor = acceptor.clone();
             let open = open.clone();
             let authenticator = authenticator.clone();
+            // `None` inside where nobody is asked.
+            let place = match &admission {
+                Some(admission) => admission.admit(peer).map(Some),
+                None => Some(None),
+            };
 
             async move {
+                let Some(place) = place else {
+                    debug!("No place for a connection from {}", peer);
+                    return;
+                };
                 if let Err(e) = Self::serve_connection(
                     stream,
                     peer,
@@ -1040,6 +1126,7 @@ impl TcpServer {
                     inline_handlers,
                     drive_alone,
                     authenticator,
+                    place,
                     connection_shutdown,
                     open,
                 )
@@ -1236,6 +1323,7 @@ impl TcpServer {
         authenticator: Option<&Arc<dyn ServerAuthenticator>>,
         auth_timeout: Duration,
         peer_addr: Peer,
+        multiplexed: bool,
     ) -> Result<Principal, RastcpError> {
         let Some(authenticator) = authenticator else {
             return Ok(Principal::anonymous());
@@ -1250,8 +1338,9 @@ impl TcpServer {
         let binding = tls_stream.channel_binding()?;
         let certificate = tls_stream.peer_certificate();
 
-        let mut channel =
-            AuthChannel::new(tls_stream, auth_timeout, binding, peer_addr).with_peer_certificate(certificate);
+        let mut channel = AuthChannel::new(tls_stream, auth_timeout, binding, peer_addr)
+            .with_peer_certificate(certificate)
+            .with_multiplexed(multiplexed);
 
         // The whole exchange is bounded, not just each message: a peer that
         // answers every message just inside the per-message timeout could
@@ -1879,6 +1968,8 @@ impl TcpServer {
         inline_handlers: bool,
         drive_alone: bool,
         authenticator: Option<Arc<dyn ServerAuthenticator>>,
+        // Its place among those that have not logged in.
+        place: Option<Box<dyn Admitted>>,
         shutdown: StopListener,
         open: M,
     ) -> Result<(), RastcpError>
@@ -1906,32 +1997,47 @@ impl TcpServer {
         {
             debug!("No keepalive on the connection from {}: {}", peer_addr, e);
         }
-        let Some((mut tls_stream, version)) =
-            Self::open_connection(stream, peer_addr, acceptor, handshake_timeout).await
-        else {
-            return Ok(());
-        };
+        let entering = async {
+            let (mut tls_stream, version) =
+                Self::open_connection(stream, peer_addr, acceptor, handshake_timeout).await?;
 
-        let principal = match Self::authenticate_connection(
-            &mut tls_stream,
-            authenticator.as_ref(),
-            auth_timeout,
-            peer_addr,
-        )
-        .await
-        {
-            Ok(principal) => Arc::new(principal),
-            Err(e) => {
-                // At info, not error: a refused credential is an ordinary
-                // event on a public listener, and logging it loudly is how a
-                // log becomes noise nobody reads.
-                info!("Refused {}: {}", peer_addr, e);
-                // The peer is told by the exchange itself, which has already
-                // written whatever it wants to say; all that is left is to
-                // close cleanly instead of dropping the socket.
-                let _ = tokio::time::timeout(auth_timeout, tls_stream.shutdown()).await;
-                return Ok(());
+            match Self::authenticate_connection(
+                &mut tls_stream,
+                authenticator.as_ref(),
+                auth_timeout,
+                peer_addr,
+                version == Version::Multiplexed,
+            )
+            .await
+            {
+                Ok(principal) => Some((tls_stream, version, Arc::new(principal))),
+                Err(e) => {
+                    // At info, not error: a refused credential is an ordinary
+                    // event on a public listener, and logging it loudly is how a
+                    // log becomes noise nobody reads.
+                    info!("Refused {}: {}", peer_addr, e);
+                    // The peer is told by the exchange itself, which has already
+                    // written whatever it wants to say; all that is left is to
+                    // close cleanly instead of dropping the socket.
+                    let _ = tokio::time::timeout(auth_timeout, tls_stream.shutdown()).await;
+                    None
+                }
             }
+        };
+        let entered = match &place {
+            None => entering.await,
+            Some(place) => tokio::select! {
+                biased;
+                entered = entering => entered,
+                _ = place.ended() => {
+                    debug!("{} had not logged in when its place was needed", peer_addr);
+                    None
+                }
+            },
+        };
+        drop(place);
+        let Some((mut tls_stream, version, principal)) = entered else {
+            return Ok(());
         };
 
         if !principal.is_anonymous() {

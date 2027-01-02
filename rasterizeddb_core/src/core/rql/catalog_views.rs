@@ -21,7 +21,9 @@ use crate::core::database::Database;
 use crate::core::database::relation::Relation;
 use crate::core::db_type::DbType;
 use crate::core::row::schema::SchemaField;
+use crate::core::rql::catalog_model::{Described, UserTypes, V};
 use crate::core::rql::cte::Materialized;
+use crate::pgwire::view_catalogue::{self, Writable};
 use smallvec::SmallVec;
 
 /// The catalogue relations this module can produce.
@@ -62,6 +64,7 @@ const VIEWS: &[&str] = &[
     "pg_rdb_search_columns",
     "pg_rdb_analytics_tables",
     "pg_rdb_analytics_jobs",
+    "pg_rdb_settling_tables",
     "pg_rdb_columnar_partitions",
     "pg_rdb_columnar_columns",
     "pg_am",
@@ -97,9 +100,20 @@ const VIEWS: &[&str] = &[
     "schemata",
 ];
 
+/// Every relation: [`VIEWS`] and those `catalog_model::relations` adds for
+/// management tools.
+fn all_views() -> impl Iterator<Item = &'static str> {
+    VIEWS.iter().copied().chain(crate::core::rql::catalog_model::tool_relations())
+}
+
+/// The catalogue relation with the oid `oid`, which `pg_class` does not list.
+pub(crate) fn relation_of(oid: i64) -> Option<&'static str> {
+    all_views().find(|view| crate::core::rql::catalog_model::regclass_oid(view) == oid && !needs_qualifier(view))
+}
+
 /// The relations built from [`crate::core::rql::catalog_model::Model`].
 fn from_model(view: &str) -> bool {
-    matches!(view, "pg_class" | "pg_index" | "pg_namespace") || crate::core::rql::catalog_model::NEW_VIEWS.contains(&view)
+    matches!(view, "pg_class" | "pg_index" | "pg_namespace") || crate::core::rql::catalog_model::is_new_view(view)
 }
 
 /// The columns each view is built with, in order.
@@ -193,6 +207,18 @@ pub fn columns_of(view: &str) -> Option<&'static [(&'static str, DbType)]> {
             ("domain_schema", STRING),
             ("domain_name", STRING),
             ("dtd_identifier", STRING),
+            ("interval_type", STRING),
+            ("interval_precision", I64),
+            ("scope_catalog", STRING),
+            ("scope_schema", STRING),
+            ("scope_name", STRING),
+            ("maximum_cardinality", I64),
+            ("is_self_referencing", STRING),
+            ("identity_start", STRING),
+            ("identity_increment", STRING),
+            ("identity_maximum", STRING),
+            ("identity_minimum", STRING),
+            ("identity_cycle", STRING),
         ],
         "pg_stat_user_tables" => &[
             ("relid", I64),
@@ -218,6 +244,9 @@ pub fn columns_of(view: &str) -> Option<&'static [(&'static str, DbType)]> {
             ("autovacuum_count", I64),
             ("analyze_count", I64),
             ("autoanalyze_count", I64),
+            ("last_seq_scan", DATETIME),
+            ("last_idx_scan", DATETIME),
+            ("n_tup_newpage_upd", I64),
         ],
         "pg_replication_slots" => &[
             ("slot_name", STRING),
@@ -232,6 +261,10 @@ pub fn columns_of(view: &str) -> Option<&'static [(&'static str, DbType)]> {
             ("catalog_xmin", I64),
             ("restart_lsn", STRING),
             ("confirmed_flush_lsn", STRING),
+            ("wal_status", STRING),
+            ("safe_wal_size", I64),
+            ("two_phase", BOOL),
+            ("conflicting", BOOL),
         ],
         "pg_indexes" => &[
             ("schemaname", STRING),
@@ -256,12 +289,23 @@ pub fn columns_of(view: &str) -> Option<&'static [(&'static str, DbType)]> {
             ("daticurules", STRING),
             ("datacl", DbType::ARRAY),
             ("dattablespace", I64),
+            ("datfrozenxid", I64),
+            ("datminmxid", I64),
+            ("datcollversion", STRING),
         ],
         "tables" => &[
             ("table_catalog", STRING),
             ("table_schema", STRING),
             ("table_name", STRING),
             ("table_type", STRING),
+            ("self_referencing_column_name", STRING),
+            ("reference_generation", STRING),
+            ("user_defined_type_catalog", STRING),
+            ("user_defined_type_schema", STRING),
+            ("user_defined_type_name", STRING),
+            ("is_insertable_into", STRING),
+            ("is_typed", STRING),
+            ("commit_action", STRING),
         ],
         "schemata" => &[
             ("catalog_name", STRING),
@@ -273,8 +317,6 @@ pub fn columns_of(view: &str) -> Option<&'static [(&'static str, DbType)]> {
             ("sql_path", STRING),
         ],
         "pg_inherits" => &[("inhrelid", I64), ("inhparent", I64), ("inhseqno", I64), ("inhdetachpending", BOOL)],
-        // `information_schema.views`: views here are not updatable and take
-        // no check option.
         "views" => &[
             ("table_catalog", STRING),
             ("table_schema", STRING),
@@ -283,6 +325,9 @@ pub fn columns_of(view: &str) -> Option<&'static [(&'static str, DbType)]> {
             ("check_option", STRING),
             ("is_updatable", STRING),
             ("is_insertable_into", STRING),
+            ("is_trigger_updatable", STRING),
+            ("is_trigger_deletable", STRING),
+            ("is_trigger_insertable_into", STRING),
         ],
         "pg_views" => &[("schemaname", STRING), ("viewname", STRING), ("viewowner", STRING), ("definition", STRING)],
         "pg_matviews" => &[
@@ -291,6 +336,8 @@ pub fn columns_of(view: &str) -> Option<&'static [(&'static str, DbType)]> {
             ("matviewowner", STRING),
             ("ispopulated", BOOL),
             ("definition", STRING),
+            ("tablespace", STRING),
+            ("hasindexes", BOOL),
         ],
         "sequences" => &[
             ("sequence_catalog", STRING),
@@ -302,6 +349,9 @@ pub fn columns_of(view: &str) -> Option<&'static [(&'static str, DbType)]> {
             ("maximum_value", STRING),
             ("increment", STRING),
             ("cycle_option", STRING),
+            ("numeric_precision", I64),
+            ("numeric_precision_radix", I64),
+            ("numeric_scale", I64),
         ],
         "pg_sequences" => &[
             ("schemaname", STRING),
@@ -314,6 +364,7 @@ pub fn columns_of(view: &str) -> Option<&'static [(&'static str, DbType)]> {
             ("cycle", BOOL),
             ("cache_size", I64),
             ("last_value", I64),
+            ("sequenceowner", STRING),
         ],
         _ => return None,
     })
@@ -324,7 +375,8 @@ pub fn views_named(sql: &str) -> Vec<&'static str> {
     if !may_name_a_view(sql) {
         return Vec::new();
     }
-    VIEWS.iter().copied().filter(|view| names_relation(sql, view)).collect()
+    let words = words_of(sql);
+    all_views().filter(|view| words.contains(view) && names_relation(sql, view)).collect()
 }
 
 /// The catalogue view a statement reads, if it reads one.
@@ -335,7 +387,28 @@ pub fn view_of_statement(sql: &str) -> Option<&'static str> {
     if !may_name_a_view(sql) {
         return None;
     }
-    VIEWS.iter().copied().find(|view| names_relation(sql, view))
+    let words = words_of(sql);
+    all_views().find(|view| words.contains(view) && names_relation(sql, view))
+}
+
+/// The words of `sql`, lowercased: what a view's name is looked up in before
+/// [`names_relation`] reads the statement for it. There are over a hundred
+/// views, and each of them read the whole text.
+struct Words(std::collections::HashSet<String>);
+
+impl Words {
+    fn contains(&self, word: &str) -> bool {
+        self.0.contains(word)
+    }
+}
+
+fn words_of(sql: &str) -> Words {
+    Words(
+        sql.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .filter(|w| !w.is_empty())
+            .map(str::to_ascii_lowercase)
+            .collect(),
+    )
 }
 
 /// Whether `sql` could name any of [`VIEWS`]: each is `pg_…`, or is matched
@@ -343,13 +416,13 @@ pub fn view_of_statement(sql: &str) -> Option<&'static str> {
 /// ([`needs_qualifier`]), so a statement holding neither `pg_` nor
 /// `information_schema.`, in any case, names none. One pass, where
 /// [`names_relation`] lowercases the whole statement once per view.
-fn may_name_a_view(sql: &str) -> bool {
+pub(crate) fn may_name_a_view(sql: &str) -> bool {
     let b = sql.as_bytes();
     let at = |word: &[u8]| {
         memchr::memchr2_iter(word[0], word[0].to_ascii_uppercase(), b)
             .any(|i| b.len() - i >= word.len() && b[i..i + word.len()].eq_ignore_ascii_case(word))
     };
-    at(b"pg_") || at(b"information_schema.") || at(b"information_schema\"")
+    at(b"pg_") || at(b"__regclass_name") || at(b"__regproc") || at(b"__regcollation_name") || at(b"__regrole_name") || at(b"information_schema.") || at(b"information_schema\"")
 }
 
 /// A schema equivalent to the one the materialised view will have, for
@@ -384,7 +457,7 @@ const SCHEMA: &str = "public";
 /// COLUMNS FROM "rdb_roles"` became `SHOW __cat_columns_… FROM "rdb_roles"`,
 /// which returned one empty column and left every client that asks a table for
 /// its columns believing it had none.
-const QUALIFIED_ONLY: [&str; 14] = [
+const QUALIFIED_ONLY: &[&str] = &[
     "schemata",
     "columns",
     "tables",
@@ -403,7 +476,7 @@ const QUALIFIED_ONLY: [&str; 14] = [
 
 /// Whether `view` may only be matched with its schema in front of it.
 fn needs_qualifier(view: &str) -> bool {
-    QUALIFIED_ONLY.iter().any(|v| v.eq_ignore_ascii_case(view))
+    QUALIFIED_ONLY.iter().copied().chain(crate::core::rql::catalog_model::information_schema_names()).any(|v| v.eq_ignore_ascii_case(view))
 }
 
 /// True when `name` is a catalogue relation, with or without a `pg_catalog.`
@@ -416,9 +489,7 @@ pub fn is_catalog_view(name: &str) -> bool {
         .next()
         .unwrap_or(trimmed)
         .trim_matches('"');
-    VIEWS
-        .iter()
-        .any(|v| v.eq_ignore_ascii_case(bare) && (qualified || !needs_qualifier(v)))
+    all_views().any(|v| v.eq_ignore_ascii_case(bare) && (qualified || !needs_qualifier(v)))
 }
 
 /// Whether a relation written so in a statement is the catalogue's, whatever
@@ -463,31 +534,43 @@ pub async fn materialize(
             .is_ok_and(|p| !p.is_empty());
     let column_lists = without_publication_column_lists(sql);
     let sql = column_lists.as_deref().unwrap_or(sql);
-    let shortcut = empty_answer(sql, publications);
-    let sql = shortcut.as_deref().unwrap_or(sql);
-    let mut wanted: Vec<String> = Vec::new();
-    for view in VIEWS.iter().copied() {
-        if names_relation(sql, view) {
-            wanted.push(view.to_string());
-        }
+    // A name a `regclass` cast could not place, in a text no session read
+    // yet (a view's query); `user_types::rewrite` has the rest.
+    let view_tx = (tx != crate::core::mvcc::transaction::FROZEN_TX).then_some(tx);
+    let named = crate::core::rql::reg_casts::resolve(database, sql, view_tx).await.map_err(|(_, message)| message)?;
+    let sql = named.as_deref().unwrap_or(sql);
+    let words = words_of(sql);
+    // The triggers and the policies likewise, once there are any.
+    let mut filled: Vec<&str> = Vec::new();
+    if publications {
+        filled.push("pg_publication");
     }
-    // The size functions read the model (`catalog_model::relation_bytes`):
-    // a statement calling one on its own (`SELECT pg_table_size('t'::
-    // regclass)`) builds it as `pg_class` would, or it would read whichever
-    // model an earlier statement left, or none.
-    if wanted.is_empty()
-        && ["pg_table_size", "pg_relation_size", "pg_total_relation_size", "pg_indexes_size", "pg_database_size"]
-            .iter()
-            .any(|f| crate::core::sql_scan::contains_ignore_ascii_case(sql, f.as_bytes()))
+    if words.contains("pg_trigger")
+        && Box::pin(crate::core::rql::triggers::load(database, None, view_tx)).await.is_ok_and(|t| !t.is_empty())
     {
-        wanted.push("pg_class".to_string());
+        filled.push("pg_trigger");
     }
-    if wanted.is_empty() {
-        return Ok(None);
+    if words.contains("pg_policy") && Box::pin(crate::core::rql::policies::load(database, None, view_tx)).await.is_ok_and(|p| !p.is_empty()) {
+        filled.push("pg_policy");
+    }
+    let plainer = filled.contains(&"pg_trigger").then(|| psql_details(sql)).flatten();
+    let sql = plainer.as_deref().unwrap_or(sql);
+    let shortcut = empty_answer(sql, &filled);
+    let sql = shortcut.as_deref().unwrap_or(sql);
+    let wanted: Vec<String> =
+        all_views().filter(|view| words.contains(view) && names_relation(sql, view)).map(str::to_string).collect();
+    // The functions that read the catalogue by oid read the model
+    // (`catalog_model::lookup`): a statement calling one on its own
+    // (`SELECT pg_table_size('t'::regclass)`) builds it too, or it would
+    // read whichever model an earlier statement left, or none.
+    let reads_model = READS_MODEL.iter().any(|f| words.contains(f));
+    if wanted.is_empty() && !reads_model {
+        // No relation, but names now looked up.
+        return Ok(named.is_some().then(|| Materialized { rewritten: sql.to_string(), temps: Vec::new() }));
     }
     // `pg_database_size`: every database's files measured here, where the
     // storage layer is, for the function to read (`database_bytes`).
-    if crate::core::sql_scan::contains_ignore_ascii_case(sql, b"pg_database_size") {
+    if words.contains("pg_database_size") || words.contains("pg_tablespace_size") {
         measure_databases(database, catalog).await?;
     }
     crate::owner_probe!(crate::core::mvcc::owner::probe::Site::Catalog, tx, database);
@@ -518,6 +601,9 @@ pub async fn materialize(
     // Left alone the whole statement failed instead, which reads as "the index
     // could not be checked" rather than "there is no such index".
     rewritten = rewrite_reg_casts(&rewritten);
+    if let Some(oids) = crate::core::rql::catalog_model::with_oids(&rewritten) {
+        rewritten = oids;
+    }
 
     // One model for every relation of the statement built from it, and for
     // the functions that read the catalogue by oid while it runs
@@ -525,8 +611,20 @@ pub async fn materialize(
     // Where a catalogue statement's time goes, at debug: the model, then each
     // relation built. Keycloak's install spent ~60 s in these.
     let started = std::time::Instant::now();
-    let model = if wanted.iter().any(|v| from_model(v)) {
-        let model = std::sync::Arc::new(model_for(database, tx).await?);
+    let model = if reads_model || wanted.iter().any(|v| from_model(v)) {
+        let mut model = model_for(database, tx).await?;
+        if words.contains("pg_relation_is_updatable") || words.contains("pg_column_is_updatable") {
+            let view_tx = (tx != crate::core::mvcc::transaction::FROZEN_TX).then_some(tx);
+            let views = crate::core::rql::views::load_listed(database, view_tx).await?;
+            model.writable = Box::pin(Writable::load(database, &views, view_tx)).await?;
+        }
+        // The built-in functions and operators the statement can use.
+        for (view, rows) in [("pg_proc", &mut model.functions_needed), ("pg_operator", &mut model.operators_needed)] {
+            if wanted.iter().any(|v| v == view) {
+                *rows = crate::core::rql::catalog_model::needed(&rewritten, view);
+            }
+        }
+        let model = std::sync::Arc::new(model);
         crate::core::rql::catalog_model::publish(database.id, model.clone());
         Some(model)
     } else {
@@ -534,9 +632,11 @@ pub async fn materialize(
     };
     let model_us = started.elapsed().as_micros();
     let mut built_us: Vec<(&str, u128)> = Vec::new();
+    let system = SystemColumns::named_in(&words);
     for view in &wanted {
         let at = std::time::Instant::now();
-        let result = build(view, database, tx, catalog, model.as_deref()).await;
+        let function_oids = function_columns(view, &rewritten);
+        let result = build(view, database, tx, catalog, model.as_deref(), system, &function_oids).await;
         built_us.push((view.as_str(), at.elapsed().as_micros()));
         match result {
             Ok(temp) => {
@@ -554,6 +654,74 @@ pub async fn materialize(
 
     log::debug!("catalogue built in {} us: model {} us, {:?}", started.elapsed().as_micros(), model_us, built_us);
     Ok(Some(Materialized { rewritten, temps }))
+}
+
+/// The functions that read the statement's model.
+const READS_MODEL: &[&str] = &[
+    "pg_table_size",
+    "pg_relation_size",
+    "pg_total_relation_size",
+    "pg_indexes_size",
+    "pg_database_size",
+    "pg_get_indexdef",
+    "pg_get_constraintdef",
+    "pg_get_triggerdef",
+    "pg_get_functiondef",
+    "pg_get_function_result",
+    "pg_get_function_arguments",
+    "pg_get_function_identity_arguments",
+    "pg_get_partkeydef",
+    "pg_get_userbyid",
+    "acldefault",
+    "pg_relation_is_publishable",
+    "pg_relation_is_updatable",
+    "pg_column_is_updatable",
+    "pg_tablespace_size",
+    "pg_stat_get_live_tuples",
+    // What `relation::regclass` over `pg_locks` is written as.
+    "__regclass_name",
+    // `oid::regproc` and `oid::regprocedure`.
+    "__regproc_name",
+    "__regprocedure_name",
+    // `oid::regcollation`.
+    "__regcollation_name",
+    "__regrole_name",
+];
+
+/// The system columns a statement asks a catalogue relation for. PostgreSQL
+/// has them on every table and lists them in no `SELECT *`; built only for
+/// a statement that names one, and then a `*` beside it shows them, which
+/// no tool writes.
+#[derive(Clone, Copy, Default)]
+struct SystemColumns {
+    xmin: bool,
+    tableoid: bool,
+}
+
+impl SystemColumns {
+    fn named_in(words: &Words) -> SystemColumns {
+        SystemColumns { xmin: words.contains("xmin"), tableoid: words.contains("tableoid") }
+    }
+}
+
+/// psql's `\d` asks which of a table's triggers were cloned from a parent
+/// table's (`tgparentid`, through `pg_partition_ancestors`) and which
+/// internal ones are such a clone's: no trigger here is either, so the CASE
+/// is NULL and the test adds no row. (The CASE is in a call by now, that
+/// shows its `regclass`: `named_types`.)
+fn psql_details(sql: &str) -> Option<String> {
+    let edits = [
+        (r"(?is)(?:\b__regclass_name\()?\bCASE\s+WHEN\s+t\.tgparentid\s*!=\s*0\s+THEN\s*\(.*?\)\s*END\s*\)?\s+AS\s+parent\b", "NULL AS parent"),
+        (
+            r"(?is)\s+OR\s+EXISTS\s*\(\s*SELECT\s+1\s+FROM\s+(?:pg_catalog\.)?pg_depend\s+WHERE\s+objid\s*=\s*t\.oid\s+AND\s+refclassid\s*=\s*[^()]*\)",
+            "",
+        ),
+    ];
+    let mut out = sql.to_string();
+    for (pattern, with) in edits {
+        out = regex::Regex::new(pattern).ok()?.replace(&out, regex::NoExpand(with)).into_owned();
+    }
+    (out != sql).then_some(out)
 }
 
 /// pgjdbc's foreign-key queries (getImportedKeys, getExportedKeys,
@@ -714,15 +882,16 @@ fn constraint_key_positions(sql: &str) -> Option<String> {
 /// a partitioned table's foreign keys through, is the one row `relid = oid`.
 /// A cast qualified by `pg_catalog.`, as `psql` 18 writes them
 /// (`'16384'::pg_catalog.regclass`), is the cast unqualified.
-fn rewrite_reg_casts(sql: &str) -> String {
+pub(crate) fn rewrite_reg_casts(sql: &str) -> String {
     let lower = sql.to_ascii_lowercase();
     if !lower.contains("::reg") && !lower.contains("pg_catalog.reg") && !lower.contains("pg_partition_ancestors") {
         return sql.to_string();
     }
     let sql = match regex::Regex::new(
-        r"(?i)\(\s*SELECT\s+pg_partition_ancestors\s*\(([^()]*)\)\s+UNION\s+ALL\s+VALUES\s*\(([^()]*)\)\s*\)",
+        // (The `VALUES` is a `SELECT` by now: `set_branches::values_as_selects`.)
+        r"(?i)\(\s*SELECT\s+(?:pg_catalog\s*\.\s*)?pg_partition_ancestors\s*\([^()]*\)\s+UNION\s+ALL\s+(?:VALUES\s*\(([^()]*)\)|SELECT\s+([^()]*?)\s+AS\s+column1)\s*\)",
     ) {
-        Ok(re) => re.replace_all(sql, "($2)").into_owned(),
+        Ok(re) => re.replace_all(sql, "($1$2)").into_owned(),
         Err(_) => sql.to_string(),
     };
     let sql = match regex::Regex::new(
@@ -741,6 +910,8 @@ fn rewrite_reg_casts(sql: &str) -> String {
         Ok(re) => re.replace_all(&sql, "::$1").into_owned(),
         Err(_) => sql,
     };
+    let grouped = lower.contains("group by");
+    let ordered = lower.contains("order by");
     let bytes = sql.as_bytes();
     let mut out = String::with_capacity(sql.len());
     let mut i = 0usize;
@@ -764,6 +935,23 @@ fn rewrite_reg_casts(sql: &str) -> String {
         };
         let class = *cast == "::regclass";
         let trimmed = out.trim_end().len();
+        // A column cast on to its number (`oid::regclass::oid`) is that.
+        let on = rest[cast.len()..].trim_start().strip_prefix("::").map(str::trim_start);
+        let numbered = on.is_some_and(|ty| ["oid", "bigint", "int8", "integer", "int4", "int"].iter().any(|word| crate::core::sql_scan::starts_with_keyword(ty, word)));
+        if numbered && out[..trimmed].ends_with(|c: char| c.is_ascii_alphabetic() || matches!(c, '_' | '"')) {
+            // (The cast to `oid` too, of a column that is one: no reader of a
+            // query's items after this knows the type. A name's, as in
+            // `relname::regclass::oid`, is refused, and not read as an oid.)
+            let word = out[..trimmed].trim_end_matches('"');
+            let word = &word[word.rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).map_or(0, |at| at + 1)..];
+            let word = word.to_ascii_lowercase();
+            let is_an_oid = word == "oid" || word.ends_with("relid") || word.ends_with("typid");
+            i = match on {
+                Some(ty) if is_an_oid && crate::core::sql_scan::starts_with_keyword(ty, "oid") => sql.len() - ty.len() + "oid".len(),
+                _ => i + cast.len(),
+            };
+            continue;
+        }
         if *cast == "::regnamespace" && out[..trimmed].ends_with('\'') {
             // A literal is the input direction: the schema it names, as its
             // oid (Directus: `rel.relnamespace IN ('public'::regnamespace)`).
@@ -870,20 +1058,43 @@ fn rewrite_reg_casts(sql: &str) -> String {
             continue;
         }
         out.truncate(start);
+        // A whole select item keeps the column's name, as PostgreSQL's does.
+        // Not in a grouped query, whose key would then be the name; nor
+        // under `::text` in an ordered one, where `ORDER BY 1` is read as
+        // the item over again and the name would shadow its column.
+        let shown = |end: usize| {
+            crate::core::sql_scan::whole_select_item(&format!("{out}{operand}{}", &sql[end..]), out.len(), out.len() + operand.len())
+        };
+        let mut end = i + cast.len();
+        let mut label = String::new();
+        if class && !grouped && shown(end) {
+            label = format!(" AS {}", crate::core::rql::reg_casts::cast_column_name(&operand));
+        } else if class
+            && !grouped
+            && !ordered
+            && let Some(text) = ["::text", "::varchar", "::name"].iter().find(|c| {
+                sql.as_bytes().get(end..end + c.len()).is_some_and(|b| b.eq_ignore_ascii_case(c.as_bytes()))
+                    && !sql.as_bytes().get(end + c.len()).is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+            })
+            && shown(end + text.len())
+        {
+            // The name is text already.
+            end += text.len();
+            label = format!(" AS {}", crate::core::rql::reg_casts::cast_column_name(&operand));
+        }
         if class {
-            out.push_str(&format!("__regclass_name({operand})"));
+            out.push_str(&format!("__regclass_name({operand}){label}"));
         } else {
             out.push_str(&format!("format_type({operand}, NULL)"));
         }
-        i += cast.len();
+        i = end;
     }
     out
 }
 
-/// The catalogue relations that hold no rows here: no row-security policy,
-/// extended statistics, rewrite rule, dependency, extension, comment or enum
-/// exists in this engine, and no publication until one is created
-/// ([`empty_answer`]'s `publications`).
+/// The catalogue relations that hold no rows here: no extended statistics,
+/// rewrite rule or extension exists in this engine, and no publication,
+/// trigger or policy until one is created ([`empty_answer`]'s `filled`).
 const ALWAYS_EMPTY: &[&str] = &[
     "pg_inherits",
     "pg_trigger",
@@ -894,6 +1105,10 @@ const ALWAYS_EMPTY: &[&str] = &[
     "pg_publication_namespace",
     "pg_rewrite",
     "pg_extension",
+    "pg_foreign_data_wrapper",
+    "pg_foreign_server",
+    "pg_foreign_table",
+    "pg_user_mappings",
     // Not `pg_depend`: it lists the sequences columns own.
     // Not `pg_description`: it holds the stored comments (`rql::comments`).
     // Not `pg_enum`: it holds the enum types' labels (`user_types`).
@@ -935,8 +1150,8 @@ fn without_publication_column_lists(sql: &str) -> Option<String> {
 /// subquery under UNION, neither of which this engine reads; with no policy
 /// and no publication either answer has no rows whatever its select list
 /// computes.
-fn empty_answer(sql: &str, publications: bool) -> Option<String> {
-    let empty = |w: &str| ALWAYS_EMPTY.contains(&w) && !(publications && w.starts_with("pg_publication"));
+fn empty_answer(sql: &str, filled: &[&str]) -> Option<String> {
+    let empty = |w: &str| ALWAYS_EMPTY.contains(&w) && !filled.iter().any(|f| w.starts_with(f));
     use crate::core::rql::join::find_keyword;
     let sql = sql.trim().trim_end_matches(';').trim_end();
     if !sql.get(..6).is_some_and(|w| w.eq_ignore_ascii_case("SELECT")) {
@@ -1494,6 +1709,23 @@ struct ColumnInfo {
     datetime_precision: Option<u32>,
 }
 
+/// PostgreSQL's keywords that are neither reserved nor plain names: a name
+/// that is one is quoted all the same.
+const QUOTED_TOO: &[&str] = &[
+    "authorization", "bigint", "binary", "bit", "boolean", "char", "character", "coalesce", "collation", "concurrently",
+    "current_schema", "dec", "decimal", "extract", "float", "freeze", "greatest", "grouping", "inout", "int", "integer", "interval",
+    "json", "json_array", "json_arrayagg", "json_exists", "json_object", "json_objectagg", "json_query", "json_scalar",
+    "json_serialize", "json_table", "json_value", "least", "left", "merge_action", "national", "nchar", "none", "normalize",
+    "nullif", "numeric", "out", "overlay", "position", "precision", "real", "right", "row", "setof", "smallint", "substring",
+    "tablesample", "time", "timestamp", "treat", "trim", "values", "varchar", "verbose", "xmlattributes", "xmlconcat",
+    "xmlelement", "xmlexists", "xmlforest", "xmlnamespaces", "xmlparse", "xmlpi", "xmlroot", "xmlserialize", "xmltable",
+];
+
+/// Whether `quote_ident` puts quotes around the lower-case word `name`.
+pub(crate) fn is_quoted_word(name: &str) -> bool {
+    crate::core::sql_scan::RESERVED_WORDS.iter().any(|w| w.eq_ignore_ascii_case(name)) || QUOTED_TOO.contains(&name)
+}
+
 /// How `information_schema.columns` describes `field` of `schema`.
 ///
 /// The type is the one the wire advertises for the column
@@ -1505,9 +1737,7 @@ struct ColumnInfo {
 /// those columns as text.
 ///
 /// What the engine does not record is `NULL`, never a guess: a bit string's
-/// length, and an array's element type (`_text`, as the wire's `text[]`; the
-/// declared element is not kept). A `json` column reads `jsonb`, as the
-/// engine stores and advertises both alike.
+/// length.
 /// A name as PostgreSQL's `quote_ident` writes it in `pg_indexes.indexdef`
 /// and the other definitions: bare when it is lower-case letters, digits
 /// and `_` (not first a digit) and no reserved word, quoted otherwise. Left
@@ -1517,7 +1747,7 @@ pub(crate) fn pg_ident(name: &str) -> String {
     let name: &str = &name;
     let bare = name.bytes().next().is_some_and(|b| b.is_ascii_lowercase() || b == b'_')
         && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
-        && !crate::core::sql_scan::RESERVED_WORDS.iter().any(|w| w.eq_ignore_ascii_case(name));
+        && !is_quoted_word(name);
     if bare { name.to_string() } else { format!("\"{}\"", name.replace('"', "\"\"")) }
 }
 
@@ -1546,6 +1776,20 @@ fn column_info(field: &crate::core::row::schema::SchemaField, schema: &crate::co
     if crate::core::rql::json_map::shadow_for(&field.name, &schema.json_columns).is_some() {
         return info("jsonb", "jsonb");
     }
+    match crate::core::rql::type_modifier::catalogue_type_of(field) {
+        Some(26) => return info("oid", "oid"),
+        Some(18) => return info("\"char\"", "char"),
+        Some(19) => return info("name", "name"),
+        Some(oid) => {
+            let name = crate::core::rql::type_modifier::reg_name(oid).unwrap_or("oid");
+            return info(name, name);
+        }
+        None => {}
+    }
+    let bits = match typmod {
+        Some(TextTypmod::Bits(n)) => Some(n),
+        _ => None,
+    };
     match field.literal_type() {
         DbType::BOOL => info("boolean", "bool"),
         DbType::I8 | DbType::I16 => ColumnInfo { numeric_scale: Some(0), ..binary("smallint", "int2", 16) },
@@ -1606,11 +1850,11 @@ fn column_info(field: &crate::core::row::schema::SchemaField, schema: &crate::co
         DbType::JSON | DbType::JSONB => info("jsonb", "jsonb"),
         // `json`: stored as the text it was written as (`literal_type`).
         DbType::JSONTEXT => info("json", "json"),
-        DbType::ARRAY => info("ARRAY", "_text"),
+        DbType::ARRAY => info("ARRAY", array_type_name(typmod)),
         DbType::MACADDR => info("macaddr", "macaddr"),
         DbType::MACADDR8 => info("macaddr8", "macaddr8"),
-        DbType::BIT => info("bit", "bit"),
-        DbType::VARBIT => info("bit varying", "varbit"),
+        DbType::BIT => ColumnInfo { character_maximum_length: bits, ..info("bit", "bit") },
+        DbType::VARBIT => ColumnInfo { character_maximum_length: bits, ..info("bit varying", "varbit") },
         DbType::POINT => info("point", "point"),
         DbType::LINE => info("line", "line"),
         DbType::LSEG => info("lseg", "lseg"),
@@ -1620,6 +1864,7 @@ fn column_info(field: &crate::core::row::schema::SchemaField, schema: &crate::co
         DbType::HALFVEC => info("USER-DEFINED", "halfvec"),
         DbType::SPARSEVEC => info("USER-DEFINED", "sparsevec"),
         DbType::TSVECTOR => info("tsvector", "tsvector"),
+        DbType::RECORD => info("record", "record"),
         DbType::POLYGON => info("polygon", "polygon"),
         DbType::CIRCLE => info("circle", "circle"),
         DbType::INT4RANGE => info("int4range", "int4range"),
@@ -1632,19 +1877,197 @@ fn column_info(field: &crate::core::row::schema::SchemaField, schema: &crate::co
     }
 }
 
-/// `character_octet_length`: four bytes a character for a bounded text
-/// column, PostgreSQL's 1 GB bound for `text`, NULL for anything else.
-fn octet_length(info: &ColumnInfo) -> String {
-    match (info.character_maximum_length, info.udt_name) {
-        (Some(n), _) => (u64::from(n) * 4).to_string(),
-        (None, "text" | "varchar" | "bpchar") => "1073741824".to_string(),
-        _ => "NULL".to_string(),
+/// The name of a typed array column's type (`_int4`); `_text` for one whose
+/// element type is not kept, which the wire calls `text[]`.
+fn array_type_name(typmod: Option<crate::core::rql::type_modifier::TextTypmod>) -> &'static str {
+    use crate::core::db_type::DbType;
+    use crate::core::rql::type_modifier::{element_db_type, element_modifier, ElementModifier, TextTypmod};
+    let Some(TextTypmod::Element(raw)) = typmod else { return "_text" };
+    match element_modifier(raw) {
+        Some(ElementModifier::Varchar(_)) => return "_varchar",
+        Some(ElementModifier::Bpchar(_)) => return "_bpchar",
+        _ => {}
+    }
+    match element_db_type(raw) {
+        Some(DbType::BOOL) => "_bool",
+        Some(DbType::I8 | DbType::I16) => "_int2",
+        Some(DbType::I32) => "_int4",
+        Some(DbType::I64) => "_int8",
+        Some(DbType::F32) => "_float4",
+        Some(DbType::F64) => "_float8",
+        Some(DbType::DECIMAL) => "_numeric",
+        Some(DbType::UUID) => "_uuid",
+        Some(DbType::DATE) => "_date",
+        Some(DbType::TIME) => "_time",
+        Some(DbType::TIMETZ) => "_timetz",
+        Some(DbType::TIMESTAMP) => "_timestamp",
+        Some(DbType::DATETIME) => "_timestamptz",
+        Some(DbType::INTERVAL) => "_interval",
+        Some(DbType::INET) => "_inet",
+        Some(DbType::MACADDR) => "_macaddr",
+        Some(DbType::MACADDR8) => "_macaddr8",
+        Some(DbType::BIT) => "_bit",
+        Some(DbType::VARBIT) => "_varbit",
+        _ => "_text",
     }
 }
 
-/// `value` as a literal: the number, or `NULL`.
-fn number_or_null(value: Option<u32>) -> String {
-    value.map_or_else(|| "NULL".to_string(), |v| v.to_string())
+impl ColumnInfo {
+    fn described(&self) -> Described {
+        let figure = |n: Option<u32>| n.map(i64::from);
+        Described {
+            data_type: self.data_type.to_string(),
+            udt_schema: "pg_catalog",
+            udt_name: self.udt_name.to_string(),
+            character_length: figure(self.character_maximum_length),
+            octet_length: octet_length(self),
+            precision: figure(self.numeric_precision),
+            radix: figure(self.numeric_precision_radix),
+            scale: figure(self.numeric_scale),
+            datetime: figure(self.datetime_precision),
+            domain: None,
+        }
+    }
+}
+
+/// What `information_schema.columns` says of a column past its type.
+#[derive(Default)]
+struct ColumnFacts<'a> {
+    nullable: bool,
+    default: Option<String>,
+    /// `ALWAYS` or `BY DEFAULT`.
+    identity: Option<&'static str>,
+    /// The identity's sequence.
+    sequence: Option<&'a SequenceRow>,
+    generated: Option<String>,
+    /// Whether an UPDATE may write it: a table's, and a view's that stands for
+    /// one.
+    updatable: bool,
+    /// The collation of a client's own it was given.
+    collation: Option<&'a str>,
+}
+
+/// A row of `information_schema.columns`, in the order of [`columns_of`].
+fn information_column(
+    database: &str,
+    table: &str,
+    column: &str,
+    position: usize,
+    ty: &Described,
+    facts: ColumnFacts<'_>,
+) -> Vec<V> {
+    let yes = |b: bool| text(if b { "YES" } else { "NO" });
+    let figure = |n: Option<i64>| n.map_or(V::N, V::I);
+    let words = |s: Option<String>| s.map_or(V::N, V::T);
+    let sequence = |of: &dyn Fn(&SequenceRow) -> i64| facts.sequence.map_or(V::N, |s| V::T(of(s).to_string()));
+    let domain = ty.domain.is_some();
+    vec![
+        // The catalog is the database, as `current_database()` names it.
+        text(database),
+        text(SCHEMA),
+        text(table),
+        text(column),
+        V::I(position as i64 + 1),
+        yes(facts.nullable),
+        text(&ty.data_type),
+        figure(ty.character_length),
+        figure(ty.precision),
+        figure(ty.radix),
+        figure(ty.scale),
+        figure(ty.datetime),
+        text(&ty.udt_name),
+        words(facts.default),
+        yes(facts.identity.is_some()),
+        facts.identity.map_or(V::N, text),
+        text(if facts.generated.is_some() { "ALWAYS" } else { "NEVER" }),
+        words(facts.generated),
+        yes(facts.updatable),
+        text(database),
+        text(ty.udt_schema),
+        figure(ty.octet_length),
+        V::N,
+        V::N,
+        V::N,
+        facts.collation.map_or(V::N, |_| text(database)),
+        facts.collation.map_or(V::N, |name| {
+            text(if crate::core::rql::catalog_model::COLLATIONS.iter().any(|(_, own)| *own == name) { "pg_catalog" } else { SCHEMA })
+        }),
+        facts.collation.map_or(V::N, text),
+        if domain { text(database) } else { V::N },
+        if domain { text(SCHEMA) } else { V::N },
+        words(ty.domain.clone()),
+        text(&(position + 1).to_string()),
+        V::N,
+        V::N,
+        V::N,
+        V::N,
+        V::N,
+        V::N,
+        text("NO"),
+        sequence(&|s| s.start),
+        sequence(&|s| s.increment),
+        sequence(&|s| s.max),
+        sequence(&|s| s.min),
+        // PostgreSQL's `identity_cycle` is NO for any column.
+        yes(facts.sequence.is_some_and(|s| s.cycle)),
+    ]
+}
+
+fn text(value: &str) -> V {
+    V::T(value.to_string())
+}
+
+/// The columns of `view` that hold a function's name and whose oid `sql`
+/// reads (`catalog_model::with_oids`), each with its place.
+fn function_columns(view: &str, sql: &str) -> Vec<(usize, &'static str)> {
+    use crate::core::rql::catalog_model::OID_BESIDE;
+    if !from_model(view) || memchr::memmem::find(sql.as_bytes(), OID_BESIDE.as_bytes()).is_none() {
+        return Vec::new();
+    }
+    let words = words_of(sql);
+    let asked = |name: &str| words.contains(&format!("{OID_BESIDE}{name}"));
+    columns_of(view)
+        .unwrap_or_default()
+        .iter()
+        .enumerate()
+        .filter(|(_, (name, _))| crate::core::rql::reg_casts::HOLD_A_FUNCTION.contains(name) && asked(name))
+        .map(|(at, (name, _))| (at, *name))
+        .collect()
+}
+
+/// Adds the system columns the statement names to a relation's texts:
+/// `tableoid`, the relation's own, and `xmin`, the same for every row and
+/// every statement, since the relation keeps no version of its rows. A tool
+/// reads `xmin` to see whether a row changed since it last looked, and
+/// reads the row again either way.
+fn with_system_columns(view: &str, system: SystemColumns, create: &mut String, inserts: &mut [String]) {
+    let has = |name: &str| columns_of(view).is_some_and(|columns| columns.iter().any(|(n, _)| *n == name));
+    let oid = crate::core::rql::catalog_model::regclass_oid(view);
+    for (wanted, name, value) in [(system.xmin, "xmin", 1), (system.tableoid, "tableoid", oid)] {
+        // `pg_replication_slots` has an `xmin` of its own.
+        if !wanted || has(name) || !create.ends_with(')') {
+            continue;
+        }
+        create.truncate(create.len() - 1);
+        create.push_str(&format!(", {name} BIGINT)"));
+        for insert in inserts.iter_mut() {
+            let Some(at) = insert.find(") VALUES (").filter(|_| insert.ends_with(')')) else { continue };
+            insert.truncate(insert.len() - 1);
+            insert.push_str(&format!(", {value})"));
+            insert.insert_str(at, &format!(", {name}"));
+        }
+    }
+}
+
+/// `character_octet_length`: four bytes a character for a bounded text
+/// column, PostgreSQL's 1 GB bound for `text`, NULL for anything else.
+fn octet_length(info: &ColumnInfo) -> Option<i64> {
+    match (info.character_maximum_length, info.udt_name) {
+        (_, "bit" | "varbit") => None,
+        (Some(n), _) => Some(i64::from(n) * 4),
+        (None, "text" | "varchar" | "bpchar") => Some(1_073_741_824),
+        _ => None,
+    }
 }
 
 /// The prefix of every relation [`temp_name`] makes: statement-scoped, so
@@ -1671,7 +2094,8 @@ pub(crate) async fn model_for(
     tx: crate::core::mvcc::transaction::TxId,
 ) -> Result<crate::core::rql::catalog_model::Model, String> {
     let view_tx = (tx != crate::core::mvcc::transaction::FROZEN_TX).then_some(tx);
-    let views = crate::core::rql::views::load(database, None, view_tx).await?;
+    let views = crate::core::rql::views::load_listed(database, view_tx).await?;
+    let own_views = listed_temporary_views(&views);
     let materialized: Vec<String> = views
         .iter()
         .filter(|v| v.kind == crate::core::rql::views::ViewKind::Materialized)
@@ -1695,10 +2119,42 @@ pub(crate) async fn model_for(
         let (bytes, tuples, index_bytes) = relation_size(database, name).await?;
         sizes.insert(name.clone(), (bytes as i64, tuples, index_bytes as i64));
     }
-    let sequences = sequence_rows(database, view_tx).await?.into_iter().map(|s| s.name).collect();
+    let sequences = sequence_rows(database, view_tx).await?;
     let gathered = crate::core::rql::catalog_model::Gathered { tables, views, sequences };
     let ready_of = |relation: &Relation| index_set(relation).ok().flatten().is_none_or(|(_, ready)| ready);
-    Ok(crate::core::rql::catalog_model::build_model(database, view_tx, gathered, &shared_declarations, &ready_of, &sizes).await)
+    let mut model = crate::core::rql::catalog_model::build_model(database, view_tx, gathered, &shared_declarations, &ready_of, &sizes).await;
+    let temporaries = listed_temporaries(database, &dropped);
+    if !temporaries.is_empty() {
+        for (_, real) in temporaries.iter().filter(|(_, real)| database.has_table(real)) {
+            let (bytes, tuples, index_bytes) = relation_size(database, real).await?;
+            sizes.insert(real.clone(), (bytes as i64, tuples, index_bytes as i64));
+        }
+        model.list_temporaries(database, &temporaries, &sizes);
+    }
+    if !own_views.is_empty() {
+        model.list_temporary_views(&own_views);
+    }
+    Ok(model)
+}
+
+/// Those of `views` that are the session's temporary ones, as
+/// [`listed_temporaries`] has its tables.
+fn listed_temporary_views(views: &[crate::core::rql::views::ViewDef]) -> Vec<(String, String)> {
+    use crate::core::rql::{temp_views, views as stored};
+    views
+        .iter()
+        .filter(|v| stored::is_temporary(&v.name))
+        .filter_map(|v| Some((temp_views::shown_name(&v.name)?.to_string(), v.name.clone())))
+        .collect()
+}
+
+/// The session's temporary tables and sequences, (the name it writes, the
+/// real one), less those its block has dropped.
+fn listed_temporaries(database: &Arc<Database>, dropped: &[String]) -> Vec<(String, String)> {
+    let own = crate::core::rql::own_temporaries::all();
+    let sequence = |real: &str| crate::core::rql::sequence_catalog::temporary_def(database, real).is_some();
+    let there = |real: &str| (database.has_table(real) || sequence(real)) && !dropped.iter().any(|d| d.eq_ignore_ascii_case(real));
+    own.iter().flat_map(|own| own.iter()).filter(|(_, real)| there(real)).cloned().collect()
 }
 
 /// [`build`], with the model made first when the relation needs one, as
@@ -1711,7 +2167,7 @@ pub(crate) async fn build_alone(
     catalog: Option<&Arc<crate::core::database::catalog::DatabaseCatalog>>,
 ) -> Result<String, String> {
     let model = if from_model(view) { Some(model_for(database, tx).await?) } else { None };
-    build(view, database, tx, catalog, model.as_ref()).await
+    build(view, database, tx, catalog, model.as_ref(), SystemColumns::default(), &[]).await
 }
 
 /// Builds one catalogue relation as a temporary table and returns its name.
@@ -1721,6 +2177,9 @@ async fn build(
     tx: crate::core::mvcc::transaction::TxId,
     catalog: Option<&Arc<crate::core::database::catalog::DatabaseCatalog>>,
     model: Option<&crate::core::rql::catalog_model::Model>,
+    system: SystemColumns,
+    // The function columns whose oids the statement asks for.
+    function_oids: &[(usize, &'static str)],
 ) -> Result<String, String> {
     let temp = temp_name(view, database);
 
@@ -1731,7 +2190,19 @@ async fn build(
     // The views this statement's transaction sees (`rql::views`). A
     // materialized view is a table underneath, listed as what it is.
     let view_tx = (tx != crate::core::mvcc::transaction::FROZEN_TX).then_some(tx);
-    let view_defs = crate::core::rql::views::load(database, None, view_tx).await?;
+    let mut view_defs = crate::core::rql::views::load_listed(database, view_tx).await?;
+    let own_views = listed_temporary_views(&view_defs);
+    if !own_views.is_empty() && matches!(view, "views" | "pg_views") {
+        let own = crate::core::rql::own_temporaries::all();
+        for def in view_defs.iter_mut().filter(|v| crate::core::rql::views::is_temporary(&v.name)) {
+            def.definition = crate::core::rql::own_temporaries::as_written_by(&def.definition, own.as_deref().unwrap_or_default());
+        }
+    }
+    // The schema and the name a view is listed by.
+    let shown_as = |name: &str| match own_views.iter().find(|(_, real)| real == name) {
+        Some((written, _)) => (text(crate::core::rql::own_temporaries::SCHEMA), text(written)),
+        None => (text(SCHEMA), text(name)),
+    };
     let is_view_of = |name: &str, kind: crate::core::rql::views::ViewKind| {
         view_defs.iter().any(|v| v.kind == kind && v.name == name)
     };
@@ -1746,23 +2217,53 @@ async fn build(
         .filter(|name| !is_view_of(name, crate::core::rql::views::ViewKind::Materialized))
         .filter(|name| !dropped.iter().any(|d| d.eq_ignore_ascii_case(name)))
         .collect();
+    let temporaries = match view {
+        "tables" | "columns" => listed_temporaries(database, &dropped).into_iter().filter(|(_, real)| database.has_table(real)).collect(),
+        "sequences" | "pg_sequences" => listed_temporaries(database, &dropped),
+        _ => Vec::new(),
+    };
     // Every sequence: those `CREATE SEQUENCE` made, and those a column's
     // default reads (a `SERIAL`'s, an identity column's), as PostgreSQL
     // lists both.
-    let sequences: Vec<SequenceRow> = if matches!(view, "sequences" | "pg_sequences" | "pg_class") {
+    let sequences: Vec<SequenceRow> = if matches!(view, "sequences" | "pg_sequences" | "columns") {
         sequence_rows(database, view_tx).await?
     } else {
         Vec::new()
     };
 
-    let (create, inserts) = match view {
+    // Who owns a view, a materialized view or a sequence.
+    let acl = if matches!(view, "pg_views" | "pg_matviews" | "pg_sequences") {
+        crate::core::rql::privileges::load_shared(database, view_tx).await.unwrap_or_default()
+    } else {
+        Default::default()
+    };
+    let owner = |name: &str| V::T(crate::core::rql::privileges::owner_of(&acl, name).unwrap_or("postgres").to_string());
+    // A relation whose rows are values, under the columns `columns_of` says.
+    let listed = |rows: Vec<Vec<V>>| {
+        crate::core::rql::catalog_model::table_sql(&temp, columns_of(view).expect("a catalogue relation has columns"), &rows)
+    };
+
+    let (mut create, mut inserts) = match view {
         // Built from the statement's model (`catalog_model`), which
         // `materialize` makes once for every relation of it that needs one.
         v if from_model(v) => {
             let model = model.ok_or_else(|| format!("{v} was asked for without the catalogue's model"))?;
             let columns = crate::core::rql::catalog_model::columns_of(v).expect("a model relation has columns");
-            let rows = crate::core::rql::catalog_model::rows_of(v, model).expect("a model relation has rows");
-            crate::core::rql::catalog_model::table_sql(&temp, columns, &rows)
+            let mut rows = crate::core::rql::catalog_model::rows_of(v, model).expect("a model relation has rows");
+            if function_oids.is_empty() {
+                crate::core::rql::catalog_model::table_sql(&temp, columns, &rows)
+            } else {
+                use crate::core::rql::catalog_model::{OID_BESIDE, function_oid_of};
+                let names: Vec<String> = function_oids.iter().map(|(_, column)| format!("{OID_BESIDE}{column}")).collect();
+                let columns: Vec<(&str, DbType)> =
+                    columns.iter().cloned().chain(names.iter().map(|name| (name.as_str(), DbType::I64))).collect();
+                for row in &mut rows {
+                    let oid = if let Some(V::I(oid)) = row.first() { *oid } else { 0 };
+                    let beside: Vec<V> = function_oids.iter().map(|(at, column)| function_oid_of(v, column, oid, &row[*at])).collect();
+                    row.extend(beside);
+                }
+                crate::core::rql::catalog_model::table_sql(&temp, &columns, &rows)
+            }
         }
         v if let Some(columns) = crate::pgwire::declared_partition_statements::analytics::columns_of(v) => {
             let rows = crate::pgwire::declared_partition_statements::analytics::rows_of(v, database, &tables, view_tx).await?;
@@ -1772,266 +2273,223 @@ async fn build(
         // whether a column exists before using it. Named `columns` here because
         // the qualifier is stripped before the lookup.
         "columns" => {
+            let types = UserTypes::load(database, view_tx).await;
+            // An identity column's sequence, by its table and column.
+            let implicit = crate::core::rql::sequence_catalog::implicit_sequences(database);
             let mut rows = Vec::new();
-            for name in &tables {
+            for name in tables.iter().chain(temporaries.iter().map(|(_, real)| real)) {
                 let Some(table) = database.schema_view(name) else {
                     if let Some(Relation::Partitioned(t)) = database.relation(name) {
                         return Err(t.broken().unwrap_or("its schema is unavailable").to_string());
                     }
                     continue;
                 };
-                let mut fields: Vec<_> = table
-                    .schema()
-                    .fields
-                    .iter()
-                    .filter(|f| !f.is_deleted && !crate::core::rql::nullable::is_hidden(&f.name))
-                    .cloned()
-                    .collect();
+                let schema = table.schema();
+                let typed = crate::core::rql::catalog_model::typed_columns(schema, &types);
+                let mut fields: Vec<_> =
+                    schema.fields.iter().filter(|f| !f.is_deleted && !crate::core::rql::nullable::is_hidden(&f.name)).collect();
                 fields.sort_by_key(|f| f.write_order);
-                for (position, field) in fields.iter().enumerate() {
+                for (position, field) in fields.into_iter().enumerate() {
                     // A column is nullable exactly when it has a companion
                     // recording that, which is the same test the writer uses.
-                    let nullable = table.schema().fields.iter().any(|f| {
-                        !f.is_deleted
-                            && f.name.eq_ignore_ascii_case(
-                                &crate::core::rql::nullable::flag_column_name(&field.name),
-                            )
-                    });
-                    let info = column_info(field, table.schema());
-                    let identity = crate::core::rql::column_default::identity_of(&field.name, &table.schema().defaults).map(|k| {
-                        match k {
-                            crate::core::rql::column_default::IdentityKind::Always => "ALWAYS",
-                            _ => "BY DEFAULT",
-                        }
-                    });
-                    let generated = crate::core::rql::generated::expression_for(&field.name, &table.schema().generated);
-                    let default_sql = match (identity, generated) {
-                        (None, None) => crate::core::rql::column_default::expression_for(&field.name, &table.schema().defaults)
-                            .map_or("NULL".to_string(), |d| format!("'{}'", escape(d))),
-                        _ => "NULL".to_string(),
+                    // A NOT NULL domain's column has none, and PostgreSQL
+                    // calls it not nullable too.
+                    let flag = crate::core::rql::nullable::flag_column_name(&field.name);
+                    let companion = schema.fields.iter().any(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(&flag));
+                    let column = typed.iter().find(|c| c.name == field.name);
+                    // An enum's or a domain's column says so (`UserTypes`).
+                    let user_type = column.filter(|c| c.type_oid >= 900_000_000);
+                    let described = match user_type {
+                        Some(c) => types.described(c.type_oid, c.typmod),
+                        None => column_info(field, schema).described(),
                     };
-                    rows.push(format!(
-                        "INSERT INTO {} (table_catalog, table_schema, table_name, column_name, \
-                         ordinal_position, is_nullable, data_type, character_maximum_length, \
-                         numeric_precision, numeric_precision_radix, numeric_scale, \
-                         datetime_precision, udt_name, column_default, is_identity, identity_generation, \
-                         is_generated, generation_expression, is_updatable, udt_catalog, udt_schema, \
-                         character_octet_length, dtd_identifier) \
-                         VALUES ('{}', '{}', '{}', '{}', {}, '{}', '{}', {}, {}, {}, {}, {}, '{}', {}, '{}', {}, '{}', {}, \
-                         'YES', '{}', 'pg_catalog', {}, '{}')",
-                        temp,
-                        // The catalog is the database, as `current_database()`
-                        // names it; it said the schema.
-                        escape(&database.name),
-                        SCHEMA,
-                        escape(name),
-                        escape(&field.name),
-                        position + 1,
-                        if nullable { "YES" } else { "NO" },
-                        info.data_type,
-                        number_or_null(info.character_maximum_length),
-                        number_or_null(info.numeric_precision),
-                        number_or_null(info.numeric_precision_radix),
-                        number_or_null(info.numeric_scale),
-                        number_or_null(info.datetime_precision),
-                        info.udt_name,
-                        default_sql,
-                        if identity.is_some() { "YES" } else { "NO" },
-                        identity.map_or("NULL".to_string(), |k| format!("'{k}'")),
-                        if generated.is_some() { "ALWAYS" } else { "NEVER" },
-                        generated.map_or("NULL".to_string(), |g| format!("'{}'", escape(g))),
-                        escape(&database.name),
-                        octet_length(&info),
-                        position + 1,
+                    let nullable = companion;
+                    let identity = crate::core::rql::column_default::identity_of(&field.name, &schema.defaults).map(|k| match k {
+                        crate::core::rql::column_default::IdentityKind::Always => "ALWAYS",
+                        _ => "BY DEFAULT",
+                    });
+                    let generated = crate::core::rql::generated::shown_for(&field.name, &schema.generated);
+                    let default = match (identity, &generated) {
+                        (None, None) => column.and_then(|c| c.default.clone()),
+                        _ => None,
+                    };
+                    let default = match temporaries.iter().find(|(_, real)| real == name) {
+                        Some((shown, real)) => default.map(|d: String| crate::core::rql::own_temporaries::as_written(&d, shown, real)),
+                        None => default,
+                    };
+                    let default = default.map(|d| crate::core::rql::sequence_catalog::as_catalogued(&d));
+                    let sequence = identity
+                        .and_then(|_| implicit.iter().find(|(_, t, c)| t == name && c.eq_ignore_ascii_case(&field.name)))
+                        .and_then(|(s, _, _)| sequences.iter().find(|r| r.name == *s));
+                    rows.push(information_column(
+                        &database.name,
+                        name,
+                        &field.name,
+                        position,
+                        &described,
+                        ColumnFacts {
+                            nullable,
+                            default,
+                            identity,
+                            sequence,
+                            // (Kept beside a default, printed as one is.)
+                            generated: generated.map(|g| column.and_then(|c| c.default.clone()).unwrap_or_else(|| g.to_string())),
+                            updatable: true,
+                            collation: types
+                                .collated
+                                .iter()
+                                .find(|(table, column, _)| table == name && *column == field.name)
+                                .map(|(_, _, collation)| collation.as_str()),
+                        },
                     ));
                 }
             }
             // A view's columns and their types, as its query describes them,
             // with none of its subqueries run: a type is no answer about rows.
-            for view in view_defs.iter().filter(|v| v.kind != crate::core::rql::views::ViewKind::Materialized) {
-                let select = format!("SELECT * FROM {}", crate::core::rql::views::quote_ident(&view.name));
-                let Some(fields) = Box::pin(crate::pgwire::describe_by_text(database, &select)).await else {
-                    continue;
-                };
-                for (position, (column, db_type)) in fields.iter().enumerate() {
-                    let field = crate::core::row::schema::SchemaField::new(
-                        column.clone(),
-                        db_type.clone(),
-                        db_type.get_size(),
-                        0,
-                        position as u64,
-                        false,
-                    );
-                    let info = column_info(&field, &crate::core::row::schema::TableSchema::new(view.name.clone(), false));
-                    rows.push(format!(
-                        "INSERT INTO {} (table_catalog, table_schema, table_name, column_name, \
-                         ordinal_position, is_nullable, data_type, character_maximum_length, \
-                         numeric_precision, numeric_precision_radix, numeric_scale, \
-                         datetime_precision, udt_name, column_default, is_identity, identity_generation, \
-                         is_generated, generation_expression, is_updatable, udt_catalog, udt_schema, \
-                         character_octet_length, dtd_identifier) \
-                         VALUES ('{}', '{}', '{}', '{}', {}, 'YES', '{}', {}, {}, {}, {}, {}, '{}', NULL, 'NO', NULL, \
-                         'NEVER', NULL, 'NO', '{}', 'pg_catalog', {}, '{}')",
-                        temp,
-                        escape(&database.name),
-                        SCHEMA,
-                        escape(&view.name),
-                        escape(column),
-                        position + 1,
-                        info.data_type,
-                        number_or_null(info.character_maximum_length),
-                        number_or_null(info.numeric_precision),
-                        number_or_null(info.numeric_precision_radix),
-                        number_or_null(info.numeric_scale),
-                        number_or_null(info.datetime_precision),
-                        info.udt_name,
-                        escape(&database.name),
-                        octet_length(&info),
-                        position + 1,
-                    ));
+            let writable = Box::pin(Writable::load(database, &view_defs, view_tx)).await?;
+            for (view, columns) in crate::core::rql::catalog_model::view_columns(database, &view_defs, &types).await {
+                for (position, column) in columns.iter().enumerate() {
+                    let described = types.described(column.type_oid, column.typmod);
+                    let facts = ColumnFacts {
+                        nullable: true,
+                        default: column.default.as_deref().map(crate::core::rql::sequence_catalog::as_catalogued),
+                        updatable: view_catalogue::updatable(writable.column_events(&view, false, position)),
+                        ..ColumnFacts::default()
+                    };
+                    rows.push(information_column(&database.name, &view, &column.name, position, &described, facts));
                 }
             }
-            (
-                format!(
-                    "CREATE TABLE {} (table_catalog TEXT, table_schema TEXT, table_name TEXT, \
-                     column_name TEXT, ordinal_position BIGINT, is_nullable TEXT, data_type TEXT, \
-                     character_maximum_length BIGINT, numeric_precision BIGINT, \
-                     numeric_precision_radix BIGINT, numeric_scale BIGINT, \
-                     datetime_precision BIGINT, udt_name TEXT, column_default TEXT, is_identity TEXT, \
-                     identity_generation TEXT, is_generated TEXT, generation_expression TEXT, \
-                     is_updatable TEXT, udt_catalog TEXT, udt_schema TEXT, character_octet_length BIGINT, \
-                     character_set_catalog TEXT, character_set_schema TEXT, character_set_name TEXT, \
-                     collation_catalog TEXT, collation_schema TEXT, collation_name TEXT, \
-                     domain_catalog TEXT, domain_schema TEXT, domain_name TEXT, dtd_identifier TEXT)",
-                    temp
-                ),
-                rows,
-            )
+            // A temporary relation's, under the name the session gave it.
+            for row in rows.iter_mut().filter(|_| !(temporaries.is_empty() && own_views.is_empty())) {
+                let own = temporaries.iter().chain(&own_views).find(|(_, real)| matches!(&row[2], V::T(table) if table == real));
+                if let Some((name, _)) = own {
+                    row[1] = text(crate::core::rql::own_temporaries::SCHEMA);
+                    row[2] = text(name);
+                    // (A serial column's default names its counter.)
+                    for cell in row.iter_mut() {
+                        if let V::T(said) = cell
+                            && let Some(shown) = crate::core::rql::temp_views::as_shown(said)
+                        {
+                            *said = shown;
+                        }
+                    }
+                }
+            }
+            listed(rows)
         }
         "sequences" | "pg_sequences" => {
-            let mut rows = Vec::new();
+            use crate::core::rql::{sequence_catalog, sequence_rights};
             // The value a sequence is at is NULL to who may not read it, as in
             // PostgreSQL.
-            let asked = match crate::core::cancel::viewer().filter(|who| view == "pg_sequences" && !who.superuser) {
-                Some(who) => Some((
-                    who.user,
-                    crate::core::rql::privileges::load_shared(database, view_tx).await?,
-                    crate::core::rql::sequence_catalog::implicit_sequences(database),
-                )),
-                None => None,
+            let reader = crate::core::cancel::reader().filter(|v| view == "pg_sequences" && !v.superuser).map(|v| v.user);
+            let implicit = if reader.is_some() { sequence_catalog::implicit_sequences(database) } else { Vec::new() };
+            let readable = |name: &str| {
+                reader.as_deref().is_none_or(|role| sequence_rights::told(&acl, role, name, &implicit))
             };
-            for seq in &sequences {
-                let last = seq.last.filter(|_| {
-                    asked.as_ref().is_none_or(|(role, acl, columns)| crate::core::rql::sequence_rights::told(acl, role, &seq.name, columns))
-                });
-                rows.push(match view {
-                    "sequences" => format!(
-                        "INSERT INTO {} (sequence_catalog, sequence_schema, sequence_name, data_type, start_value, \
-                         minimum_value, maximum_value, increment, cycle_option) VALUES ('{}', '{}', '{}', '{}', '{}', \
-                         '{}', '{}', '{}', '{}')",
-                        temp,
-                        escape(&database.name),
-                        SCHEMA,
-                        escape(&seq.name),
-                        seq.data_type,
-                        seq.start,
-                        seq.min,
-                        seq.max,
-                        seq.increment,
-                        if seq.cycle { "YES" } else { "NO" }
-                    ),
-                    _ => format!(
-                        "INSERT INTO {} (schemaname, sequencename, data_type, start_value, min_value, max_value, \
-                         increment_by, cycle, cache_size, last_value) VALUES ('{}', '{}', '{}', {}, {}, {}, {}, {}, \
-                         {}, {})",
-                        temp,
-                        SCHEMA,
-                        escape(&seq.name),
-                        seq.data_type,
-                        seq.start,
-                        seq.min,
-                        seq.max,
-                        seq.increment,
-                        if seq.cycle { "TRUE" } else { "FALSE" },
-                        seq.cache,
-                        last.map_or("NULL".to_string(), |v| v.to_string())
-                    ),
-                });
+            // An identity column's is a part of the column in the standard.
+            let identities: Vec<String> = match view {
+                "sequences" => sequence_catalog::implicit_sequences(database)
+                    .into_iter()
+                    .filter(|(_, table, column)| {
+                        database.schema_view(table).is_some_and(|v| crate::core::rql::column_default::identity_of(column, &v.schema().defaults).is_some())
+                    })
+                    .map(|(name, _, _)| name)
+                    .collect(),
+                _ => Vec::new(),
+            };
+            let mut own = crate::core::rql::catalog_model::Model::default();
+            if !temporaries.is_empty() {
+                own.list_temporaries(database, &temporaries, &Default::default());
             }
-            let create = match view {
-                "sequences" => format!(
-                    "CREATE TABLE {} (sequence_catalog TEXT, sequence_schema TEXT, sequence_name TEXT, data_type TEXT, \
-                     start_value TEXT, minimum_value TEXT, maximum_value TEXT, increment TEXT, cycle_option TEXT)",
-                    temp
-                ),
-                _ => format!(
-                    "CREATE TABLE {} (schemaname TEXT, sequencename TEXT, data_type TEXT, start_value BIGINT, \
-                     min_value BIGINT, max_value BIGINT, increment_by BIGINT, cycle BOOLEAN, cache_size BIGINT, \
-                     last_value BIGINT)",
-                    temp
-                ),
-            };
-            (create, rows)
+            let me = crate::core::cancel::reader().map_or_else(|| "postgres".to_string(), |r| r.user);
+            let rows = own
+                .temporary_sequences()
+                .filter(|(_, _, identity)| !identity || view == "pg_sequences")
+                .map(|(shown, seq, _)| (shown, seq, true))
+                .chain(sequences.iter().filter(|s| !identities.contains(&s.name)).map(|s| (s.name.as_str(), s, false)))
+                .map(|(shown, seq, temporary)| (if temporary { crate::core::rql::own_temporaries::SCHEMA } else { SCHEMA }, shown, seq, temporary))
+                .map(|(schema, shown, seq, temporary)| match view {
+                    "sequences" => vec![
+                        text(&database.name),
+                        text(schema),
+                        text(shown),
+                        text(&seq.data_type),
+                        text(&seq.start.to_string()),
+                        text(&seq.min.to_string()),
+                        text(&seq.max.to_string()),
+                        text(&seq.increment.to_string()),
+                        text(if seq.cycle { "YES" } else { "NO" }),
+                        V::I(match seq.data_type.as_str() {
+                            "smallint" => 16,
+                            "integer" => 32,
+                            _ => 64,
+                        }),
+                        V::I(2),
+                        V::I(0),
+                    ],
+                    _ => vec![
+                        text(schema),
+                        text(shown),
+                        text(&seq.data_type),
+                        V::I(seq.start),
+                        V::I(seq.min),
+                        V::I(seq.max),
+                        V::I(seq.increment),
+                        V::B(seq.cycle),
+                        V::I(seq.cache),
+                        seq.last.filter(|_| temporary || readable(&seq.name)).map_or(V::N, V::I),
+                        if temporary { text(&me) } else { owner(seq.table.as_deref().unwrap_or(&seq.name)) },
+                    ],
+                })
+                .collect();
+            listed(rows)
         }
         "views" | "pg_views" | "pg_matviews" => {
             use crate::core::rql::views::ViewKind;
             let wanted = if view == "pg_matviews" { ViewKind::Materialized } else { ViewKind::View };
+            let writable = match view {
+                "views" => Box::pin(Writable::load(database, &view_defs, view_tx)).await?,
+                _ => Writable::default(),
+            };
+            let yes = |b: bool| text(if b { "YES" } else { "NO" });
             let mut rows = Vec::new();
             for def in view_defs.iter().filter(|v| v.kind.is(wanted)) {
+                let itself = writable.events(&def.name, false, None);
+                let by_triggers = writable.by_triggers(&def.name);
+                let (schema, name) = shown_as(&def.name);
                 rows.push(match view {
-                    "views" => format!(
-                        "INSERT INTO {} (table_catalog, table_schema, table_name, view_definition, check_option, \
-                         is_updatable, is_insertable_into) VALUES ('{}', '{}', '{}', '{}', 'NONE', 'NO', 'NO')",
-                        temp,
-                        escape(&database.name),
-                        SCHEMA,
-                        escape(&def.name),
-                        escape(&def.definition)
-                    ),
-                    "pg_views" => format!(
-                        "INSERT INTO {} (schemaname, viewname, viewowner, definition) VALUES ('{}', '{}', '{}', '{}')",
-                        temp,
-                        SCHEMA,
-                        escape(&def.name),
-                        escape(&database.name),
-                        escape(&def.definition)
-                    ),
-                    _ => format!(
-                        "INSERT INTO {} (schemaname, matviewname, matviewowner, ispopulated, definition) \
-                         VALUES ('{}', '{}', '{}', TRUE, '{}')",
-                        temp,
-                        SCHEMA,
-                        escape(&def.name),
-                        escape(&database.name),
-                        escape(&def.definition)
-                    ),
+                    "views" => vec![
+                        text(&database.name),
+                        schema,
+                        name,
+                        text(&def.definition),
+                        text(def.settings.check.map_or("NONE".to_string(), |c| c.word().to_ascii_uppercase()).as_str()),
+                        yes(view_catalogue::updatable(itself)),
+                        yes(itself & view_catalogue::INSERT != 0),
+                        yes(by_triggers & view_catalogue::UPDATE != 0),
+                        yes(by_triggers & view_catalogue::DELETE != 0),
+                        yes(by_triggers & view_catalogue::INSERT != 0),
+                    ],
+                    "pg_views" => vec![schema, name, owner(&def.name), text(&def.definition)],
+                    _ => {
+                        let indexed = match database.relation(&def.name) {
+                            Some(relation) => !index_definitions(&def.name, &relation)?.is_empty(),
+                            None => false,
+                        };
+                        vec![
+                            text(SCHEMA),
+                            text(&def.name),
+                            owner(&def.name),
+                            V::B(true),
+                            text(&def.definition),
+                            V::N,
+                            V::B(indexed),
+                        ]
+                    }
                 });
             }
-            let create = match view {
-                "views" => format!(
-                    "CREATE TABLE {} (table_catalog TEXT, table_schema TEXT, table_name TEXT, view_definition TEXT, \
-                     check_option TEXT, is_updatable TEXT, is_insertable_into TEXT)",
-                    temp
-                ),
-                "pg_views" => format!(
-                    "CREATE TABLE {} (schemaname TEXT, viewname TEXT, viewowner TEXT, definition TEXT)",
-                    temp
-                ),
-                _ => format!(
-                    "CREATE TABLE {} (schemaname TEXT, matviewname TEXT, matviewowner TEXT, ispopulated BOOLEAN, \
-                     definition TEXT)",
-                    temp
-                ),
-            };
-            (create, rows)
+            listed(rows)
         }
-        // The four columns schema introspection actually reads —
-        // `sea-orm-cli`, Diesel's `print-schema` and JDBC's `getTables` all
-        // select them by name. The standard's remaining columns
-        // (`self_referencing_column_name`, `is_insertable_into` and the rest)
-        // are omitted rather than filled with plausible constants: a tool that
-        // needs one should fail on its absence instead of reading an invented
-        // answer.
         // The schemas this engine has, as PostgreSQL lists them in a new
         // database (Doctrine lists the schemas before anything else, and
         // Nextcloud's install stopped there; TypeORM reads it too).
@@ -2066,33 +2524,40 @@ async fn build(
             )
         }
         "tables" => {
-            let mut rows = Vec::with_capacity(tables.len());
-            let listed = tables.iter().map(|n| (n.as_str(), "BASE TABLE")).chain(
+            let kinds = tables.iter().map(|n| (n.as_str(), "BASE TABLE")).chain(
                 view_defs
                     .iter()
-                    .filter(|v| v.kind == crate::core::rql::views::ViewKind::View)
+                    .filter(|v| v.kind == crate::core::rql::views::ViewKind::View && !own_views.iter().any(|(_, real)| *real == v.name))
                     .map(|v| (v.name.as_str(), "VIEW")),
             );
-            for (name, kind) in listed {
-                rows.push(format!(
-                    "INSERT INTO {} (table_catalog, table_schema, table_name, table_type) \
-                     VALUES ('{}', '{}', '{}', '{}')",
-                    temp,
-                    // The database, as in `columns`.
-                    escape(&database.name),
-                    SCHEMA,
-                    escape(name),
-                    kind
-                ));
-            }
-            (
-                format!(
-                    "CREATE TABLE {} (table_catalog TEXT, table_schema TEXT, \
-                     table_name TEXT, table_type TEXT)",
-                    temp
-                ),
-                rows,
-            )
+            // The catalog is the database, as in `columns`.
+            let writable = Box::pin(Writable::load(database, &view_defs, view_tx)).await?;
+            let rows = kinds
+                .map(|(name, kind)| {
+                    vec![
+                        text(&database.name),
+                        text(SCHEMA),
+                        text(name),
+                        text(kind),
+                        V::N,
+                        V::N,
+                        V::N,
+                        V::N,
+                        V::N,
+                        text(if writable.events(name, false, None) & view_catalogue::INSERT != 0 { "YES" } else { "NO" }),
+                        text("NO"),
+                        V::N,
+                    ]
+                })
+                .chain(temporaries.iter().chain(&own_views).map(|(name, real)| {
+                    let schema = crate::core::rql::own_temporaries::SCHEMA;
+                    let taken = writable.events(real, false, None) & view_catalogue::INSERT != 0;
+                    let mut row = vec![text(&database.name), text(schema), text(name), text("LOCAL TEMPORARY")];
+                    row.extend([V::N, V::N, V::N, V::N, V::N, text(if taken { "YES" } else { "NO" }), text("NO"), text("PRESERVE")]);
+                    row
+                }))
+                .collect();
+            listed(rows)
         }
         // Times are milliseconds, which is what `pg_stat_statements` reports
         // and what every dashboard built on it divides and sorts by. The
@@ -2174,7 +2639,8 @@ async fn build(
                      n_tup_del BIGINT, n_tup_hot_upd BIGINT, n_mod_since_analyze BIGINT, \
                      n_ins_since_vacuum BIGINT, last_vacuum TIMESTAMPTZ, last_autovacuum TIMESTAMPTZ, \
                      last_analyze TIMESTAMPTZ, last_autoanalyze TIMESTAMPTZ, vacuum_count BIGINT, \
-                     autovacuum_count BIGINT, analyze_count BIGINT, autoanalyze_count BIGINT)",
+                     autovacuum_count BIGINT, analyze_count BIGINT, autoanalyze_count BIGINT, \
+                     last_seq_scan TIMESTAMPTZ, last_idx_scan TIMESTAMPTZ, n_tup_newpage_upd BIGINT)",
                     temp
                 ),
                 rows,
@@ -2191,7 +2657,8 @@ async fn build(
                 "CREATE TABLE {} (slot_name TEXT, plugin TEXT, slot_type TEXT, \
                  datoid BIGINT, database TEXT, temporary BOOL, active BOOL, \
                  active_pid BIGINT, xmin BIGINT, catalog_xmin BIGINT, \
-                 restart_lsn TEXT, confirmed_flush_lsn TEXT)",
+                 restart_lsn TEXT, confirmed_flush_lsn TEXT, wal_status TEXT, \
+                 safe_wal_size BIGINT, two_phase BOOL, conflicting BOOL)",
                 temp
             ),
             slot_rows(&temp, database),
@@ -2214,163 +2681,17 @@ async fn build(
                 (tx != crate::core::mvcc::transaction::FROZEN_TX).then_some(tx),
             ))
             .await;
+            let forms = Box::pin(crate::core::rql::index_forms::load(
+                database,
+                (tx != crate::core::mvcc::transaction::FROZEN_TX).then_some(tx),
+            ))
+            .await;
+            let types = Box::pin(UserTypes::load(database, (tx != crate::core::mvcc::transaction::FROZEN_TX).then_some(tx))).await;
             for name in &tables {
                 let Some(relation) = database.relation(name) else {
                     continue;
                 };
-                let Some((owned, _)) = index_set(&relation)? else {
-                    continue;
-                };
-                let indexes = owned.view();
-                let schema = relation.schema();
-                // An index keyed by a collation's companion is an index on
-                // its column, as it was declared.
-                let column_name = |wo: u32| {
-                    schema
-                        .fields
-                        .iter()
-                        .find(|f| f.write_order as u32 == wo && !f.is_deleted)
-                        .map(|f| match crate::core::rql::collation::companion_of(&f.name) {
-                            Some((base, _)) => pg_ident(base),
-                            // An expression of a unique index, as it was
-                            // written (`rql::expression_key`).
-                            None if crate::core::rql::expression_key::is_column(&f.name) => {
-                                crate::core::rql::expression_key::shown(&f.name, &schema.generated)
-                            }
-                            None => pg_ident(&f.name),
-                        })
-                };
-                let mut defs: Vec<(String, String)> = Vec::new();
-                for index in indexes.list().iter() {
-                    let columns: Vec<String> = match &index.path {
-                        // An index over `doc->>'k'`, written as PostgreSQL
-                        // writes an expression index: the expression in its
-                        // own parentheses.
-                        Some((document, steps)) => vec![format!(
-                            "(({}))",
-                            crate::core::jsonb::path_text(&column_name(*document).unwrap_or_default(), steps, true)
-                        )],
-                        None => index.columns.iter().filter_map(|(wo, _)| column_name(*wo)).collect(),
-                    };
-                    // A partial unique index is listed with its predicate, as
-                    // PostgreSQL lists it. The index underneath holds every
-                    // row; only the uniqueness is partial.
-                    let predicate = schema
-                        .unique_keys
-                        .iter()
-                        .find(|k| index.decl.unique && !k.is_deleted && k.name.eq_ignore_ascii_case(&index.decl.name))
-                        .and_then(|k| k.predicate_display());
-                    defs.push((
-                        index.decl.name.clone(),
-                        format!(
-                            "CREATE {}INDEX {} ON {}.{} USING {} ({}){}",
-                            if index.decl.unique { "UNIQUE " } else { "" },
-                            pg_ident(&index.decl.name),
-                            SCHEMA,
-                            pg_ident(name),
-                            index.method().name(),
-                            columns.join(", "),
-                            predicate.map(|p| format!(" WHERE {}", p)).unwrap_or_default()
-                        ),
-                    ));
-                }
-                // A declaration over the columns of one already built shares
-                // that index, so the loop above never met it: a second
-                // `CREATE INDEX` on the same columns, a UNIQUE over indexed
-                // columns, a primary key under an earlier `CREATE INDEX (id)`.
-                // PostgreSQL lists each by its own name, and a migration tool
-                // that cannot find its index or the table's pkey creates it
-                // again or decides the key is gone.
-                for (index_name, unique, columns, predicate) in shared_declarations(&schema) {
-                    if defs.iter().any(|(listed, _)| listed.eq_ignore_ascii_case(&index_name)) {
-                        continue;
-                    }
-                    let Some(built) = indexes.list().iter().find(|i| i.path.is_none() && i.decl.columns == columns)
-                    else {
-                        continue;
-                    };
-                    defs.push((
-                        index_name.clone(),
-                        format!(
-                            "CREATE {}INDEX {} ON {}.{} USING {} ({}){}",
-                            if unique { "UNIQUE " } else { "" },
-                            pg_ident(&index_name),
-                            SCHEMA,
-                            pg_ident(name),
-                            built.method().name(),
-                            columns.iter().filter_map(|wo| column_name(*wo)).collect::<Vec<_>>().join(", "),
-                            predicate.map(|p| format!(" WHERE {}", p)).unwrap_or_default()
-                        ),
-                    ));
-                }
-                for g in indexes.gin().iter() {
-                    if let Some(source) = g.text.as_ref().filter(|s| s.ann) {
-                        defs.push((
-                            g.decl.name.clone(),
-                            format!(
-                                "CREATE INDEX {} ON {}.{} USING hnsw ({} {})",
-                                pg_ident(&g.decl.name),
-                                SCHEMA,
-                                pg_ident(name),
-                                source.columns.first().and_then(|wo| column_name(*wo)).unwrap_or_default(),
-                                g.metric().map_or("vector_l2_ops", |m| m.opclass())
-                            ),
-                        ));
-                        continue;
-                    }
-                    if let Some(source) = g.text.as_ref().filter(|s| s.trigram) {
-                        defs.push((
-                            g.decl.name.clone(),
-                            format!(
-                                "CREATE INDEX {} ON {}.{} USING gin ({} gin_trgm_ops)",
-                                pg_ident(&g.decl.name),
-                                SCHEMA,
-                                pg_ident(name),
-                                source.columns.first().and_then(|wo| column_name(*wo)).unwrap_or_default()
-                            ),
-                        ));
-                        continue;
-                    }
-                    if let Some(source) = &g.text {
-                        // As PostgreSQL prints an expression index: the
-                        // configuration cast to regconfig, each column
-                        // NULL-safe.
-                        let document = source
-                            .columns
-                            .iter()
-                            .filter_map(|wo| column_name(*wo))
-                            .map(|c| format!("COALESCE({c}, ''::text)"))
-                            .collect::<Vec<_>>()
-                            .join(" || ' '::text || ");
-                        defs.push((
-                            g.decl.name.clone(),
-                            format!(
-                                "CREATE INDEX {} ON {}.{} USING gin (to_tsvector('{}'::regconfig, {}))",
-                                pg_ident(&g.decl.name),
-                                SCHEMA,
-                                pg_ident(name),
-                                source.config.name(),
-                                document
-                            ),
-                        ));
-                        continue;
-                    }
-                    let class = match g.opclass {
-                        crate::core::jsonb::GinOpclass::Ops => "",
-                        crate::core::jsonb::GinOpclass::PathOps => " jsonb_path_ops",
-                    };
-                    defs.push((
-                        g.decl.name.clone(),
-                        format!(
-                            "CREATE INDEX {} ON {}.{} USING gin ({}{})",
-                            pg_ident(&g.decl.name),
-                            SCHEMA,
-                            pg_ident(name),
-                            column_name(g.column).unwrap_or_default(),
-                            class
-                        ),
-                    ));
-                }
+                let mut defs = index_definitions(name, &relation)?;
                 for d in declared.iter().filter(|d| d.table == *name) {
                     defs.push((
                         d.name.clone(),
@@ -2380,11 +2701,19 @@ async fn build(
                             SCHEMA,
                             pg_ident(name),
                             d.items,
-                            d.predicate.as_ref().map(|p| format!(" WHERE ({p})")).unwrap_or_default()
+                            d.predicate.as_ref().map(|p| format!(" WHERE {}", crate::core::sql_scan::in_own_parentheses(p))).unwrap_or_default()
                         ),
                     ));
                 }
-                for (index_name, def) in defs {
+                for (index_name, mut def) in defs {
+                    if let Some(form) = forms.iter().find(|f| f.table == *name && f.name == index_name) {
+                        def = form.applied(&def, &|column| relation.schema().fields.iter().any(|f| !f.is_deleted && f.name == column));
+                    }
+                    // As `pg_get_indexdef` prints it.
+                    if def.contains(" WHERE ") {
+                        let columns = crate::core::rql::catalog_model::typed_columns(&relation.schema(), &types);
+                        def = crate::core::rql::pg_spelling::index_definition(&def, &columns).map_or(def, |(printed, _)| printed);
+                    }
                     rows.push(format!(
                         "INSERT INTO {} (schemaname, tablename, indexname, tablespace, indexdef) \
                          VALUES ('{}', '{}', '{}', '', '{}')",
@@ -2440,9 +2769,10 @@ async fn build(
                 rows.push(format!(
                     "INSERT INTO {} (oid, datname, datdba, encoding, datcollate, \
                      datctype, datistemplate, datallowconn, datconnlimit, datlocprovider, \
-                     datlocale, daticulocale, daticurules, datacl, dattablespace) \
+                     datlocale, daticulocale, daticurules, datacl, dattablespace, datfrozenxid, \
+                     datminmxid, datcollversion) \
                      VALUES ({}, '{}', 10, 6, 'en_US.UTF-8', 'en_US.UTF-8', 'f', 't', -1, 'c', \
-                     NULL, NULL, NULL, {datacl}, 1663)",
+                     NULL, NULL, NULL, {datacl}, 1663, 0, 0, NULL)",
                     temp,
                     oid_of(name),
                     escape(name)
@@ -2454,7 +2784,7 @@ async fn build(
                      encoding BIGINT, datcollate TEXT, datctype TEXT, \
                      datistemplate BOOL, datallowconn BOOL, datconnlimit BIGINT, \
                      datlocprovider TEXT, datlocale TEXT, daticulocale TEXT, daticurules TEXT, datacl TEXT[], \
-                     dattablespace BIGINT)",
+                     dattablespace BIGINT, datfrozenxid BIGINT, datminmxid BIGINT, datcollversion TEXT)",
                     temp
                 ),
                 rows,
@@ -2475,6 +2805,7 @@ async fn build(
         other => return Err(format!("'{}' is not a catalogue relation", other)),
     };
 
+    with_system_columns(view, system, &mut create, &mut inserts);
     crate::core::cancel::note_temporary(database, &temp);
     crate::core::rql::executor::run_statement(&create, database, tx)
         .await
@@ -2514,7 +2845,7 @@ async fn measure_databases(
     database: &Arc<Database>,
     catalog: Option<&Arc<crate::core::database::catalog::DatabaseCatalog>>,
 ) -> Result<(), String> {
-    let everyone = crate::core::cancel::viewer().is_some_and(|v| v.superuser)
+    let everyone = crate::core::cancel::reader().is_some_and(|v| v.superuser)
         && crate::core::policy_hooks::session_is_process_admin(&database.name);
     let mut databases = vec![database.clone()];
     if everyone && let Some(catalog) = catalog {
@@ -2526,26 +2857,49 @@ async fn measure_databases(
     }
     let mut sizes = Vec::with_capacity(databases.len());
     for db in &databases {
-        let mut bytes = 0u64;
-        for name in db.relation_names() {
-            // Not a statement's own relation (a CTE's, a derived table's):
-            // it is in memory and gone when its statement ends. Counted, a
-            // database's size swung by whatever other sessions were reading
-            // at that moment (130 MB second to second under a rollup).
-            if name.starts_with(crate::core::rql::cte::TEMP_TABLE_PREFIX) || name.starts_with(TEMP_PREFIX) {
-                continue;
-            }
-            bytes += totals_of(db, &name).await.map(|t| t.bytes).unwrap_or(0);
-        }
-        sizes.push((db.name.clone(), bytes as i64));
+        sizes.push((db.name.clone(), database_bytes(db).await as i64));
     }
     crate::core::rql::catalog_model::set_database_sizes(sizes);
     Ok(())
 }
 
+/// The files of every relation `db` has, its internal catalogue tables too:
+/// what `pg_database_size` reports and a storage quota is held against.
+pub(crate) async fn database_bytes(db: &Arc<Database>) -> u64 {
+    let mut bytes = 0u64;
+    for name in db.relation_names() {
+        // Not a statement's own relation (a CTE's, a derived table's):
+        // it is in memory and gone when its statement ends. Counted, a
+        // database's size swung by whatever other sessions were reading
+        // at that moment (130 MB second to second under a rollup).
+        if name.starts_with(crate::core::rql::cte::TEMP_TABLE_PREFIX) || name.starts_with(TEMP_PREFIX) {
+            continue;
+        }
+        bytes += totals_of(db, &name).await.map(|t| t.bytes).unwrap_or(0);
+    }
+    bytes
+}
+
 pub(crate) async fn relation_size(database: &Arc<Database>, name: &str) -> Result<(u64, i64, u64), String> {
     let totals = totals_of(database, name).await?;
-    Ok((totals.bytes, live_and_dead(&totals).0, totals.index_bytes))
+    let live = live_and_dead(&totals).0.saturating_add(grouped_rows(database, name).await);
+    Ok((totals.bytes, live, totals.index_bytes))
+}
+
+/// The rows of a column-only table that no pointer record counts: those in
+/// its row groups. 0 for any other table, and for one whose groups cannot be
+/// read, which a query of it reports.
+pub(crate) async fn grouped_rows(database: &Arc<Database>, name: &str) -> i64 {
+    #[cfg(feature = "columnar")]
+    if let Some(Relation::Plain(table)) = database.relation(name)
+        && table.schema.special.is_column_only()
+    {
+        let rows = crate::core::columnar::store::grouped_rows(&*table).await.unwrap_or(0);
+        return i64::try_from(rows).unwrap_or(i64::MAX);
+    }
+    #[cfg(not(feature = "columnar"))]
+    let _ = (database, name);
+    0
 }
 
 /// One relation's figures through its [`SchemaView`]'s stats accessor: no
@@ -2583,6 +2937,9 @@ async fn totals_of(database: &Arc<Database>, name: &str) -> Result<crate::core::
 ///         either clamped to slots
 /// dead  = slots - live
 /// ```
+///
+/// A column-only table's rows in row groups have no slot: they are added to
+/// `live` after the clamp ([`grouped_rows`]).
 ///
 /// # Why not from dead bytes
 ///
@@ -2652,6 +3009,7 @@ async fn tuple_counts(
 ) -> Result<(i64, i64, crate::core::database::RelationTotals), String> {
     let totals = totals_of(database, name).await?;
     let (live, dead) = live_and_dead(&totals);
+    let live = live.saturating_add(grouped_rows(database, name).await);
     Ok((live, dead, totals))
 }
 
@@ -2696,12 +3054,200 @@ pub(crate) fn shared_declarations(schema: &crate::core::row::schema::TableSchema
     for f in schema.fields.iter().filter(|f| f.is_unique && !f.is_deleted && Some(f.write_order as u32) != pk) {
         out.push((implicit_key_name(&schema.name, &f.name), true, vec![f.write_order as u32], None));
     }
-    for key in schema.unique_keys.iter().filter(|k| !k.is_deleted) {
+    // (An exclusion constraint's index is listed from the constraint: what is
+    // built is over a part of its columns, or not at all.)
+    for key in schema.unique_keys.iter().filter(|k| !k.is_deleted && k.exclusion.is_none()) {
         if let Some(columns) = key.columns.iter().map(|c| by_name(c)).collect::<Option<Vec<u32>>>() {
             out.push((key.name.clone(), true, columns, key.predicate_display()));
         }
     }
     out
+}
+
+/// Every index `relation`, the table `name`, has: its name and the statement
+/// that would make it, as `pg_indexes` lists it. Those accepted without
+/// being built (`declared_indexes`) are not among them.
+pub(crate) fn index_definitions(name: &str, relation: &Relation) -> Result<Vec<(String, String)>, String> {
+    let Some((owned, _)) = index_set(relation)? else {
+        return Ok(Vec::new());
+    };
+    let indexes = owned.view();
+    let schema = relation.schema();
+    // An index keyed by a collation's companion is an index on
+    // its column, as it was declared.
+    let column_name = |wo: u32| {
+        schema
+            .fields
+            .iter()
+            .find(|f| f.write_order as u32 == wo && !f.is_deleted)
+            .map(|f| match crate::core::rql::collation::companion_of(&f.name) {
+                Some((base, _)) => pg_ident(base),
+                // An expression of a unique index, as it was
+                // written (`rql::expression_key`).
+                None if crate::core::rql::expression_key::is_column(&f.name) => {
+                    let expression = crate::core::rql::expression_key::shown(&f.name, &schema.generated);
+                    crate::core::rql::expression_key::as_key(&expression)
+                }
+                None => pg_ident(&f.name),
+            })
+    };
+    // As it was declared, not as the one index several declarations
+    // over the same columns share is built: a primary key was
+    // listed `USING hash` once its column had a hash index.
+    let declared_method = |name: &str| {
+        schema
+            .secondary_indexes
+            .iter()
+            .find(|d| !d.is_deleted && d.name.eq_ignore_ascii_case(name))
+            .map_or("btree", |d| d.method.name())
+    };
+    let nulls_of = |unique: bool, name: &str| {
+        if unique && crate::core::rql::unique_key::nulls_equal_in(schema, name) { " NULLS NOT DISTINCT" } else { "" }
+    };
+    let mut defs: Vec<(String, String)> = Vec::new();
+    let hidden = |name: &str| crate::core::rql::collation::kept_for_primary_key(&schema, name);
+    for index in indexes.list().iter() {
+        // A primary key over a text that ignores case has an index on the
+        // column and one on its companion, of one name.
+        if hidden(&index.decl.name) || crate::core::rql::exclusion::named(&schema, &index.decl.name).is_some() || defs.iter().any(|(listed, _)| listed.eq_ignore_ascii_case(&index.decl.name)) {
+            continue;
+        }
+        let columns: Vec<String> = match &index.path {
+            // An index over `doc->>'k'`, written as PostgreSQL
+            // writes an expression index: the expression in its
+            // own parentheses.
+            Some((document, steps)) => vec![format!(
+                "(({}))",
+                crate::core::jsonb::path_text(&column_name(*document).unwrap_or_default(), steps, true)
+            )],
+            None => index.columns.iter().filter_map(|(wo, _)| column_name(*wo)).collect(),
+        };
+        // A partial unique index is listed with its predicate, as
+        // PostgreSQL lists it. The index underneath holds every
+        // row; only the uniqueness is partial.
+        let predicate = schema
+            .unique_keys
+            .iter()
+            .find(|k| index.decl.unique && !k.is_deleted && k.name.eq_ignore_ascii_case(&index.decl.name))
+            .and_then(|k| k.predicate_display());
+        defs.push((
+            index.decl.name.clone(),
+            format!(
+                "CREATE {}INDEX {} ON {}.{} USING {} ({}){}{}",
+                if index.decl.unique { "UNIQUE " } else { "" },
+                pg_ident(&index.decl.name),
+                SCHEMA,
+                pg_ident(name),
+                if index.path.is_some() { index.method().name() } else { declared_method(&index.decl.name) },
+                columns.join(", "),
+                nulls_of(index.decl.unique, &index.decl.name),
+                predicate.map(|p| format!(" WHERE {}", p)).unwrap_or_default()
+            ),
+        ));
+    }
+    // A declaration over the columns of one already built shares
+    // that index, so the loop above never met it: a second
+    // `CREATE INDEX` on the same columns, a UNIQUE over indexed
+    // columns, a primary key under an earlier `CREATE INDEX (id)`.
+    // PostgreSQL lists each by its own name, and a migration tool
+    // that cannot find its index or the table's pkey creates it
+    // again or decides the key is gone.
+    for (index_name, unique, columns, predicate) in shared_declarations(&schema) {
+        if hidden(&index_name) || defs.iter().any(|(listed, _)| listed.eq_ignore_ascii_case(&index_name)) {
+            continue;
+        }
+        if !indexes.list().iter().any(|i| i.path.is_none() && i.decl.columns == columns) {
+            continue;
+        }
+        let method = declared_method(&index_name);
+        defs.push((
+            index_name.clone(),
+            format!(
+                "CREATE {}INDEX {} ON {}.{} USING {} ({}){}{}",
+                if unique { "UNIQUE " } else { "" },
+                pg_ident(&index_name),
+                SCHEMA,
+                pg_ident(name),
+                method,
+                columns.iter().filter_map(|wo| column_name(*wo)).collect::<Vec<_>>().join(", "),
+                nulls_of(unique, &index_name),
+                predicate.map(|p| format!(" WHERE {}", p)).unwrap_or_default()
+            ),
+        ));
+    }
+    for key in schema.unique_keys.iter().filter(|k| !k.is_deleted && k.exclusion.is_some()) {
+        let shown = |c: &str| crate::core::rql::exclusion::defined_column(c, &schema.generated);
+        defs.extend(crate::core::rql::exclusion::index_definition(key, name, shown).map(|definition| (key.name.clone(), definition)));
+    }
+    for g in indexes.gin().iter() {
+        if let Some(source) = g.text.as_ref().filter(|s| s.ann) {
+            defs.push((
+                g.decl.name.clone(),
+                format!(
+                    "CREATE INDEX {} ON {}.{} USING hnsw ({} {})",
+                    pg_ident(&g.decl.name),
+                    SCHEMA,
+                    pg_ident(name),
+                    source.columns.first().and_then(|wo| column_name(*wo)).unwrap_or_default(),
+                    g.metric().map_or("vector_l2_ops", |m| m.opclass())
+                ),
+            ));
+            continue;
+        }
+        if let Some(source) = g.text.as_ref().filter(|s| s.trigram) {
+            defs.push((
+                g.decl.name.clone(),
+                format!(
+                    "CREATE INDEX {} ON {}.{} USING gin ({} gin_trgm_ops)",
+                    pg_ident(&g.decl.name),
+                    SCHEMA,
+                    pg_ident(name),
+                    source.columns.first().and_then(|wo| column_name(*wo)).unwrap_or_default()
+                ),
+            ));
+            continue;
+        }
+        if let Some(source) = &g.text {
+            // As PostgreSQL prints an expression index: the
+            // configuration cast to regconfig, each column
+            // NULL-safe.
+            let document = source
+                .columns
+                .iter()
+                .filter_map(|wo| column_name(*wo))
+                .map(|c| format!("COALESCE({c}, ''::text)"))
+                .collect::<Vec<_>>()
+                .join(" || ' '::text || ");
+            defs.push((
+                g.decl.name.clone(),
+                format!(
+                    "CREATE INDEX {} ON {}.{} USING gin (to_tsvector('{}'::regconfig, {}))",
+                    pg_ident(&g.decl.name),
+                    SCHEMA,
+                    pg_ident(name),
+                    source.config.name(),
+                    document
+                ),
+            ));
+            continue;
+        }
+        let class = match g.opclass {
+            crate::core::jsonb::GinOpclass::Ops => "",
+            crate::core::jsonb::GinOpclass::PathOps => " jsonb_path_ops",
+        };
+        defs.push((
+            g.decl.name.clone(),
+            format!(
+                "CREATE INDEX {} ON {}.{} USING gin ({}{})",
+                pg_ident(&g.decl.name),
+                SCHEMA,
+                pg_ident(name),
+                column_name(g.column).unwrap_or_default(),
+                class
+            ),
+        ));
+    }
+    Ok(defs)
 }
 
 /// The indexes a table has and whether they are ready, or `None` when it has
@@ -2761,6 +3307,7 @@ fn oid_of(name: &str) -> i64 {
 }
 
 /// One sequence as the catalogue relations list it.
+#[derive(Debug, Clone)]
 pub(crate) struct SequenceRow {
     pub(crate) name: String,
     pub(crate) data_type: String,
@@ -2771,6 +3318,8 @@ pub(crate) struct SequenceRow {
     pub(crate) cycle: bool,
     pub(crate) cache: i64,
     pub(crate) last: Option<i64>,
+    /// The table whose column it is, for an implicit one: its owner's too.
+    pub(crate) table: Option<String>,
 }
 
 /// Every sequence of `database` as `tx` sees it: each explicit one with its
@@ -2798,6 +3347,7 @@ pub(crate) async fn sequence_rows(
             cycle: def.cycle,
             cache: def.cache,
             last,
+            table: None,
         });
     }
     for (name, table, column) in sequence_catalog::implicit_sequences(database) {
@@ -2829,6 +3379,7 @@ pub(crate) async fn sequence_rows(
             cycle: false,
             cache: 1,
             last: sequence::current(database.id, &name).filter(|v| *v > 0),
+            table: Some(table),
         });
     }
     out.sort_by(|a, b| a.name.cmp(&b.name));
@@ -2837,14 +3388,31 @@ pub(crate) async fn sequence_rows(
 
 /// Tables the engine keeps for itself, which PostgreSQL's catalogue would not
 /// list as user tables.
-/// The engine's own relations, which no catalogue view lists: the `__`
-/// ones, JSON shadow tables, and the role table every database holds (a
+/// The engine's own relations, which no catalogue view lists: its
+/// catalogues, a statement's and a session's temporary tables, the MySQL and
+/// SQL Server front ends' (`__rdb_tmp_`), what a transaction or a conversion
+/// sets aside, JSON shadow tables, and the role table every database holds (a
 /// client listing a new database's tables found `rdb_roles`, a table it never
 /// made; xorm, Doctrine and Liquibase diff against that list).
+///
+/// By their own prefixes, not by `__`: a client's `__t` is a table as any
+/// other, and `pg_dump`, which reads the list, left it out of the dump.
 pub(crate) fn is_internal(name: &str) -> bool {
-    name.starts_with("__")
-        || name.starts_with(crate::core::rql::json_map::SHADOW_TABLE_PREFIX)
-        || name.eq_ignore_ascii_case(crate::auth::ROLE_TABLE)
+    use crate::core::database::{PARTITION_FILE_PREFIX, block_ddl, rewrite};
+    name.eq_ignore_ascii_case(crate::auth::ROLE_TABLE)
+        || name.starts_with("__")
+            && [
+                "__rdb_",
+                crate::core::rql::cte::TEMP_TABLE_PREFIX,
+                TEMP_PREFIX,
+                crate::core::rql::json_map::SHADOW_TABLE_PREFIX,
+                PARTITION_FILE_PREFIX,
+                rewrite::BACKUP_PREFIX,
+                block_ddl::COPY_PREFIX,
+                block_ddl::ASIDE_PREFIX,
+            ]
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
 }
 
 /// Microseconds as a millisecond literal a `DOUBLE PRECISION` column accepts.
@@ -2859,9 +3427,9 @@ fn ms(micros: f64) -> String {
 }
 
 fn escape(text: &str) -> String {
-    // A name stored with its spaces stood in for (`sql_scan::spaced_identifiers`)
-    // is listed as it was written.
-    crate::core::sql_scan::shown_spaces(text).replace('\'', "''")
+    // A name stored with stand-ins (`sql_scan::stored_identifiers`) is listed
+    // as it was written, alone or in a definition.
+    crate::core::sql_scan::shown_sql(text).replace('\'', "''")
 }
 
 #[cfg(test)]
@@ -2936,6 +3504,84 @@ mod tests {
         assert!(out.ends_with("'pg_class'"), "{}", out);
     }
 
+    /// psql 16's `\d t` reads. Catches a trigger or a policy that turns the
+    /// whole `\d` into an error, or is left out of it.
+    #[test]
+    fn the_parts_of_psqls_details_with_no_counterpart_are_written_out() {
+        let triggers = "SELECT t.tgname, pg_get_triggerdef(t.oid, true), t.tgenabled, t.tgisinternal,\n  \
+             CASE WHEN t.tgparentid != 0 THEN\n    (SELECT u.tgrelid::regclass FROM pg_trigger AS u, \
+             pg_partition_ancestors(t.tgparentid) WITH ORDINALITY AS a(relid, depth)\n     WHERE u.tgname = t.tgname \
+             AND u.tgrelid = a.relid AND u.tgparentid = 0 ORDER BY a.depth LIMIT 1)\n  END AS parent\nFROM pg_trigger t\n\
+             WHERE t.tgrelid = '5' AND (NOT t.tgisinternal OR (t.tgisinternal AND t.tgenabled = 'D') \n    \
+             OR EXISTS (SELECT 1 FROM pg_catalog.pg_depend WHERE objid = t.oid \n        \
+             AND refclassid = 'pg_catalog.pg_trigger'::regclass))\nORDER BY 1";
+        assert_eq!(
+            psql_details(triggers).as_deref(),
+            Some(
+                "SELECT t.tgname, pg_get_triggerdef(t.oid, true), t.tgenabled, t.tgisinternal,\n  NULL AS parent\n\
+                 FROM pg_trigger t\nWHERE t.tgrelid = '5' AND (NOT t.tgisinternal OR (t.tgisinternal AND t.tgenabled = 'D'))\n\
+                 ORDER BY 1"
+            )
+        );
+        assert_eq!(
+            psql_details(
+                "SELECT t.tgname, __regclass_name(CASE WHEN t.tgparentid != 0 THEN (SELECT u.tgrelid::regclass FROM pg_trigger AS u) \
+                 END) AS parent FROM pg_trigger t"
+            )
+            .as_deref(),
+            Some("SELECT t.tgname, NULL AS parent FROM pg_trigger t")
+        );
+        assert_eq!(psql_details("SELECT tgname FROM pg_trigger"), None);
+        assert!(empty_answer("SELECT array(SELECT 1) FROM pg_trigger t", &[]).is_some());
+        assert_eq!(empty_answer("SELECT array(SELECT 1) FROM pg_trigger t", &["pg_trigger"]), None);
+    }
+
+    /// Catches `xmin` built for a relation that has its own, and a value
+    /// under the wrong name.
+    #[test]
+    fn a_named_system_column_is_added_to_every_row() {
+        let system = SystemColumns::named_in(&words_of("SELECT oid, xmin, tableoid FROM pg_class"));
+        let mut create = "CREATE TABLE x (oid BIGINT)".to_string();
+        let mut inserts = vec!["INSERT INTO x (oid) VALUES (5)".to_string()];
+        with_system_columns("pg_class", system, &mut create, &mut inserts);
+        assert_eq!(create, "CREATE TABLE x (oid BIGINT, xmin BIGINT, tableoid BIGINT)");
+        assert_eq!(inserts, ["INSERT INTO x (oid, xmin, tableoid) VALUES (5, 1, 1259)"]);
+        let mut create = "CREATE TABLE x (xmin BIGINT)".to_string();
+        with_system_columns("pg_replication_slots", SystemColumns { xmin: true, tableoid: false }, &mut create, &mut []);
+        assert_eq!(create, "CREATE TABLE x (xmin BIGINT)");
+    }
+
+    /// The `VALUES` is a `SELECT` by the time the casts are read
+    /// (`set_branches::values_as_selects`): `psql`'s `\d t` needs both.
+    #[test]
+    fn the_ancestors_of_a_table_are_the_table_in_either_spelling() {
+        let psql = "SELECT 1 FROM c WHERE confrelid IN (SELECT pg_partition_ancestors('16384')\n                      UNION ALL VALUES ('16384'::regclass)) AND contype = 'f'";
+        let read = crate::core::rql::set_branches::values_as_selects(psql).unwrap();
+        for sql in [psql, &read] {
+            let out = rewrite_reg_casts(sql);
+            assert!(out.contains("confrelid IN (") && out.contains("16384"), "{out}");
+            assert!(!out.contains("pg_partition_ancestors") && !out.contains("SELECT 16384"), "{out}");
+        }
+    }
+
+    /// Catches the label `__regclass_name` a client reading by name misses.
+    #[test]
+    fn a_regclass_item_keeps_its_columns_name() {
+        let r = |sql: &str| rewrite_reg_casts(sql);
+        for of in ["VALUES (7)", "SELECT 7 AS column1"] {
+            let asked = format!("SELECT 1 FROM c WHERE confrelid IN (SELECT pg_partition_ancestors('7')\n  UNION ALL {of}) AND contype = 'f'");
+            assert_eq!(r(&asked), "SELECT 1 FROM c WHERE confrelid IN (7) AND contype = 'f'");
+        }
+        assert_eq!(r("SELECT oid::regclass FROM pg_class"), "SELECT __regclass_name(oid) AS oid FROM pg_class");
+        assert_eq!(r("SELECT c.oid::regclass::text, 1 FROM pg_class c"), "SELECT __regclass_name(c.oid) AS oid, 1 FROM pg_class c");
+        assert_eq!(r("SELECT oid::regclass AS t FROM pg_class"), "SELECT __regclass_name(oid) AS t FROM pg_class");
+        assert_eq!(r("SELECT oid::regclass::oid AS t FROM pg_class"), "SELECT oid AS t FROM pg_class");
+        assert_eq!(r("SELECT oid::regclass::bigint AS t FROM pg_class"), "SELECT oid::bigint AS t FROM pg_class");
+        assert_eq!(r("SELECT a.\"attrelid\"::regclass::oid AS t FROM pg_attribute a"), "SELECT a.\"attrelid\" AS t FROM pg_attribute a");
+        assert_eq!(r("SELECT 1 FROM pg_class WHERE relname::regclass::oid = 1"), "SELECT 1 FROM pg_class WHERE relname::oid = 1");
+        assert_eq!(r("SELECT 1 FROM c WHERE oid::regclass = 'a'"), "SELECT 1 FROM c WHERE __regclass_name(oid) = 'a'");
+    }
+
     #[test]
     fn a_name_that_merely_contains_the_view_is_left_alone() {
         let out = replace_relation("SELECT * FROM pg_classroom", "pg_class", "__cat_1");
@@ -2985,12 +3631,15 @@ mod tests {
     fn the_engines_own_tables_are_not_user_tables() {
         assert!(is_internal("__cte_x_0_ab"));
         assert!(is_internal("__json_users_doc_1234"));
-        assert!(!is_internal("users"));
+        for own in ["__rdb_views", "__rdb_tmp_tds_1_2_t", "__cat_tables_1f", "__txd_3_1", "rdb_roles"] {
+            assert!(is_internal(own), "{own}");
+        }
+        assert!(!is_internal("users") && !is_internal("__users"));
     }
 
     #[test]
     fn every_listed_view_is_recognised_with_or_without_a_qualifier() {
-        for view in VIEWS {
+        for view in all_views() {
             // A qualifier-only view is deliberately *not* recognised bare:
             // `columns` is a keyword in `SHOW COLUMNS FROM t` and an ordinary
             // table name besides. See `QUALIFIED_ONLY`.
@@ -3010,7 +3659,7 @@ mod tests {
     /// under a qualifier. A view added outside that would be skipped by it.
     #[test]
     fn every_view_is_one_the_cheap_guard_can_see() {
-        for view in VIEWS {
+        for view in all_views() {
             assert!(view.starts_with("pg_") || needs_qualifier(view), "{view}");
             assert!(may_name_a_view(&format!("SELECT * FROM {}", if needs_qualifier(view) { format!("information_schema.{view}") } else { view.to_uppercase() })));
         }

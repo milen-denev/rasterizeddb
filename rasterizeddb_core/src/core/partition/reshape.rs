@@ -171,6 +171,7 @@ async fn append(target: &mut CopyTarget, versions: Vec<RawVersion>) -> io::Resul
     crate::core::shard_hooks::check_stamp(
         d.guard.as_ref().and_then(|g| g.stamped_range()),
         crate::core::shard_hooks::StampOp::ReshapeAppend,
+        &target.table.schema.name,
     )?;
     let mut txn = d.io_rows.begin_txn();
     for mut v in versions {
@@ -555,7 +556,10 @@ fn done(toks: &[Tok<'_>], i: usize, verb: &str) -> Result<(), String> {
 /// (2026-11-12; applied at once with a warning before).
 pub fn restructure_verb(sql: &str) -> Option<&'static str> {
     // Asked of every statement: only `ALTER` and `CREATE` can reshape, and
-    // the others are not tokenised three times to learn that.
+    // the others are not tokenised three times to learn that. Without its
+    // comments, as it is run: one behind a note was given a block of its own.
+    let plain = crate::core::sql_scan::plain_schema_change(sql);
+    let sql = plain.as_deref().unwrap_or(sql);
     let head = sql.trim_start();
     if !crate::core::sql_scan::starts_with_keyword(head, "ALTER") && !crate::core::sql_scan::starts_with_keyword(head, "CREATE") {
         return None;
@@ -832,6 +836,19 @@ mod parse_tests {
         ] {
             assert!(parse_alter(sql).is_none() && parse_move(sql).is_none(), "{sql}");
         }
+    }
+
+    #[test]
+    fn a_restructure_is_known_behind_a_comment() {
+        for sql in [
+            "ALTER TABLE t MERGE PARTITIONS FOR (k = 1), FOR (k = 2)",
+            "-- n\nALTER TABLE t MERGE PARTITIONS FOR (k = 1), FOR (k = 2)",
+            "ALTER /* n */ TABLE t PARTITION BY HASH (a, b)",
+            "/* n */ CREATE INDEX i ON t USING partition (k)",
+        ] {
+            assert!(restructure_verb(sql).is_some(), "{sql}");
+        }
+        assert_eq!(restructure_verb("/* n */ ALTER TABLE t ADD COLUMN a INT, ADD COLUMN b INT"), None);
     }
 
     #[test]

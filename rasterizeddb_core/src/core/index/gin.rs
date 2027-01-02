@@ -160,7 +160,24 @@ pub enum GinQuery {
     /// `width`: how wide the graph is walked (`hnsw.ef_search`), 0 for
     /// this index's own choice.
     Nearest { query: Vec<u32>, ef: usize, width: usize },
+    /// Every row whose vector is near enough to `query` for a search by
+    /// meaning to find it (`search::query::SIMILARITY_FLOOR`), by comparing
+    /// each vector of a cosine index.
+    Alike { query: Vec<u32> },
 }
+
+/// What the vectors an index holds may be off the rows' own by, as a cosine:
+/// they are kept in fewer bits.
+const COSINE_SLACK: f32 = 0.02;
+
+/// How many rows a key index may leave of a table for a search by meaning
+/// to read them all, rather than compare every vector the table has.
+const FEW_ROWS: usize = 4096;
+
+/// How many of them [`search_top`] compares one by one rather than walk the
+/// graph for: the walk finds the nearest of the whole table, which may all
+/// be rows the key index leaves out.
+const WEIGHED_ROWS: usize = 65_536;
 
 /// What a full-text index reduces a row to: the lexemes of
 /// `to_tsvector(<configuration>, <column>)` for each of `columns`.
@@ -646,6 +663,16 @@ impl GinIndex {
         self.set_present(slot, true);
     }
 
+    /// Takes `slots`, about to be forgotten, off the unkeyed list in one pass.
+    pub(super) fn forget_unkeyed(&self, proof: Proof<'_>, slots: &[u64]) {
+        crate::core::index_store::census::mutation(proof, self as *const Self as usize, "GinIndex::forget_unkeyed");
+        if self.unkeyed.read().is_empty() {
+            return;
+        }
+        let gone: std::collections::HashSet<u64> = slots.iter().copied().collect();
+        self.unkeyed.write().retain(|s| !gone.contains(s));
+    }
+
     /// Forgets a reclaimed slot. See the module notes on why the lists keep
     /// it until a compaction.
     pub fn forget(&self, proof: Proof<'_>, slot: u64) {
@@ -653,7 +680,9 @@ impl GinIndex {
         if !self.holds(slot) {
             return;
         }
-        self.unkeyed.write().retain(|s| *s != slot);
+        if !self.unkeyed.read().is_empty() {
+            self.unkeyed.write().retain(|s| *s != slot);
+        }
         self.set_present(slot, false);
         if let Some(graph) = &self.graph {
             graph.remove(slot);
@@ -1112,6 +1141,14 @@ impl GinIndex {
                 out.dedup();
                 return Some(out);
             }
+            GinQuery::Alike { query } => {
+                let query: Vec<f32> = query.iter().map(|bits| f32::from_bits(*bits)).collect();
+                let least = crate::core::search::query::SIMILARITY_FLOOR - COSINE_SLACK;
+                // Forgotten slots the graph still holds count towards the
+                // bound until they are left out below.
+                let found = self.graph.as_ref()?.alike(&query, least, cap.saturating_add(forgotten))?;
+                found.into_iter().filter(|s| live(*s)).collect()
+            }
         };
         out.extend(self.unkeyed.read().iter().copied().filter(|s| live(*s)));
         out.sort_unstable();
@@ -1135,9 +1172,10 @@ impl GinIndex {
     /// at a time: no list is searched, and the presence bits drop every
     /// forgotten slot in one pass at the end.
     pub fn lookup_dense(&self, query: &GinQuery, n_slots: u64, limit: usize) -> Option<Vec<u64>> {
-        // A search's candidates are a short list by construction: as bits.
-        if matches!(query, GinQuery::Nearest { .. }) {
-            let slots = self.lookup(query, usize::MAX)?;
+        // A search's candidates are a short list by construction, and the
+        // rows near enough in meaning are found as one: as bits.
+        if matches!(query, GinQuery::Nearest { .. } | GinQuery::Alike { .. }) {
+            let slots = self.lookup(query, if matches!(query, GinQuery::Alike { .. }) { limit } else { usize::MAX })?;
             let mut words = vec![0u64; crate::core::filter::bitmap_words(n_slots)];
             for s in slots.into_iter().filter(|s| *s < n_slots) {
                 words[(s / 64) as usize] |= 1 << (s % 64);
@@ -1196,7 +1234,7 @@ impl GinIndex {
                     }
                 }
             }
-            GinQuery::Nearest { .. } => return None,
+            GinQuery::Nearest { .. } | GinQuery::Alike { .. } => return None,
             GinQuery::Any(items) => {
                 if items.is_empty() {
                     return None;
@@ -1258,6 +1296,11 @@ impl GinIndex {
                 let bound = (*ef).min(self.live.load(Ordering::Relaxed) as usize).saturating_add(unkeyed);
                 return (bound, bound);
             }
+            // Known only once every vector is compared.
+            GinQuery::Alike { .. } => {
+                let bound = (self.live.load(Ordering::Relaxed) as usize).saturating_add(unkeyed);
+                return (bound, bound);
+            }
             GinQuery::All(items) | GinQuery::Any(items) if items.is_empty() => return (usize::MAX, usize::MAX),
             GinQuery::All(items) | GinQuery::Any(items) => items,
         };
@@ -1265,7 +1308,7 @@ impl GinIndex {
         let cost = lens.iter().fold(unkeyed, |a, b| a.saturating_add(*b));
         let estimate = match query {
             GinQuery::All(_) => lens.iter().copied().min().unwrap_or(0) + unkeyed,
-            GinQuery::Any(_) | GinQuery::Nearest { .. } => cost,
+            GinQuery::Any(_) | GinQuery::Nearest { .. } | GinQuery::Alike { .. } => cost,
         };
         (estimate, cost)
     }
@@ -1304,7 +1347,7 @@ pub fn keys_query(keys: &[String], all: bool) -> GinQuery {
 // ---------------------------------------------------------------------------
 
 use crate::core::db_type::DbType;
-use crate::core::tokenizer::query_tokenizer::Token;
+use crate::core::tokenizer::query_tokenizer::{NumericValue, Token};
 
 /// A `WHERE` clause as far as an inverted index can read it: its JSON
 /// operators under the clause's `AND`/`OR` structure, everything else opaque.
@@ -1344,15 +1387,85 @@ pub enum JsonOp {
     /// vector index over the column built for that metric, with
     /// candidates: never every row that qualifies, since every row does.
     Nearest { query: Vec<u32>, limit: usize, width: usize, metric: crate::core::vector_graph::AnnMetric },
+    /// Every row near enough to a vector, by cosine, for a search by
+    /// meaning to find it ([`search_leaf`]): what other conditions choose
+    /// among, where the nearest few could all be rows they drop. Answered
+    /// by the column's cosine index.
+    Alike { query: Vec<u32> },
+}
+
+impl JsonExpr {
+    /// Whether answering it compares every vector of an index.
+    pub fn compares_every_vector(&self) -> bool {
+        match self {
+            JsonExpr::Leaf { op: JsonOp::Alike { .. }, .. } => true,
+            JsonExpr::And(children) | JsonExpr::Or(children) => children.iter().any(JsonExpr::compares_every_vector),
+            _ => false,
+        }
+    }
+}
+
+/// Whether a key index that leaves `rows` rows leaves few enough for a
+/// search by meaning to read them all.
+pub fn few_rows(rows: usize) -> bool {
+    rows <= FEW_ROWS
+}
+
+/// Whether the clause has a condition besides one search: anything joined
+/// to it but the guard the rewriter puts beside a search of one nullable
+/// column, which drops no row the search finds. A NULL test of any other
+/// column, or of one of several searched, is a condition like another.
+fn has_other_conditions(tokens: &[Token]) -> bool {
+    use crate::core::rql::nullable::is_flag;
+    let mut evaluated = tokens.iter().filter_map(|t| match t {
+        Token::Evaluated(operand) => Some(operand),
+        _ => None,
+    });
+    let searched = match (evaluated.next(), evaluated.next()) {
+        (Some(operand), None) => {
+            let mut flags = operand
+                .schema
+                .iter()
+                .filter(|f| is_flag(&f.name) && operand.reads.iter().any(|(order, _)| *order == f.write_order));
+            match (flags.next(), flags.next()) {
+                (Some(flag), None) => Some(flag.name.as_str()),
+                _ => None,
+            }
+        }
+        _ => None,
+    };
+    let zero = |n: &NumericValue| {
+        matches!(
+            n,
+            NumericValue::I8(0) | NumericValue::I16(0) | NumericValue::I32(0) | NumericValue::I64(0) | NumericValue::U8(0) | NumericValue::U64(0)
+        )
+    };
+    let guard = |atom: &[Token]| {
+        matches!(atom, [Token::Ident((name, ..)), Token::Op(op), Token::Number(n), rest @ ..]
+            if Some(name.as_str()) == searched && op == "=" && zero(n) && rest.iter().all(|t| matches!(t, Token::RPar)))
+    };
+    tokens
+        .split(|t| matches!(t, Token::Next(_)))
+        .map(|atom| {
+            let start = atom.iter().take_while(|t| matches!(t, Token::LPar)).count();
+            &atom[start..]
+        })
+        .filter(|atom| !guard(atom))
+        .count()
+        > 1
 }
 
 /// Reads the inverted-index predicates out of a tokenized `WHERE` clause.
 /// Same grammar as `sarg`'s extractor: `AND` binds tighter than `OR`,
 /// parentheses group, and the tokenizer has no `NOT`. `None` when the
 /// structure could not be read.
-pub fn parse_json_where(tokens: &[Token]) -> Option<JsonExpr> {
+///
+/// `every`: a search by meaning is to be answered with every row near
+/// enough, as it is whenever other conditions choose among its rows.
+pub fn parse_json_where(tokens: &[Token], every: bool) -> Option<JsonExpr> {
     struct P<'a> {
         toks: &'a [Token],
+        every: bool,
         pos: usize,
         bad: bool,
     }
@@ -1417,13 +1530,13 @@ pub fn parse_json_where(tokens: &[Token]) -> Option<JsonExpr> {
             }
             let start = self.pos;
             self.skip_to_separator();
-            leaf(&self.toks[start..self.pos])
+            leaf(&self.toks[start..self.pos], self.every)
         }
     }
     if tokens.is_empty() {
         return None;
     }
-    let mut p = P { toks: tokens, pos: 0, bad: false };
+    let mut p = P { toks: tokens, every: every || has_other_conditions(tokens), pos: 0, bad: false };
     let root = p.or();
     if p.bad || p.pos != tokens.len() {
         return None;
@@ -1433,12 +1546,12 @@ pub fn parse_json_where(tokens: &[Token]) -> Option<JsonExpr> {
 
 /// One `[jsonb column, operator, literal]` conjunct, a full-text match
 /// ([`text_leaf`]), or opaque.
-fn leaf(toks: &[Token]) -> JsonExpr {
+fn leaf(toks: &[Token], every: bool) -> JsonExpr {
     if let [Token::Evaluated(operand), Token::Op(eq), truth] = toks
         && eq == "="
         && is_true(truth)
     {
-        if let Some(leaf) = search_leaf(&operand.expr) {
+        if let Some(leaf) = search_leaf(&operand.expr, every) {
             return leaf;
         }
         return match nearest_leaf(&operand.expr) {
@@ -1520,7 +1633,14 @@ pub fn array_leaf(column: u32, op: &str, lit: &str) -> JsonExpr {
 /// vector's neighbours in each semantic column's graph. What the index
 /// cannot tell (an excluded word, a phrase's order) the row's own check
 /// decides.
-fn search_leaf(expr: &crate::core::rql::expr::Expr) -> Option<JsonExpr> {
+///
+/// The neighbours are the nearest [`Compiled::neighbours`] of the table when
+/// the search is the clause's only condition. With `every`, or for a call
+/// that names no number (a join's, a query's inside another), they are all
+/// the rows near enough to match.
+///
+/// [`Compiled::neighbours`]: crate::core::search::query::Compiled
+fn search_leaf(expr: &crate::core::rql::expr::Expr, every: bool) -> Option<JsonExpr> {
     use crate::core::rql::expr::{Expr, TextFunc};
     use crate::core::rql::pg_functions::PgFunc;
     use crate::core::search::query::{self, Mode, Options};
@@ -1575,11 +1695,15 @@ fn search_leaf(expr: &crate::core::rql::expr::Expr) -> Option<JsonExpr> {
                 .filter_map(|(_, v)| *v)
                 .map(|column| JsonExpr::Leaf {
                     column,
-                    op: JsonOp::Nearest {
-                        query: vector.iter().map(|x| x.to_bits()).collect(),
-                        limit: compiled.neighbours,
-                        width: 0,
-                        metric: crate::core::vector_graph::AnnMetric::Cosine,
+                    op: if every || compiled.neighbours == 0 {
+                        JsonOp::Alike { query: vector.iter().map(|x| x.to_bits()).collect() }
+                    } else {
+                        JsonOp::Nearest {
+                            query: vector.iter().map(|x| x.to_bits()).collect(),
+                            limit: compiled.neighbours,
+                            width: 0,
+                            metric: crate::core::vector_graph::AnnMetric::Cosine,
+                        }
                     },
                 })
                 .collect(),
@@ -1606,6 +1730,13 @@ fn search_leaf(expr: &crate::core::rql::expr::Expr) -> Option<JsonExpr> {
 /// (`search::ranks::top`), `factor` times the page so that rows deleted
 /// since, or dropped by another condition, do not leave it short; `within`
 /// is what a key index leaves of the table. `None` when they cannot.
+///
+/// `alone`: the search is the statement's only condition. With another one,
+/// a page the proposals leave short is always worth asking again
+/// ([`Top::cut`](crate::core::search::ranks::Top)), unless every row that
+/// could match was proposed: the graph's walk finds the nearest rows of the
+/// whole table, whatever the condition thinks of them.
+#[allow(clippy::too_many_arguments)]
 pub fn search_top<'a>(
     indexes: impl Iterator<Item = &'a GinIndex> + Clone,
     key: &crate::core::rql::expr::Expr,
@@ -1613,6 +1744,7 @@ pub fn search_top<'a>(
     cap: usize,
     factor: usize,
     ties: bool,
+    alone: bool,
 ) -> Option<crate::core::search::ranks::Top> {
     use crate::core::rql::expr::{Expr, TextFunc};
     use crate::core::rql::pg_functions::PgFunc;
@@ -1679,11 +1811,49 @@ pub fn search_top<'a>(
         }
         at += if column.semantic { 3 } else { 2 };
     }
-    // The `near` nearest of each graph, in slot order.
-    let nearest = |near: usize| -> Option<Vec<u64>> {
+    use crate::core::search::query::{SIMILARITY_CEILING, SIMILARITY_FLOOR};
+    let least = SIMILARITY_FLOOR - COSINE_SLACK;
+    // The `near` nearest of each graph, in slot order, and whether no other
+    // row is near enough in meaning to match.
+    let nearest = |near: usize| -> Option<(Vec<u64>, bool)> {
+        // Few enough rows are left by a key index: each is compared.
+        if let Some(rows) = within.filter(|rows| rows.len() <= WEIGHED_ROWS) {
+            let mut best: Vec<f32> = vec![f32::NEG_INFINITY; rows.len()];
+            for graph in &graphs {
+                let alike = graph.graph.as_ref()?.similarities(vector, rows)?;
+                for (best, alike) in best.iter_mut().zip(alike) {
+                    *best = best.max(alike.unwrap_or(f32::NEG_INFINITY));
+                }
+                // One whose vector the graph could not take is read.
+                for slot in graph.unkeyed.read().iter() {
+                    if let Ok(at) = rows.binary_search(slot) {
+                        best[at] = f32::INFINITY;
+                    }
+                }
+            }
+            let mut ranked: Vec<f32> = best.iter().copied().filter(|alike| *alike > least).collect();
+            let all = ranked.len() <= near;
+            // Every row as near as the last one kept: a further sort key
+            // may choose among them.
+            let bar = if all {
+                least
+            } else {
+                ranked.select_nth_unstable_by(near - 1, |a, b| b.total_cmp(a));
+                ranked[near - 1]
+            };
+            let kept = |alike: f32| alike > least && alike >= bar;
+            return Some((rows.iter().zip(&best).filter(|(_, alike)| kept(**alike)).map(|(slot, _)| *slot).collect(), all));
+        }
         let mut out: Vec<u64> = Vec::new();
+        // The walk is approximate. With another condition its word that
+        // nothing else is near enough is not taken; without one it is only
+        // when it reached every vector, or, walked wide, one too far to match.
+        let mut all = alone;
         for graph in &graphs {
             let found = graph.lookup(&GinQuery::Nearest { query: bits.clone(), ef: near, width: near.saturating_mul(4).max(160) }, usize::MAX)?;
+            all = all
+                && (found.len() >= graph.graph.as_ref()?.len()
+                    || factor >= 48 && graph.graph.as_ref()?.similarities(vector, &found)?.into_iter().flatten().any(|alike| alike < least));
             match within {
                 Some(within) => out.extend(found.into_iter().filter(|s| within.binary_search(s).is_ok())),
                 None => out.extend(found),
@@ -1691,18 +1861,20 @@ pub fn search_top<'a>(
         }
         out.sort_unstable();
         out.dedup();
-        Some(out)
+        Some((out, all))
     };
     // What the words proposed, with each row's score by them.
     let by_words: Option<Vec<(u64, f32)>> = (compiled.mode == Mode::Hybrid && top.scores.len() == top.slots.len() && !graphs.is_empty())
         .then(|| top.slots.iter().copied().zip(top.scores.iter().copied()).collect());
-    let words_cut = top.cut;
+    let words_cut = compiled.mode == Mode::Hybrid && top.cut;
     top.scores = Vec::new();
     top.cut = true;
     let Some(by_words) = by_words else {
-        top.slots.extend(nearest(near)?);
+        let (close, all) = nearest(near)?;
+        top.slots.extend(close);
         top.slots.sort_unstable();
         top.slots.dedup();
+        top.cut = words_cut || !all;
         return Some(top);
     };
     // Words and meaning together: both sides' rows are weighed here by
@@ -1715,7 +1887,6 @@ pub fn search_top<'a>(
     // The graph is first asked for a page only. That is enough when no row
     // outside both sides' proposals could reach the page; when one could,
     // the graph is asked again as deep as the words were.
-    use crate::core::search::query::{SIMILARITY_CEILING, SIMILARITY_FLOOR};
     let page = cap.saturating_mul(factor.max(1)).max(16);
     let ratio = compiled.ratio;
     let beyond = if words_cut { by_words.iter().map(|(_, s)| *s).filter(|s| s.is_finite()).fold(f32::INFINITY, f32::min) } else { 0.0 };
@@ -1725,7 +1896,9 @@ pub fn search_top<'a>(
     let narrow = if within.is_some() { near } else { page.min(near) };
     for (attempt, deep) in [narrow, near].into_iter().enumerate() {
         let last = attempt == 1 || narrow == near;
-        let close = nearest(deep)?;
+        let (close, all) = nearest(deep)?;
+        // Whether a row that matches may be in neither side's proposals.
+        let cut = words_cut || !all;
         let mut slots: Vec<u64> = words.iter().chain(&close).copied().collect();
         slots.sort_unstable();
         slots.dedup();
@@ -1753,11 +1926,12 @@ pub fn search_top<'a>(
                 };
             }
             // A graph that proposed none says nothing of the others.
-            past = past.max(if proposed == 0 { 1.0 } else { least });
+            past = past.max(if all { 0.0 } else if proposed == 0 { 1.0 } else { least });
         }
         if !weighed {
             top.slots = slots;
             if last {
+                top.cut = cut;
                 return Some(top);
             }
             continue;
@@ -1766,6 +1940,7 @@ pub fn search_top<'a>(
             // Too few weighed to say what the page's last row scores.
             top.slots = slots;
             if last {
+                top.cut = cut;
                 return Some(top);
             }
             continue;
@@ -1774,6 +1949,9 @@ pub fn search_top<'a>(
             // A row neither side proposed could be in the page.
             continue;
         }
+        // A row left out as worse than the page is wanted once another
+        // condition has dropped rows of the page.
+        top.cut = cut || keep.contains(&false);
         let mut keep = keep.into_iter();
         top.slots = slots;
         top.slots.retain(|_| keep.next().unwrap_or(true));
@@ -2081,6 +2259,7 @@ impl GinIndex {
             (JsonOp::Trigrams(_), Some(source)) => source.trigram,
             (JsonOp::Elements { .. }, Some(source)) => source.elements,
             (JsonOp::Nearest { metric, .. }, Some(source)) => source.ann && self.metric() == Some(*metric),
+            (JsonOp::Alike { .. }, Some(source)) => source.ann && self.metric() == Some(crate::core::vector_graph::AnnMetric::Cosine),
             _ => false,
         }
     }
@@ -2094,6 +2273,7 @@ impl GinIndex {
             JsonOp::Elements { items, all: true } => Some(GinQuery::All(items.clone())),
             JsonOp::Elements { items, all: false } => Some(GinQuery::Any(items.clone())),
             JsonOp::Nearest { query, limit, width, .. } => Some(GinQuery::Nearest { query: query.clone(), ef: *limit, width: *width }),
+            JsonOp::Alike { query } => Some(GinQuery::Alike { query: query.clone() }),
         }
     }
 }
@@ -2234,19 +2414,19 @@ mod tests {
         // a = 1 AND doc @> '{"x":1}'
         let mut toks = vec![other.clone(), T::Op("=".into()), T::Number(crate::core::tokenizer::query_tokenizer::NumericValue::I64(1)), and()];
         toks.extend(contains(r#"{"x":1}"#));
-        let e = parse_json_where(&toks).unwrap();
+        let e = parse_json_where(&toks, false).unwrap();
         assert!(matches!(&e, JsonExpr::And(v) if v.len() == 2 && v[0] == JsonExpr::Opaque && matches!(v[1], JsonExpr::Leaf { column: 3, .. })));
         // doc @> 'x' OR n = 1: one opaque branch, so the OR cannot be answered.
         let mut toks = contains(r#"{"x":1}"#);
         toks.push(or());
         toks.extend([other.clone(), T::Op("=".into()), T::Number(crate::core::tokenizer::query_tokenizer::NumericValue::I64(1))]);
-        assert!(matches!(parse_json_where(&toks).unwrap(), JsonExpr::Or(_)));
+        assert!(matches!(parse_json_where(&toks, false).unwrap(), JsonExpr::Or(_)));
         // Not a document: opaque, never a guess.
-        assert_eq!(parse_json_where(&contains("{not json")).unwrap(), JsonExpr::Opaque);
+        assert_eq!(parse_json_where(&contains("{not json"), false).unwrap(), JsonExpr::Opaque);
         // Unbalanced: declined.
         let mut toks = vec![T::LPar];
         toks.extend(contains("{}"));
-        assert_eq!(parse_json_where(&toks), None);
+        assert_eq!(parse_json_where(&toks, false), None);
     }
 
     /// The planner asks the index with the smallest estimate first and takes
@@ -2529,7 +2709,7 @@ mod tests {
                     // A union is counted before its duplicates go, so it may
                     // decline early; declining is always allowed.
                     GinQuery::Any(_) => assert!(g.lookup(&query, size).is_none_or(|a| a.len() == size)),
-                    GinQuery::Nearest { .. } => {}
+                    GinQuery::Nearest { .. } | GinQuery::Alike { .. } => {}
                 }
                 if size > 0 {
                     assert_eq!(g.lookup(&query, size - 1), None, "{query:?} below its size");
@@ -2954,7 +3134,7 @@ mod text_planning {
         let s = schema();
         let rewritten = crate::core::tokenizer::predicate_rewrite::rewrite_scan_where(clause, &s).unwrap();
         let tokens = crate::core::tokenizer::query_tokenizer::try_tokenize(&rewritten, &s).unwrap();
-        parse_json_where(&tokens)
+        parse_json_where(&tokens, false)
     }
 
     fn lexeme(simple: bool, columns: &[u32], word: &str) -> JsonExpr {

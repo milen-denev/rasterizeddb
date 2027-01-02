@@ -13,6 +13,7 @@
 
 use super::pg_client::PgConnection;
 use super::types::SourceColumn;
+use crate::core::rql::foreign_key::Deferral;
 
 /// A table to be imported.
 #[derive(Debug, Clone)]
@@ -44,6 +45,9 @@ impl SourceTable {
 pub struct UniqueKey {
     pub name: String,
     pub columns: Vec<String>,
+    /// `NULLS NOT DISTINCT` (PostgreSQL 15 and later).
+    pub nulls_equal: bool,
+    pub deferral: Deferral,
 }
 
 #[derive(Debug, Clone)]
@@ -63,6 +67,17 @@ pub struct ForeignKey {
     /// `confdelsetcols` (PostgreSQL 15+): the columns `ON DELETE SET NULL
     /// (…)` / `SET DEFAULT (…)` sets; empty for every key column.
     pub on_delete_columns: Vec<String>,
+    pub deferral: Deferral,
+}
+
+/// Whether a `UNIQUE` of `table` may be made `DEFERRABLE` here.
+fn may_defer(table: &str) -> bool {
+    #[cfg(feature = "sharding_raft")]
+    if crate::core::shard::members::may_defer_keys(table).is_err() {
+        return false;
+    }
+    let _ = table;
+    true
 }
 
 /// What one schema of a PostgreSQL database holds.
@@ -369,6 +384,7 @@ async fn read_constraints(
         "SELECT con.conrelid::text AS relid, \
                 con.conname AS name, \
                 con.contype::text AS kind, \
+                CASE WHEN con.contype = 'x' THEN pg_get_constraintdef(con.oid) END AS definition, \
                 con.conkey::text AS cols, \
                 con.confkey::text AS refcols, \
                 fr.relname AS reftable, \
@@ -376,14 +392,18 @@ async fn read_constraints(
                 con.confupdtype::text AS onupdate, \
                 con.confdeltype::text AS ondelete, \
                 con.convalidated::text AS validated, \
+                con.condeferrable::text AS deferrable, \
+                con.condeferred::text AS deferred, \
                 con.confmatchtype::text AS matchtype, \
-                to_jsonb(con) ->> 'confdelsetcols' AS delsetcols \
+                to_jsonb(con) ->> 'confdelsetcols' AS delsetcols, \
+                to_jsonb(ix) ->> 'indnullsnotdistinct' AS nullsequal \
          FROM pg_constraint con \
          JOIN pg_class rel ON rel.oid = con.conrelid \
          JOIN pg_namespace n ON n.oid = rel.relnamespace \
+         LEFT JOIN pg_index ix ON ix.indexrelid = con.conindid \
          LEFT JOIN pg_class fr ON fr.oid = con.confrelid \
          LEFT JOIN pg_namespace fn ON fn.oid = fr.relnamespace \
-         WHERE n.nspname = {} AND con.contype IN ('p', 'u', 'f') \
+         WHERE n.nspname = {} AND con.contype IN ('p', 'u', 'f', 'x') \
          ORDER BY con.conname",
         quote_literal(schema)
     );
@@ -394,6 +414,19 @@ async fn read_constraints(
         let relid: u32 = result.get(row, "relid").unwrap_or("0").parse().unwrap_or(0);
         let kind = first_char(result.get(row, "kind"), ' ');
         let name = result.get(row, "name").unwrap_or_default().to_string();
+
+        // Said rather than dropped in silence, with what adds it: its
+        // operators are the source's extensions' as often as PostgreSQL's.
+        if kind == 'x' {
+            if let Some(table) = tables.iter_mut().find(|t| t.oid == relid) {
+                let definition = result.get(row, "definition").unwrap_or_default();
+                table.notes.push(format!(
+                    "exclusion constraint {name} was not carried over: ALTER TABLE {} ADD CONSTRAINT {name} {definition}",
+                    table.name
+                ));
+            }
+            continue;
+        }
 
         // Resolved before the table is borrowed mutably, and against the
         // columns already read: `conkey` holds attribute *numbers*, and a
@@ -432,10 +465,23 @@ async fn read_constraints(
         let Some(table) = tables.iter_mut().find(|t| t.oid == relid) else {
             continue;
         };
+        let deferral = match (is_true(result.get(row, "deferrable")), is_true(result.get(row, "deferred"))) {
+            (false, _) => Deferral::NotDeferrable,
+            (true, false) => Deferral::DeferrableImmediate,
+            (true, true) => Deferral::DeferrableDeferred,
+        };
+        // (The import itself goes by a primary key, which has to name one row.)
+        if deferral.deferrable() && (kind == 'p' || (kind == 'u' && !may_defer(&table.name))) {
+            table.notes.push(format!("constraint {name} is DEFERRABLE on the source; here it is checked at once"));
+        }
 
         match kind {
             'p' => table.primary_key = columns,
-            'u' => table.unique_keys.push(UniqueKey { name, columns }),
+            'u' => {
+                let nulls_equal = is_true(result.get(row, "nullsequal"));
+                let deferral = if may_defer(&table.name) { deferral } else { Deferral::NotDeferrable };
+                table.unique_keys.push(UniqueKey { name, columns, nulls_equal, deferral });
+            }
             'f' => {
                 if referenced_schema != schema {
                     // The target holds one schema's worth of tables, so a key
@@ -476,6 +522,7 @@ async fn read_constraints(
                     validated: !matches!(result.get(row, "validated"), Some("false") | Some("f")),
                     match_full: result.get(row, "matchtype") == Some("f"),
                     on_delete_columns,
+                    deferral,
                 });
             }
             _ => {}
@@ -518,7 +565,8 @@ async fn read_unique_indexes(
                 ix.relname AS name, \
                 i.indkey::text AS cols, \
                 (i.indpred IS NOT NULL)::text AS partial, \
-                (i.indexprs IS NOT NULL)::text AS expression \
+                (i.indexprs IS NOT NULL)::text AS expression, \
+                to_jsonb(i) ->> 'indnullsnotdistinct' AS nullsequal \
          FROM pg_index i \
          JOIN pg_class rel ON rel.oid = i.indrelid \
          JOIN pg_class ix ON ix.oid = i.indexrelid \
@@ -591,10 +639,12 @@ async fn read_unique_indexes(
         // The same columns may already be spoken for by the primary key or by
         // a constraint; declaring it twice would make the target refuse its own
         // schema.
-        if table.primary_key == columns || table.unique_keys.iter().any(|k| k.columns == columns) {
+        let nulls_equal = is_true(result.get(row, "nullsequal"));
+        let said = |k: &UniqueKey| k.columns == columns && (k.nulls_equal || !nulls_equal);
+        if table.primary_key == columns || table.unique_keys.iter().any(said) {
             continue;
         }
-        table.unique_keys.push(UniqueKey { name, columns });
+        table.unique_keys.push(UniqueKey { name, columns, nulls_equal, deferral: Deferral::NotDeferrable });
     }
 
     Ok(())

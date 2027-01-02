@@ -160,7 +160,7 @@ const u = await xdb.user.findFirstOrThrow(); // u.label: string
 - **Query hooks.** They can change `args`, or answer without calling `query`.
 - **`$use((params, next) => next(params))`** adds a Prisma-style middleware to the client it is called on. Middleware runs outside every extension, and the first one added runs outermost.
 
-**Errors** use Prisma's codes: `P2002` unique violation, `P2003` foreign key, `P2011` not-null, `P2025` record not found (`NotFoundError`). Every error is a `RasterizedDbError`, with `kind`, `sqlState` and `code` fields.
+**Errors** use Prisma's codes: `P2002` unique violation, `P2003` foreign key, `P2011` not-null, `P2025` record not found (`NotFoundError`). Every error is a `RasterizedDbError`, with `kind`, `sqlState`, `code` and `safeToRetry` fields.
 
 **Column types:**
 
@@ -203,6 +203,8 @@ A `bigint` keeps its type in arithmetic, beside a bit operator and in a select l
 
 Outside a transaction, statements share a few multiplexed connections (`rastcp/2`), many in flight on each, so `Promise.all` over thousands of queries does not need a large pool. Transactions take a connection of their own from the pool.
 
+A session statement (`SET`, `SET ROLE`, `PREPARE`, `pg_advisory_lock`) needs a connection of its own, so the server refuses it on a multiplexed one: run it inside a transaction or in a `script`. Settings made in a transaction end with it. A connection whose session was changed is closed when it is given back, so the next caller never finds another's settings.
+
 `query` takes these options:
 
 - `rowMode: 'array'`;
@@ -229,6 +231,36 @@ for await (const row of db.stream(sql`SELECT * FROM events ORDER BY id`, { pageS
 
 - `script(text)` runs statements separated by `;` as one implicit transaction.
 - `serverVersion()` returns `{ version, major, minor, patch, text }`.
+
+### When the server is updated or restarted
+
+A connection that the server closed while it was idle is replaced, and a statement that had not left the client yet goes out on the new one. A statement that was sent is never sent again by the client: when its connection is lost, it may have run.
+
+`error.safeToRetry` says whether you may run the work again without doing it twice. Outside a transaction that is the statement, inside one the whole transaction from its start.
+
+| Failure | `safeToRetry` |
+|---|---|
+| `40001` (serialization failure), `40P01` (deadlock) | true |
+| no connection could be opened, or it closed before the statement was sent | true |
+| `57P03` from a gateway that says its refusals are exact (1.3.0 and later) | true |
+| `57P03` from anything else | false |
+| `57P01`, `08006`, `08007`, a timeout, a connection lost after the statement was sent, a lost `COMMIT` | false |
+
+```ts
+async function withRetry<T>(work: () => Promise<T>, tries = 5): Promise<T> {
+  for (let i = 1; ; i++) {
+    try {
+      return await work();
+    } catch (e) {
+      if (i >= tries || !(e instanceof RasterizedDbError) || !e.safeToRetry) throw e;
+      await new Promise((r) => setTimeout(r, 100 * 2 ** i));
+    }
+  }
+}
+await withRetry(() => db.transaction(async (tx) => { /* … */ }));
+```
+
+The client learns that a gateway's refusals are exact from its first answer in the simple-query form (`script`), or when the connection opens if `onNotice` is set. Before that `57P03` counts as not safe.
 
 ### `.crdb` files (preview)
 
@@ -261,6 +293,7 @@ const db = connect({
 | `replicas` | read replicas: URLs or configs that inherit this one |
 | `user`, `password` | log in with SCRAM-SHA-256, bound to the TLS session (`tls-exporter`) |
 | `database`, `role` | the database, and the role a trust connection runs as |
+| `applicationName` | what `pg_stat_activity` lists the connections as (in a URL too); `rastcp` by default, and always on servers before 1.3.0 |
 | `tls` | `{ trust: 'system' \| 'ca' \| 'pinned' \| 'any', ca, fingerprints, cert, key, servername }`; TLS 1.3 only |
 | `pool` | `{ max, multiplex, multiplexConnections, multiplexDepth, idleTimeout }` |
 | `bigint` | `'bigint'` (default), `'number'` or `'string'` |

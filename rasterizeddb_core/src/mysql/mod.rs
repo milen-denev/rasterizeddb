@@ -22,7 +22,10 @@
 
 pub(crate) mod accounts;
 pub(crate) mod admin;
+mod blocks;
 pub(crate) mod conn;
+pub(crate) mod databases;
+pub(crate) mod declared;
 pub(crate) mod fulltext;
 pub(crate) mod lex;
 pub(crate) mod load;
@@ -30,11 +33,12 @@ pub(crate) mod packet;
 pub(crate) mod results;
 pub(crate) mod routine;
 pub(crate) mod translate;
+pub(crate) mod typed;
 
 use std::collections::HashMap;
 use std::io;
 use std::sync::Arc as StdArc;
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use rclite::Arc;
@@ -136,7 +140,7 @@ pub(crate) struct Shared {
     pub(crate) logging_in: StdArc<AtomicUsize>,
     /// Set when the server is stopping: connections close at their next
     /// idle moment.
-    pub(crate) stopping: tokio::sync::watch::Sender<bool>,
+    pub(crate) stopping: tokio::sync::watch::Sender<u8>,
     pub(crate) started: Instant,
     pub(crate) questions: std::sync::atomic::AtomicU64,
     /// `questions` of each database, for sessions that are not told the
@@ -167,7 +171,8 @@ pub(crate) struct Registered {
     pub(crate) database: parking_lot::Mutex<String>,
     /// The session's cancel target, once it has one.
     pub(crate) cancel: parking_lot::Mutex<Option<(i32, i32)>>,
-    pub(crate) kill: tokio::sync::Notify,
+    /// Ends it: `KILL`, and `pg_terminate_backend` of its session.
+    pub(crate) end: StdArc<crate::pgwire::proxied::ClientEnd>,
     pub(crate) since: Instant,
     pub(crate) query: parking_lot::Mutex<Option<String>>,
 }
@@ -176,24 +181,6 @@ pub(crate) fn registry() -> &'static parking_lot::Mutex<HashMap<u32, StdArc<Regi
     static REGISTRY: std::sync::OnceLock<parking_lot::Mutex<HashMap<u32, StdArc<Registered>>>> =
         std::sync::OnceLock::new();
     REGISTRY.get_or_init(Default::default)
-}
-
-pub(crate) fn next_connection_id() -> u32 {
-    static NEXT: AtomicU32 = AtomicU32::new(1);
-    loop {
-        // Under a tenancy policy a random one: a counter would tell each
-        // customer how many connections the others open.
-        let id = if crate::core::policy_hooks::installed() {
-            let mut bytes = [0u8; 4];
-            crate::auth::fill_random(&mut bytes);
-            u32::from_le_bytes(bytes) & 0x7fff_ffff
-        } else {
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        };
-        if id != 0 && !registry().lock().contains_key(&id) {
-            return id;
-        }
-    }
 }
 
 /// A bound listener, not yet serving.
@@ -250,7 +237,7 @@ pub async fn bind(config: MyConfig) -> io::Result<MyListener> {
         ));
     }
     let tcp = match &config.tcp {
-        Some((addr, port)) => Some(tokio::net::TcpListener::bind(format!("{addr}:{port}")).await?),
+        Some((addr, port)) => Some(rastcp::bind::tcp(&format!("{addr}:{port}")).await?),
         None => None,
     };
     Ok(MyListener {
@@ -275,12 +262,12 @@ pub async fn serve(listener: MyListener, catalog: Arc<DatabaseCatalog>) -> io::R
         || config.socket.as_ref().and_then(|s| s.auth) == Some(MyAuth::Password)
     {
         for database in catalog.all() {
-            crate::auth::ensure_role_catalogue(
+            crate::replication::Replication::at_start(crate::auth::ensure_role_catalogue(
                 &database,
                 &config.bootstrap_user,
                 config.bootstrap_password.as_deref(),
                 crate::auth::AuthMethod::ScramSha256,
-            )
+            ))
             .await
             .map_err(io::Error::other)?;
         }
@@ -305,7 +292,7 @@ pub async fn serve(listener: MyListener, catalog: Arc<DatabaseCatalog>) -> io::R
             );
         }
     }
-    let (stopping, _) = tokio::sync::watch::channel(false);
+    let (stopping, _) = tokio::sync::watch::channel(GOING);
     let shared = StdArc::new(Shared {
         config,
         catalog,
@@ -317,8 +304,20 @@ pub async fn serve(listener: MyListener, catalog: Arc<DatabaseCatalog>) -> io::R
         questions: std::sync::atomic::AtomicU64::new(0),
         database_questions: Default::default(),
     });
+    crate::pgwire::left_tables::sweep(&shared.catalog, shared.stopping.subscribe(), |table| {
+        crate::sqlcompat::of_another_run("my", table)
+    })
+    .await;
     let serving = shared.clone();
-    let task = tokio::spawn(async move { accept_loop(listener, serving).await });
+    // The accepting ends with the process's stop, not when `drain` is
+    // reached: a connection taken after that would only be cut.
+    let task = tokio::spawn(async move {
+        tokio::select! {
+            _ = crate::shutdown::stopping() => {}
+            _ = accept_loop(listener, serving.clone()) => {}
+        }
+        let _ = serving.stopping.send(CLOSING);
+    });
     if let Some(addr) = shared.config.tcp.as_ref() {
         log::info!("MySQL protocol listening on {}:{}", addr.0, addr.1);
     }
@@ -331,17 +330,27 @@ pub async fn serve(listener: MyListener, catalog: Arc<DatabaseCatalog>) -> io::R
     Ok(MyServer { shared, task })
 }
 
+/// `Shared::stopping`: serving; closing each connection outside a
+/// transaction; closing every one. Each at its next idle moment.
+pub(crate) const GOING: u8 = 0;
+pub(crate) const CLOSING: u8 = 1;
+pub(crate) const CLOSING_ALL: u8 = 2;
+
 impl MyServer {
     /// Stops accepting, asks every connection to close at its next idle
     /// moment, and waits up to `grace` for them to. Called before the
     /// databases are sealed at shutdown, so no statement of this listener is
     /// still running when they are.
     pub async fn drain(self, grace: Duration) {
-        let _ = self.shared.stopping.send(true);
         self.task.abort();
-        let deadline = Instant::now() + grace;
-        while self.shared.active.load(Ordering::Acquire) > 0 && Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(20)).await;
+        // Those in a transaction have until the deadline to end it; then
+        // each closes at its next idle moment, its transaction rolled back.
+        for (state, limit) in [(CLOSING, grace), (CLOSING_ALL, Duration::from_secs(5))] {
+            let _ = self.shared.stopping.send(state);
+            let deadline = Instant::now() + limit;
+            while self.shared.active.load(Ordering::Acquire) > 0 && Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
         }
         let left = self.shared.active.load(Ordering::Acquire);
         if left > 0 {

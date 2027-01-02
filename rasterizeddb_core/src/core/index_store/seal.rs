@@ -62,18 +62,20 @@ use super::file_gate::{DirOp, FileGate, blocking, dir_op, failpoint};
 use super::gate_word::{GateState, PublishEnd, SealEnd, SealKind, SealStart};
 use super::identity::Identity;
 use super::marker::{self, Append, CleanRecord, LogState, MarkerScan};
-use super::snapshot::{self, SectionKind};
+use super::snapshot_file::{SectionSink, SnapshotFile};
 
 /// The tunables of §3 (`index_snapshot.*`), process-wide, changed by `SET
 /// CONFIG index_snapshot.<key> = …`.
 pub mod settings {
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::time::Duration;
 
     static IDLE_CHECKPOINT_SECS: AtomicU64 = AtomicU64::new(300);
     static SEAL_TIMEOUT_MS: AtomicU64 = AtomicU64::new(5_000);
     static SHUTDOWN_DEADLINE_SECS: AtomicU64 = AtomicU64::new(120);
     static WRITEBACK_MB: AtomicU64 = AtomicU64::new(64);
+    static PARALLEL_SEALS: AtomicU64 = AtomicU64::new(0);
+    static DELTA_STOP: AtomicBool = AtomicBool::new(true);
 
     /// How long a plain table or partition must go with no ticket before
     /// the idle checkpoint seals it (Q6, default 300 s). 0 turns it off.
@@ -112,6 +114,28 @@ pub mod settings {
 
     pub fn set_writeback_mb(mb: u64) {
         WRITEBACK_MB.store(mb.max(1), Ordering::Relaxed);
+    }
+
+    /// How many seals a stop and a prepare run at once: 0 is by the cores,
+    /// at most 16 ([`super::super::seal_queue::parallel`]); 1 seals one
+    /// after another.
+    pub fn parallel_seals() -> u64 {
+        PARALLEL_SEALS.load(Ordering::Relaxed)
+    }
+
+    pub fn set_parallel_seals(n: u64) {
+        PARALLEL_SEALS.store(n, Ordering::Relaxed);
+    }
+
+    /// Whether a stop keeps a snapshot that only few rows were added since,
+    /// rather than write a new one ([`super::kept_base`]). On; off writes
+    /// every changed table's in full.
+    pub fn delta_stop() -> bool {
+        DELTA_STOP.load(Ordering::Relaxed)
+    }
+
+    pub fn set_delta_stop(on: bool) {
+        DELTA_STOP.store(on, Ordering::Relaxed);
     }
 }
 
@@ -171,6 +195,9 @@ pub enum SealOutcome {
     Published,
     /// The word is `Clean` and vouched: the snapshot is current.
     AlreadyClean,
+    /// A stop wrote nothing: the last snapshot stands, and the next open
+    /// indexes the `tail` slots added since ([`kept_base`]).
+    BaseKept { tail: u64 },
     /// No directory: no snapshot (P33).
     Excluded,
     /// Nothing published; the state is what it was (`Dirty`).
@@ -182,9 +209,10 @@ pub enum SealOutcome {
 }
 
 impl SealOutcome {
-    /// Whether the file set's log now proves a snapshot of its data.
+    /// Whether the file set's log now proves a snapshot of its data, whole
+    /// or with a short tail to add: the next open rebuilds nothing.
     pub fn is_clean(&self) -> bool {
-        matches!(self, SealOutcome::Published | SealOutcome::AlreadyClean)
+        matches!(self, SealOutcome::Published | SealOutcome::AlreadyClean | SealOutcome::BaseKept { .. })
     }
 
     /// One line for a log or a notice.
@@ -192,18 +220,13 @@ impl SealOutcome {
         match self {
             SealOutcome::Published => "published".to_string(),
             SealOutcome::AlreadyClean => "already clean".to_string(),
+            SealOutcome::BaseKept { tail } => format!("the last snapshot kept, {tail} row version(s) since"),
             SealOutcome::Excluded => "excluded (no directory)".to_string(),
             SealOutcome::Skipped(s) => format!("skipped: {s:?}"),
             SealOutcome::Failed(e) => format!("failed: {e}"),
             SealOutcome::FailedAfterClean(e) => format!("failed after CLEAN was issued: {e}"),
         }
     }
-}
-
-/// What a seal captured: the identity and the sections, in table order.
-pub struct Capture {
-    pub identity: Identity,
-    pub sections: Vec<(SectionKind, u16, Vec<u8>)>,
 }
 
 /// What a seal needs of the table whose file set it seals. Implemented by
@@ -224,6 +247,15 @@ pub trait SealTarget: Send + Sync {
     /// `index_storage` asks for them). A vouched word whose snapshot is not
     /// current is sealed again (§3 rule 2).
     fn snapshot_current(&self) -> bool;
+    /// Whether this instance loaded, or published, the snapshot the log's
+    /// last `CLEAN` names: one an open rejected is no base to keep.
+    fn stands_on_snapshot(&self) -> bool;
+    /// A seal of this instance published.
+    fn note_published(&self);
+    /// What a capture now would give as the identity.
+    fn identity_now(&self) -> impl Future<Output = Identity> + Send;
+    /// How many INDEX and GIN sections a seal would write now.
+    fn index_sections_now(&self) -> usize;
     /// Run before the seal, under a transient ticket the seal holds: what
     /// must change while the word is still `Dirty` and would otherwise
     /// change after the `CLEAN` (B14: the filter's checkpoint bookkeeping).
@@ -239,8 +271,10 @@ pub trait SealTarget: Send + Sync {
     fn barrier(&self) -> io::Result<()>;
     /// The database's root directory, where `incompat::check` reads.
     fn root_dir(&self) -> Option<PathBuf>;
-    /// §3 step 5's sample, after the landing.
-    fn capture(&self) -> impl Future<Output = io::Result<Capture>> + Send;
+    /// §3 step 5's sample, after the landing: the sections go into `sink` in
+    /// table order, their number first ([`SectionSink::expect`]), and the
+    /// identity is returned.
+    fn capture(&self, sink: &mut dyn SectionSink) -> impl Future<Output = io::Result<Identity>> + Send;
 }
 
 /// A named failpoint at `path` (`core::power_loss::failpoint`), for a
@@ -252,8 +286,108 @@ pub(crate) fn failpoint_at(name: &str, path: &Path) -> io::Result<()> {
 /// A marker log longer than this is compacted at the next publish.
 const COMPACT_AT: u64 = 64 * 1024;
 
+/// The longest tail a stop leaves to the next open, in slots.
+pub const TAIL_SLOTS: u64 = 10_000;
+
+/// Whether `tail` slots added to a snapshot are few enough to be indexed at
+/// the next open: at most [`TAIL_SLOTS`], and at most one in a hundred of
+/// the table's.
+pub fn short_tail(tail: u64, slots: u64) -> bool {
+    tail <= TAIL_SLOTS && tail.saturating_mul(100) <= slots
+}
+
+/// The slots added since the snapshot the next open would extend (a crash
+/// delta's base, `open_proof`), when that is all a stop now would leave it to
+/// do: this instance stands on the snapshot, nothing was revoked, the log
+/// ends in its base, the files only grew since, and `.ixs` is the file the
+/// `CLEAN` names, with the sections a seal would write. `None` otherwise,
+/// and for a `Clean` word, which has nothing to extend. Writes nothing and
+/// holds up nobody; true of a table being written only until its next write.
+pub async fn base_tail<T: SealTarget>(t: &T) -> Option<u64> {
+    let gate = t.gate();
+    if !gate.has_files()
+        || t.retired()
+        || gate.state() != GateState::Dirty
+        || !gate.epoch_proven()
+        || !t.stands_on_snapshot()
+        || !t.snapshot_current()
+        || t.revoked_since_open()
+    {
+        return None;
+    }
+    let now = t.identity_now().await;
+    let sections = t.index_sections_now();
+    blocking(|| tail_on_disk(gate, &now, sections))
+}
+
+fn tail_on_disk(gate: &FileGate, now: &Identity, sections: usize) -> Option<u64> {
+    use super::snapshot::{FOOTER_LEN, SectionKind, SnapshotHeader, header_len};
+    use crate::core::pos_io::FileExt;
+    let scan = marker::scan(&std::fs::read(gate.ixm_path()?).ok()?).ok()?;
+    let clean = scan.delta_base()?;
+    if scan.incarnation != gate.incarnation() || clean.identity.first_mismatch_grown(now).is_some() {
+        return None;
+    }
+    // The file is the one the `CLEAN` was written over: a later seal that
+    // renamed its own into place and then failed left another.
+    let file = std::fs::File::open(gate.ixs_path()?).ok()?;
+    let len = file.metadata().ok()?.len();
+    if len != clean.snapshot_len || len < FOOTER_LEN as u64 {
+        return None;
+    }
+    let mut footer = [0u8; FOOTER_LEN];
+    file.read_exact_at(&mut footer, len - FOOTER_LEN as u64).ok()?;
+    if u64::from_le_bytes(footer) != clean.footer {
+        return None;
+    }
+    // The filter's section, when there is one, and one per index.
+    let mut head = vec![0u8; header_len(sections + 1).min(len) as usize];
+    file.read_exact_at(&mut head, 0).ok()?;
+    let header = SnapshotHeader::decode(&head, len).ok()?;
+    let has = header.sections.iter().filter(|s| s.kind != SectionKind::Filter).count();
+    if header.identity != clean.identity || has < sections {
+        return None;
+    }
+    now.n_slots.checked_sub(clean.identity.n_slots)
+}
+
+/// A stop's choice for one file set (§3 "A short tail"): `Some` when its last
+/// snapshot is kept, the tail's rows landed and the outcomes durable as a
+/// seal makes them; `None` when it is to be sealed. Only for a table nothing
+/// writes any more: with a ticket still out, it is sealed as ever.
+pub async fn kept_base<T: SealTarget>(t: &T) -> Option<u64> {
+    if !settings::delta_stop() {
+        return None;
+    }
+    let gate = t.gate().clone();
+    let _maintenance = gate.maintenance().lock().await;
+    t.settle().await;
+    let quiet = |w: super::gate_word::Word| w.count() == 0 && !w.sealed();
+    if !quiet(gate.word().load()) || t.ineligible().is_some() {
+        return None;
+    }
+    // Looked at first: a table without a base costs a stop nothing here.
+    base_tail(t).await?;
+    {
+        // On a `Dirty` word a ticket is a count and writes nothing.
+        let _ticket = super::gate::ticket(&gate, None).await.ok()?;
+        t.land_staged().await.ok()?;
+    }
+    // A poisoned log refuses here, and then in the seal, which says why.
+    blocking(|| t.barrier()).ok()?;
+    let slots = t.identity_now().await.n_slots;
+    let tail = base_tail(t).await?;
+    (quiet(gate.word().load()) && short_tail(tail, slots)).then_some(tail)
+}
+
 /// Seals and publishes `t`'s file set (module documentation).
 pub async fn seal<T: SealTarget>(t: &T, kind: SealKind) -> SealOutcome {
+    seal_within(t, kind, settings::seal_timeout()).await
+}
+
+/// [`seal`], a mandatory one waiting at most `patience` for the tickets
+/// still out: new writers queue behind it for that long too.
+pub async fn seal_within<T: SealTarget>(t: &T, kind: SealKind, patience: Duration) -> SealOutcome {
     let gate = t.gate().clone();
     if !gate.has_files() {
         return SealOutcome::Excluded;
@@ -287,7 +421,7 @@ pub async fn seal<T: SealTarget>(t: &T, kind: SealKind) -> SealOutcome {
         SealStart::Sealed { outstanding } if outstanding > 0 => match kind {
             SealKind::Optional => return abandon(&gate, Skip::Busy),
             SealKind::Mandatory => {
-                if let Err(why) = drained_within(&word, settings::seal_timeout()).await {
+                if let Err(why) = drained_within(&word, patience).await {
                     return abandon(&gate, why);
                 }
             }
@@ -411,23 +545,24 @@ async fn sealed<T: SealTarget>(t: &T, gate: &Arc<FileGate>, kind: SealKind) -> R
     // Step 4.
     blocking(|| t.barrier())?;
     check_cancel(gate)?;
-    // Step 5. A capture that a writer cancelled midway is a skip.
-    let capture = match t.capture().await {
-        Ok(c) => c,
+    // Step 5, into `.ixs.tmp` as it is produced. A capture that a writer
+    // cancelled midway is a skip.
+    let tmp = gate.ixs_tmp_path().expect("a file set with files");
+    let ixs = gate.ixs_path().expect("a file set with files");
+    let ixm = gate.ixm_path().expect("a file set with files");
+    let mut file = SnapshotFile::new(&tmp);
+    let captured = t.capture(&mut file).await;
+    let written = captured.and_then(|identity| {
+        let written = blocking(|| file.finish(identity, &|| gate.word().load().cancelled()))?;
+        Ok((identity, written))
+    });
+    let (identity, written) = match written {
+        Ok(w) => w,
         Err(e) => {
             check_cancel(gate)?;
             return Err(e.into());
         }
     };
-    check_cancel(gate)?;
-    let sections: Vec<(SectionKind, u16, &[u8])> =
-        capture.sections.iter().map(|(k, o, b)| (*k, *o, b.as_slice())).collect();
-    let bytes = snapshot::encode(capture.identity, &sections);
-    let footer = u64::from_le_bytes(bytes[bytes.len() - snapshot::FOOTER_LEN..].try_into().expect("eight bytes"));
-    let tmp = gate.ixs_tmp_path().expect("a file set with files");
-    let ixs = gate.ixs_path().expect("a file set with files");
-    let ixm = gate.ixm_path().expect("a file set with files");
-    blocking(|| write_tmp(&tmp, &bytes))?;
     check_cancel(gate)?;
     // Step 6.
     blocking(|| publish_ixs(&tmp, &ixs))?;
@@ -439,9 +574,9 @@ async fn sealed<T: SealTarget>(t: &T, gate: &Arc<FileGate>, kind: SealKind) -> R
     }
     publishing(gate, kind).await?;
     let record = CleanRecord {
-        identity: capture.identity,
-        snapshot_len: bytes.len() as u64,
-        footer,
+        identity,
+        snapshot_len: written.len,
+        footer: written.footer,
     };
     match blocking(|| append_clean(&ixm, &scan, record)) {
         Ok(()) => {}
@@ -455,6 +590,7 @@ async fn sealed<T: SealTarget>(t: &T, gate: &Arc<FileGate>, kind: SealKind) -> R
     // Step 7.
     gate.set_vouched(true);
     gate.snapshot_published();
+    t.note_published();
     word.unseal(SealEnd::Published);
     Ok(())
 }
@@ -484,28 +620,6 @@ async fn publishing(gate: &FileGate, kind: SealKind) -> Result<(), Ended> {
             },
         }
     }
-}
-
-/// `.ixs.tmp`, written whole and fdatasynced (§3 steps 5 and 6).
-fn write_tmp(tmp: &Path, bytes: &[u8]) -> io::Result<()> {
-    use std::io::Write;
-    dir_op(DirOp::Create(tmp));
-    let mut f = std::fs::File::create(tmp)?;
-    let step = (settings::writeback_mb() as usize).saturating_mul(1 << 20).max(1 << 20);
-    let mut done = 0usize;
-    for chunk in bytes.chunks(step) {
-        f.write_all(chunk)?;
-        // Start writeback of what is written, so the fdatasync below has
-        // little left and a large snapshot never queues gigabytes ahead of
-        // a writer's commit fsync on the same device (P12).
-        crate::core::wal::start_writeback(&f, done as u64, chunk.len() as u64);
-        done += chunk.len();
-    }
-    let _ = done;
-    failpoint("snapshot_before_fsync", tmp)?;
-    let _synced = crate::core::sync_audit::note("index_store.snapshot", tmp);
-    f.sync_data()?;
-    failpoint("snapshot_after_fsync", tmp)
 }
 
 /// Renames `.ixs.tmp` over `.ixs` and fsyncs the directory.

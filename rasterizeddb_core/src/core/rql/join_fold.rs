@@ -318,6 +318,7 @@ impl Mapper<'_> {
 pub fn rows_of(fold: &FactFold, folder: &Folder<'_>) -> Result<RowSet, String> {
     let mut bytes = Vec::new();
     for g in 0..folder.groups() {
+        crate::core::cancel::turn(crate::core::cancel::A_ROW * (1 + fold.keys.len()))?;
         let mut row = Row { position: 0, columns: Default::default(), length: 0 };
         for ((field, flag), part) in fold.keys.iter().zip(&fold.flags).zip(folder.key_of(g)) {
             let mut data = crate::memory_pool::MEMORY_POOL.acquire(part.as_ref().map_or(0, Vec::len));
@@ -361,6 +362,8 @@ impl Expr {
                 inner.map_columns(each)
             }
             Expr::Truth(cond) => cond.map_columns(each),
+            // Of one statement's rows, which no join reads.
+            Expr::ByKey(_) => false,
             Expr::Case { whens, otherwise } => {
                 whens.iter_mut().all(|(c, e)| c.map_columns(each) && e.map_columns(each))
                     && otherwise.as_mut().is_none_or(|o| o.map_columns(each))

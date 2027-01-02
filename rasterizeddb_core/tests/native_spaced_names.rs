@@ -119,6 +119,29 @@ impl Drop for Harness {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_name_with_punctuation_is_a_name_over_the_native_protocol() {
+    bounded(async {
+        let harness = Harness::start().await;
+        let client = harness.client().await;
+        client.run(r#"CREATE TABLE "s.t" (id INT PRIMARY KEY, "a""b" TEXT, "a]b" INT)"#).await.expect("create");
+        client.run(r#"INSERT INTO "s.t" (id, "a""b", "a]b") VALUES (1, 'r1', NULL), (2, 'r2', 7)"#).await.expect("insert");
+        let rows = client
+            .query(r#"SELECT "a""b", "a]b" FROM "s.t" WHERE "a]b" > $1"#, &[Param::I32(6)])
+            .await
+            .expect("select");
+        assert_eq!(rows.len(), 1);
+        let row = rows.get(0).expect("a row");
+        assert_eq!((row.get_text(0).unwrap(), row.get_i32(1).unwrap()), ("r2", 7));
+        let answer = client.simple_query(r#"SELECT * FROM "s.t" WHERE "a]b" IS NULL"#).await.expect("simple query");
+        let SimpleResult::Rows { columns, rows, .. } = &answer.results[0] else { panic!("{answer:?}") };
+        let names: Vec<&str> = columns.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["id", "a\"b", "a]b"]);
+        assert_eq!(rows.len(), 1);
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_spaced_name_is_a_name_over_the_native_protocol() {
     bounded(async {
         let harness = Harness::start().await;

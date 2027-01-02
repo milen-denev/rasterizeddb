@@ -33,6 +33,7 @@ redis-cli -p 6379 -a secret PING
 | `--kv-eviction POLICY` | `noeviction` | Redis's `maxmemory-policy` |
 | `--kv-persist` | off | Save periodically and on clean shutdown |
 | `--kv-save-interval-secs N` | `300` | Interval between periodic saves |
+| `--kv-warm-restart` | off | Keep the store over a clean stop, for the next start only (since 1.3.0); nothing beside `--kv-persist` |
 
 The Redis port serves every database of the server. Each database has a store
 of its own, and a client picks one when it logs in: `AUTH alice@shop <password>`
@@ -148,7 +149,7 @@ statement as its command alone (`KV SET <redacted>`). A key such as
 
 ## Commands
 
-157 commands across every core type, plus `SWAPDB`, which is recognised and
+167 commands across every core type, plus `SWAPDB`, which is recognised and
 answered with an error:
 
 - **Strings:** `GET SET (NX XX GET EX PX EXAT PXAT KEEPTTL) SETNX SETEX PSETEX GETSET GETDEL GETEX
@@ -158,7 +159,8 @@ answered with an error:
   EXPIRETIME PEXPIRETIME PERSIST TYPE RENAME RENAMENX COPY KEYS SCAN DBSIZE RANDOMKEY
   OBJECT MEMORY MOVE`
 - **Hashes:** `HSET HSETNX HMSET HGET HMGET HGETALL HDEL HEXISTS HLEN HKEYS HVALS HINCRBY
-  HINCRBYFLOAT HSTRLEN HRANDFIELD HSCAN`
+  HINCRBYFLOAT HSTRLEN HRANDFIELD HSCAN HEXPIRE HPEXPIRE HEXPIREAT HPEXPIREAT (NX XX GT LT)
+  HTTL HPTTL HEXPIRETIME HPEXPIRETIME HPERSIST`
 - **Lists:** `LPUSH RPUSH LPUSHX RPUSHX LPOP RPOP LLEN LRANGE LINDEX LSET LREM LTRIM LINSERT LPOS
   LMOVE RPOPLPUSH BLPOP BRPOP BLMOVE BRPOPLPUSH`
 - **Sets:** `SADD SREM SMEMBERS SISMEMBER SMISMEMBER SCARD SPOP SRANDMEMBER SINTER SINTERSTORE
@@ -172,8 +174,14 @@ answered with an error:
 - **Transactions:** `MULTI EXEC DISCARD WATCH UNWATCH`
 - **Connection:** `PING ECHO AUTH HELLO (RESP2 and RESP3) SELECT (16 databases) QUIT RESET
   CLIENT (ID SETNAME GETNAME SETINFO INFO LIST REPLY)`
-- **Server:** `INFO CONFIG (GET SET RESETSTAT) COMMAND (COUNT LIST INFO DOCS GETKEYS) SAVE BGSAVE
-  LASTSAVE FLUSHDB FLUSHALL TIME`
+- **Server:** `INFO CONFIG (GET SET RESETSTAT) COMMAND (COUNT LIST INFO GETKEYS) SAVE BGSAVE
+  LASTSAVE FLUSHDB FLUSHALL TIME SLOWLOG (GET LEN RESET)`
+
+No log of slow commands is kept, so `SLOWLOG GET` is always an empty list.
+`COMMAND DOCS` is refused, and `redis-cli` then shows the help it brings
+itself. `INFO` reports the peak memory (`used_memory_peak`) and
+`instantaneous_ops_per_sec` as sampled once a second, and the CPU time of the
+process to a process administrator.
 
 Replies and error messages are Redis's own (`WRONGTYPE …`,
 `ERR value is not an integer or out of range`, `OOM command not allowed …`), so
@@ -183,8 +191,9 @@ Every command such a client may then send is in the list above.
 
 **Not implemented:** Lua scripting (`EVAL`, `FUNCTION`), streams (`XADD` …),
 HyperLogLog, geo, `BITFIELD`/`BITOP`/`BITPOS`, `OBJECT FREQ` and the LFU
-policies, keyspace notifications, `CLIENT TRACKING`, `WAIT`, cluster mode,
-and the append-only file.
+policies, keyspace notifications, `CLIENT TRACKING`, `WAIT`, cluster mode
+(`CLUSTER INFO` too), and the append-only file. Also `DUMP`/`RESTORE`, `SORT`,
+`LMPOP`, `ZMPOP`, `ROLE`, `LATENCY` and `MEMORY DOCTOR`.
 A command outside the list is answered with Redis's `ERR unknown command`.
 
 ## How it is built
@@ -255,6 +264,33 @@ never half loaded. With `--kv-persist` the sweeper also saves every
 That is Redis's RDB without the AOF: a crash loses what changed since the last
 save.
 
+**Over an update.** With `--kv-warm-restart` (since 1.3.0) a clean stop writes
+every database's store to `kv.warm` in that database's directory, once its
+connections have ended, and the next start reads it. Nothing is written while
+the server runs.
+
+- The file is used once: it is deleted before its content is, so a crash after
+  the start finds an empty store, never the one of the last update.
+- It is used only by the very next start. If any other start came in between,
+  an older version's included, it is deleted unread.
+- A key's lifetime goes on while the server is down: one that ran out is gone.
+- The new start's `--kv-max-memory` and `--memory-limit` hold for the load;
+  keys without room are left out, and the log says how many.
+- A write is answered only if it is in the file. A command that runs as the
+  store is being written gets no answer, and its connection ends; a `KV`
+  statement fails with `57P01`.
+- A stop gives the files 20 seconds, all databases together, and leaves
+  1 GiB of the disk free (`--write-min-free`, when set). What does not
+  fit starts empty.
+- `kv.warm` is in no backup, snapshot or branch, and has mode 0600. On an
+  encrypted database it is inside the encrypted directory.
+
+**While a file loads.** A snapshot or `kv.warm` above 1 MiB loads behind the
+database's open, so SQL is served meanwhile. The Redis port then answers
+`LOADING` to everything but connection and server commands, `PING` included, as
+Redis does; a `KV` statement and a peer's writes wait. `INFO persistence` shows
+`loading:1`.
+
 ## Replication
 
 On a node with replication on (`--replication`, see the replication module's
@@ -310,6 +346,7 @@ after two nodes wrote one key as different types) is counted in
 `kv_apply_errors` and skipped, never halting the stream. Two nodes writing the
 same key at the same time can be left holding different values; write a key
 from one node at a time if that matters. A node restarted without a snapshot
+or `--kv-warm-restart`
 comes back empty and receives only the writes after the position it had
 applied: replication carries what happens, not what is. All nodes
 must run a build that understands key/value records before key/value writes

@@ -17,8 +17,8 @@ path = "src/main.rs"
 # no crate to the build. No rasterizeddb_core: no engine, parser or
 # catalogue (sharding-plan.md §4.9 G1).
 [dependencies]
-rastcp = { path = "../rastcp", version = "1.0.7" }
-rasterizeddb_router = { path = "../rasterizeddb_router", version = "4.0.0" }
+rastcp = { path = "../rastcp", version = "2.0.0" }
+rasterizeddb_router = { path = "../rasterizeddb_router", version = "5.0.0" }
 tokio = { version = "1.54", features = ["rt", "net", "io-util", "time", "sync", "macros", "signal"] }
 rustls = { version = "0.23", features = ["prefer-post-quantum"] }
 tokio-rustls = { version = "0.26", optional = true }
@@ -44,7 +44,7 @@ serde_json = { version = "1", optional = true }
 # Passing listening sockets to the next process at an update (`handover`):
 # already in the tree (tokio's own dependency's), nothing new in the build.
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1", features = ["net"] }
+rustix = { version = "1", features = ["net", "process", "event"] }
 
 [dev-dependencies]
 # Test certificates (a CA and what it signs) for the forwards' TLS: rastcp's

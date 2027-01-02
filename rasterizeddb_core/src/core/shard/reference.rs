@@ -48,6 +48,24 @@ pub fn is_reference(database: &str, table: &str) -> bool {
     set.iter().any(|(d, t)| d == database && t == table)
 }
 
+/// Whether `database` has a reference table on this shard.
+pub(crate) fn has_any(database: &str) -> bool {
+    {
+        let guard = SET.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(set) = guard.as_ref() {
+            return set.iter().any(|(d, _)| d == database);
+        }
+    }
+    let mut guard = SET.write().unwrap_or_else(|e| e.into_inner());
+    guard.get_or_insert_with(load).iter().any(|(d, _)| d == database)
+}
+
+/// Whether a reference table of any database on this shard has this name.
+pub fn is_any(table: &str) -> bool {
+    let mut guard = SET.write().unwrap_or_else(|e| e.into_inner());
+    guard.get_or_insert_with(load).iter().any(|(_, t)| t == table)
+}
+
 /// Marks `table` of `database` a reference table (`on`) or not, and keeps
 /// it: written to a temporary file and renamed over the record.
 pub fn set(database: &str, table: &str, on: bool) -> Result<(), String> {

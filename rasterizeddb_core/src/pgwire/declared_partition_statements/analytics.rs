@@ -5,7 +5,7 @@
 
 use super::*;
 use crate::core::mvcc::table_locks::LockOwner;
-use crate::core::rql::analytics::{self, Held, Manage, Options, stretch};
+use crate::core::rql::analytics::{self, Held, Manage, Options, TimeUnit};
 use crate::core::rql::privileges;
 use crate::core::storage_providers::traits::StorageIO;
 use std::collections::HashMap;
@@ -23,6 +23,10 @@ pub(super) type Boxed<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output 
 pub(super) struct Own {
     database: Arc<Database>,
     pub(super) state: SessionState,
+    /// Its statements lock under owners of their own, not under the owner
+    /// of the statement it is run in (`owner::apart`): what they lock goes
+    /// at its COMMIT. For what asks for nothing that statement holds.
+    apart: bool,
 }
 
 impl Own {
@@ -37,7 +41,7 @@ impl Own {
         state.system_catalog = true;
         state.engines_job = true;
         state.lock_timeout_ms = Some(WAIT_MS);
-        Own { database: database.clone(), state }
+        Own { database: database.clone(), state, apart: false }
     }
 
     /// Named, not `async`: a statement makes a partition by running one, and
@@ -50,7 +54,11 @@ impl Own {
         self.state.message_us = crate::core::statement_clock::wall_us();
         self.state.error_in_batch = false;
         let mut sink = std::io::Cursor::new(Vec::<u8>::new());
-        let ran = internal_run(Box::pin(execute_recorded(&self.database, &mut self.state, &mut sink, sql, &[], true, None))).await;
+        let statement = Box::pin(execute_recorded(&self.database, &mut self.state, &mut sink, sql, &[], true, None));
+        let ran = match self.apart {
+            true => internal_run(crate::core::mvcc::owner::apart(statement)).await,
+            false => internal_run(statement).await,
+        };
         let failed = std::mem::replace(&mut self.state.statement_failed, false);
         ran.map_err(|e| engine(e.to_string()))?;
         if failed {
@@ -69,16 +77,41 @@ impl Own {
 
     pub(super) async fn rollback(&mut self) {
         if self.state.transaction.is_some() {
-            let _ = self.run("ROLLBACK").await;
+            // Whatever stopped the statement it ran for does not stop this.
+            let signal = crate::core::cancel::StatementCancel::disabled();
+            let _ = crate::core::cancel::STATEMENT_CANCEL.scope(signal, self.run("ROLLBACK")).await;
         }
     }
 }
 
-/// One maker of partitions at a time for each table.
+/// One maker of a rollup store's rows at a time.
 pub(super) fn making(database: u64, table: &str) -> StdArc<tokio::sync::Mutex<()>> {
     type Made = HashMap<(u64, String), StdArc<tokio::sync::Mutex<()>>>;
     static MAKING: LazyLock<std::sync::Mutex<Made>> = LazyLock::new(Default::default);
     MAKING.lock().unwrap_or_else(|e| e.into_inner()).entry((database, table.to_ascii_lowercase())).or_default().clone()
+}
+
+/// A statement's turn to make partitions of a table, given back when dropped.
+struct Turn {
+    database: Arc<Database>,
+    held: Option<(LockOwner, String)>,
+}
+
+impl Turn {
+    async fn take(database: &Arc<Database>, table: &str) -> Result<Turn, String> {
+        let owner = crate::core::mvcc::owner::ensure();
+        let name = format!("__rdb_making:{}", table.to_ascii_lowercase());
+        database.lock_table(&name, owner, TableMode::AccessExclusive).await?;
+        Ok(Turn { database: database.clone(), held: owner.map(|o| (o.owner, database.lock_key(&name).into_owned())) })
+    }
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        if let Some((owner, name)) = &self.held {
+            self.database.row_locks.table_locks().release_mode(*owner, name, TableMode::AccessExclusive);
+        }
+    }
 }
 
 /// The role a partition of `table` belongs to: the table's owner.
@@ -102,14 +135,38 @@ pub(super) async fn slots(database: &Database, name: &str) -> u64 {
     }
 }
 
+/// The partitions of `parent` with the rows an automatic interval follows:
+/// none are counted for a table whose interval was given.
 async fn held(database: &Database, parent: &Parent) -> Vec<Held> {
+    let automatic = parent.analytics.as_ref().is_some_and(|o| o.partition_interval.is_none());
     let mut out = Vec::with_capacity(parent.partitions.len());
     for p in &parent.partitions {
-        if let Some((from, to)) = stretch(&p.bound) {
-            out.push(Held { from, to, rows: slots(database, &p.name).await });
+        if let Some((from, to)) = parent.stretch(p) {
+            let rows = if automatic { rows_in(database, &p.name).await } else { 0 };
+            out.push(Held { from, to, rows });
         }
     }
     out
+}
+
+/// The rows a partition has written. A column-only one has its rows in row
+/// groups alone: by its row files it was as good as empty, and its table's
+/// partitions grew longer however many rows they held.
+pub(crate) async fn rows_in(database: &Database, name: &str) -> u64 {
+    let in_files = slots(database, name).await;
+    #[cfg(feature = "columnar")]
+    if let Some(crate::core::database::relation::Relation::Plain(table)) = database.relation(name)
+        && table.schema.special.is_column_only()
+    {
+        return match Box::pin(crate::core::columnar::store::figures(&table)).await {
+            Ok(figures) => in_files + figures.rows,
+            Err(e) => {
+                log::warn!("analytics: the rows of {name} were not counted: {e}");
+                in_files
+            }
+        };
+    }
+    in_files
 }
 
 /// The partitions a transaction's statements made beside it, which its
@@ -157,16 +214,23 @@ pub(super) fn with_made(database: &Database, state: &SessionState, parent: &mut 
 /// `partition_by`, and its instant.
 type Spot = (Option<u32>, i64);
 
-fn spot_of(parent: &Parent, row: &[Option<Scalar>]) -> Option<Spot> {
-    let Some(Some(Scalar::Instant(at))) = row.last() else { return None };
-    Some((parent.buckets().map(|n| dp::bucket_of(row.first().and_then(Option::as_ref), n)), *at))
+/// `Ok(None)` for a row without a time; refused, one whose number is no
+/// instant in the table's `time_unit`.
+fn spot_of(parent: &Parent, row: &[Option<Scalar>]) -> Result<Option<Spot>, Failure> {
+    let at = match (row.last(), parent.time_unit()) {
+        (Some(Some(Scalar::Instant(at))), None) => *at,
+        (Some(Some(Scalar::Int(value))), Some(unit)) => unit.instant(*value).map_err(|(code, m)| refuse(code, m))?,
+        _ => return Ok(None),
+    };
+    Ok(Some((parent.buckets().map(|n| dp::bucket_of(row.first().and_then(Option::as_ref), n)), at)))
 }
 
 /// Whether a partition of `parent` takes the rows of `spot`.
 fn has(parent: &Parent, spot: Spot) -> bool {
-    let key = match spot {
-        (Some(bucket), at) => vec![Some(Scalar::Int(bucket as i128)), Some(Scalar::Instant(at))],
-        (None, at) => vec![Some(Scalar::Instant(at))],
+    let at = Some(analytics::key_at(parent.time_unit(), spot.1));
+    let key = match spot.0 {
+        Some(bucket) => vec![Some(Scalar::Int(bucket as i128)), at],
+        None => vec![at],
     };
     parent.partitions.iter().any(|p| p.bound.takes(&key))
 }
@@ -181,10 +245,17 @@ fn stretch_for(options: &Options, kind: Kind, known: &[Held], at: i64) -> Result
     analytics::place(options, kind, known, at).map_err(|(code, m)| refuse(code, m))
 }
 
+/// An end of a new partition as its statement has it: a number bare, as a
+/// bound of a bigint column is written, an instant quoted.
+fn end_text(kind: Kind, unit: Option<TimeUnit>, at: i64) -> String {
+    let text = analytics::bound_text(kind, unit, at);
+    if unit.is_some() { text } else { crate::auth::quote(&text) }
+}
+
 /// A new partition's name and the bound it is made with.
-fn named(database: &Database, parent: &str, kind: Kind, spot: Spot, from: i64, to: i64) -> (String, String, Bound) {
-    let [low, high] = [from, to].map(|v| crate::auth::quote(&analytics::printed(kind, v)));
-    let ends = |v: i64| Edge::Value(Scalar::Instant(v));
+fn named(database: &Database, parent: &str, kind: Kind, unit: Option<TimeUnit>, spot: Spot, from: i64, to: i64) -> (String, String, Bound) {
+    let [low, high] = [from, to].map(|v| end_text(kind, unit, v));
+    let ends = |v: i64| Edge::Value(analytics::key_at(unit, v));
     match spot.0 {
         Some(bucket) => {
             let name = analytics::partition_name(&format!("{parent}_p{bucket}"), from, |n| database.has_table(n));
@@ -219,8 +290,12 @@ async fn make_them(
     keys: &[Vec<Option<Scalar>>],
 ) -> io::Result<Result<(), Failure>> {
     let Some(options) = loaded.parent.analytics.clone() else { return Ok(Ok(())) };
-    let mut missing: Vec<Spot> =
-        keys.iter().filter(|row| loaded.parent.route(row).is_none()).filter_map(|row| spot_of(&loaded.parent, row)).collect();
+    let spots: Result<Vec<Spot>, Failure> =
+        keys.iter().filter(|row| loaded.parent.route(row).is_none()).filter_map(|row| spot_of(&loaded.parent, row).transpose()).collect();
+    let mut missing = match spots {
+        Ok(spots) => spots,
+        Err(e) => return Ok(Err(e)),
+    };
     if missing.is_empty() {
         return Ok(Ok(()));
     }
@@ -232,13 +307,26 @@ async fn make_them(
     let key_kind = move |key: &str| field(&fields, key).and_then(Kind::of);
     let owner = owner_of(database, state, &name).await;
     let root = state.transaction.as_ref().map(|t| t.id);
-    let held_by_us = root.and_then(LockOwner::block).is_some_and(|owner| {
-        database.row_locks.table_locks().holds(owner, &name).conflicts_with(TableMode::RowExclusive)
+    let held_by_us = crate::core::mvcc::owner::ensure().is_some_and(|o| {
+        database.row_locks.table_locks().holds(o.owner, &database.lock_key(&name)).conflicts_with(TableMode::RowExclusive)
     });
+    // Kept to the statement's or its block's end: no one alters the table,
+    // or has it locked, while its partition is made.
+    if let Err(e) = lock_parent(database, &name, TableMode::RowExclusive).await {
+        return Ok(Err(e));
+    }
     if !held_by_us {
-        let turn = making(database.id, &name);
-        let _turn = turn.lock().await;
+        // One maker of partitions at a time for each table: a lock of the
+        // lock manager's, so a wait for it is ended by a timeout, a cancel
+        // or the deadlock check, as any other is.
+        let turn = Turn::take(database, &name).await;
+        let _turn = match turn {
+            Ok(turn) => turn,
+            Err(e) => return Ok(Err(engine(e))),
+        };
         let mut own = Own::new(database, &owner);
+        own.apart = true;
+        own.state.parent_held = true;
         if root.is_none() {
             own.state.lock_timeout_ms = state.lock_timeout_ms;
         }
@@ -265,7 +353,8 @@ async fn make_them(
             // changed it.
             Ok(None) if root.is_some() => {}
             Ok(None) => return Ok(Err(refuse("40001", format!("the analytics table \"{name}\" changed while a row was written to it")))),
-            Err((code, _)) if code == "55P03" && root.is_some() => {}
+            // Something this block holds, or a cycle through it, is in the way.
+            Err((code, _)) if matches!(code.as_str(), "55P03" | "40P01") && root.is_some() => {}
             Err(e) => return Ok(Err(e)),
         }
     }
@@ -275,8 +364,27 @@ async fn make_them(
             Ok(found) => found,
             Err(e) => return Ok(Err(e)),
         };
-        let (partition, _, _) = named(database, &name, kind, spot, from, to);
-        let [low, high] = [from, to].map(|v| crate::auth::quote(&analytics::printed(kind, v)));
+        let (partition, _, _) = named(database, &name, kind, options.time_unit, spot, from, to);
+        // Another session's `CREATE` or `DROP` of that name may be waited
+        // for, and the row have its partition then.
+        let held_before = database.exclusive_held(&partition);
+        if let Err(e) = lock_parent(database, &partition, TableMode::AccessExclusive).await {
+            return Ok(Err(e));
+        }
+        *loaded = match load_now(database, state, &name).await {
+            Ok(Some(again)) => again,
+            Ok(None) => return Ok(Err(not_partitioned(database, &name))),
+            Err(e) => return Ok(Err(e)),
+        };
+        missing.retain(|spot| !has(&loaded.parent, *spot));
+        if missing.first() != Some(&spot) || database.has_table(&partition) {
+            // The other's: its readers do not wait for this block.
+            if !held_before && let Some(o) = crate::core::mvcc::owner::ensure() {
+                database.row_locks.table_locks().release_mode(o.owner, &database.lock_key(&partition), TableMode::AccessExclusive);
+            }
+            continue;
+        }
+        let [low, high] = [from, to].map(|v| end_text(kind, options.time_unit, v));
         let side = |v: String| match spot.0 {
             Some(bucket) => vec![bucket.to_string(), v],
             None => vec![v],
@@ -286,6 +394,7 @@ async fn make_them(
             if_not_exists: false,
             parent: name.clone(),
             bound: WrittenBound::Range { from: side(low), to: side(high) },
+            method: None,
         };
         // The role may write the table without owning it.
         let was = std::mem::replace(&mut state.view_internal, true);
@@ -309,7 +418,8 @@ async fn make_them(
         if let Err(e) = privileges::mark_asked(database, &partition, &owner, state.current_tx()).await {
             return Ok(Err(engine(e)));
         }
-        *loaded = match load(database, state, &name).await {
+        // As of now, as above: the partitions found there stay.
+        *loaded = match load_now(database, state, &name).await {
             Ok(Some(again)) => again,
             Ok(None) => return Ok(Err(not_partitioned(database, &name))),
             Err(e) => return Ok(Err(e)),
@@ -338,9 +448,17 @@ async fn make_beside(
         return Ok(None);
     }
     own.run("BEGIN").await?;
-    // An ALTER of the table waits, or is waited for: a partition is never
-    // made from a recipe that is being changed.
-    own.run(&format!("LOCK TABLE {} IN ROW EXCLUSIVE MODE", quote_ident(name))).await?;
+    // The statement waits for that block until it ends, in the wait-for
+    // graph too: whatever the block waits for, and that waits for the
+    // statement, is a cycle.
+    let waiter = crate::core::mvcc::owner::ensure().map(|o| o.owner.id());
+    let _edge = waiter.zip(own.state.transaction.as_ref().map(|t| t.id)).map(|(waiter, made_in)| {
+        database.row_locks.set_waiting(waiter, &[made_in]);
+        database.row_locks.waiting_guard(waiter)
+    });
+    // The statement holds ROW EXCLUSIVE on the table (`lock_parent`), so its
+    // recipe is not changed under this. Not asked for again here: behind an
+    // ACCESS EXCLUSIVE that waits for the statement, it would never come.
     let Some(mut parent) = dp::load(database, name, key_kind, None).await.map_err(engine)?.filter(same) else {
         return Ok(None);
     };
@@ -357,7 +475,7 @@ async fn make_beside(
             continue;
         }
         let (from, to) = stretch_for(options, kind, &known, spot.1)?;
-        let (partition, written, bound) = named(database, name, kind, spot, from, to);
+        let (partition, written, bound) = named(database, name, kind, options.time_unit, spot, from, to);
         // As the table's owner, no superuser unless it is one: its DEFAULTs
         // and CHECKs are read as they are declared, and the functions in them.
         let job = own.state.principal.clone();
@@ -384,7 +502,7 @@ async fn make_beside(
 
 /// The partitions of `parent` whose newest possible row is before `cutoff`.
 fn before(parent: &Parent, cutoff: i64) -> Vec<&Partition> {
-    parent.partitions.iter().filter(|p| stretch(&p.bound).is_some_and(|(_, to)| to <= cutoff)).collect()
+    parent.partitions.iter().filter(|p| parent.stretch(p).is_some_and(|(_, to)| to <= cutoff)).collect()
 }
 
 /// `ALTER TABLE t DROP PARTITIONS OLDER THAN '…'` as the `DROP TABLE` of
@@ -427,7 +545,10 @@ where
     if refusal.is_none() {
         refusal = owner_refusal(database, state, &loaded.parent.name).await;
     }
-    if refusal.is_none() && !settings && !(matches!(loaded.kinds.as_slice(), [Kind::Date | Kind::Timestamp | Kind::TimestampTz]) || loaded.parent.buckets().is_some()) {
+    if refusal.is_none() && !settings && !(matches!(loaded.kinds.as_slice(), [Kind::Date | Kind::Timestamp | Kind::TimestampTz])
+            || loaded.parent.buckets().is_some()
+            || loaded.parent.time_unit().is_some())
+    {
         refusal = Some(refuse("42809", format!("\"{}\" is not partitioned by one time column", loaded.parent.name)));
     }
     if let Some((code, message)) = refusal {
@@ -460,10 +581,10 @@ async fn store(database: &Arc<Database>, state: &SessionState, loaded: &Loaded, 
     }
     // (Only when this statement sets it: any other setting of a table that
     // has it already may still be changed.)
-    if pairs.iter().any(|(name, value)| name == "column_only_after" && value.is_some())
-        && let Some(e) = super::column_only_refusal(&options, &loaded.schema, &loaded.parent.name)
-    {
-        return Err(e);
+    if pairs.iter().any(|(name, value)| name == "column_only_after" && value.is_some()) {
+        if let Some(e) = super::column_only_refusal(&options, &loaded.schema, &loaded.parent.name) {
+            return Err(e);
+        }
     }
     // Refused now, not at the next row that needs a partition.
     analytics::place(&options, loaded.time_kind(), &[], 0).map_err(|(code, m)| refuse(code, m))?;
@@ -494,6 +615,9 @@ async fn convert(database: &Arc<Database>, partitions: &[&Partition]) -> Result<
 /// partition catalogue.
 pub static JOB_SECS: AtomicU64 = AtomicU64::new(60);
 
+/// Seconds from the start of the server to the first pass.
+const FIRST_SECS: u64 = 5;
+
 /// What a job last did to a table.
 #[derive(Debug, Clone, Default)]
 pub struct Ran {
@@ -521,6 +645,11 @@ pub(super) fn note(database: u64, table: &str, job: &'static str, started: std::
             (0, Some(e))
         }
     };
+    said(database, table, job, started, partitions, error);
+}
+
+/// [`note`] of a run that is no failure and has something to say.
+pub(super) fn said(database: u64, table: &str, job: &'static str, started: std::time::Instant, partitions: u64, error: Option<String>) {
     let ran = Ran { at: analytics::now(), took_ms: started.elapsed().as_millis() as u64, partitions, error };
     RAN.lock().unwrap_or_else(|e| e.into_inner()).insert((database, table.to_string(), job), ran);
 }
@@ -537,13 +666,16 @@ where
         // left alone.
         let mut frozen: HashMap<(u64, String), (u64, bool)> = HashMap::new();
         let mut since = std::time::Instant::now();
+        // The first pass soon after the start: a continuous view has no rows
+        // it may use until then, and reads its whole source.
+        let mut first = true;
         loop {
             tokio::time::sleep(std::time::Duration::from_secs(1)).await;
             if databases.strong_count() == 0 {
                 return;
             }
             let secs = JOB_SECS.load(Ordering::Relaxed);
-            if secs == 0 || since.elapsed().as_secs() < secs {
+            if secs == 0 || since.elapsed().as_secs() < if first { secs.min(FIRST_SECS) } else { secs } {
                 continue;
             }
             let Some(map) = databases.upgrade() else { return };
@@ -552,6 +684,7 @@ where
             for database in mine {
                 pass(&database, &mut frozen).await;
             }
+            first = false;
             since = std::time::Instant::now();
         }
     });
@@ -568,15 +701,25 @@ async fn pass(database: &Arc<Database>, frozen: &mut HashMap<(u64, String), (u64
     #[cfg(feature = "columnar")]
     settling::pass(database).await;
     let Ok(tables) = dp::analytics_tables(database).await else { return };
+    // What changes the table itself is one member's of a Raft group; what
+    // follows from where a member keeps its rows is each one's.
+    #[cfg(feature = "sharding_raft")]
+    let upkeep = crate::core::shard::members::does_upkeep();
+    #[cfg(not(feature = "sharding_raft"))]
+    let upkeep = true;
     for table in tables {
         let Some(view) = database.schema_view(&table) else { continue };
         let fields = visible_fields(view.schema());
         drop(view);
         let Ok(Some(parent)) = dp::load(database, &table, |key| field(&fields, key).and_then(Kind::of), None).await else { continue };
         let Some(options) = parent.analytics.clone() else { continue };
+        // (A replica or a restore brings the table and not the flag.)
+        if let Err(e) = dp::fence_time_unit(database, Some(&options)) {
+            log::warn!("analytics: \"{table}\": {e}");
+        }
         let now = analytics::now();
         let mut dropped: Vec<String> = Vec::new();
-        if let Some(cutoff) = options.retained_from(now) {
+        if let Some(cutoff) = options.retained_from(now).filter(|_| upkeep) {
             dropped = before(&parent, cutoff).iter().map(|p| p.name.clone()).collect();
             let started = std::time::Instant::now();
             let done = retire(database, &table, &dropped).await;
@@ -594,7 +737,7 @@ async fn pass(database: &Arc<Database>, frozen: &mut HashMap<(u64, String), (u64
                     continue;
                 }
                 crate::core::columnar::store::set_rows_most(&t, options.row_group_size);
-                let whole = stretch(&p.bound).is_some_and(|(_, to)| to <= cutoff);
+                let whole = parent.stretch(p).is_some_and(|(_, to)| to <= cutoff);
                 let state = (slots(database, &p.name).await, whole);
                 let key = (database.id, p.name.clone());
                 if frozen.get(&key) == Some(&state) {
@@ -624,11 +767,12 @@ async fn pass(database: &Arc<Database>, frozen: &mut HashMap<(u64, String), (u64
                         if crate::core::columnar::store::waiting(&t).await.is_some() {
                             move_waiting_soon(database.clone(), p.name.clone());
                         }
+                        crate::core::columnar::store::reclaim_soon(t.clone());
                         continue;
                     }
                     // (With no age to wait for, the ones made before the
                     // setting was written too.)
-                    if !options.column_only_at_once() && !stretch(&p.bound).is_some_and(|(_, to)| to <= cutoff) {
+                    if !upkeep || !options.column_only_at_once() && !parent.stretch(p).is_some_and(|(_, to)| to <= cutoff) {
                         continue;
                     }
                     drop(t);
@@ -648,13 +792,13 @@ async fn pass(database: &Arc<Database>, frozen: &mut HashMap<(u64, String), (u64
         }
         // The partitions old enough to live on the table's store.
         #[cfg(feature = "storage_pools")]
-        if let Some((store, cutoff)) = options.stored_before(now) {
+        if let Some((store, cutoff)) = options.stored_before(now).filter(|_| upkeep) {
             use crate::core::storage::TableBackend;
             let started = std::time::Instant::now();
             let mut count = 0;
             let mut failed = None;
             for p in parent.partitions.iter().filter(|p| !dropped.contains(&p.name)) {
-                if !stretch(&p.bound).is_some_and(|(_, to)| to <= cutoff) {
+                if !parent.stretch(p).is_some_and(|(_, to)| to <= cutoff) {
                     continue;
                 }
                 if matches!(database.storage.backend_of(&p.name), Some(TableBackend::KeyValue(on)) if on == store) {
@@ -724,6 +868,13 @@ pub(crate) fn columns_of(view: &str) -> Option<&'static [(&'static str, crate::c
             ("rows_outside", I64),
             ("columnar_bytes", I64),
             ("total_bytes", I64),
+            ("column_only_after", STRING),
+            ("partition_by", STRING),
+            ("buckets", I64),
+            ("row_group_size", I64),
+            ("store", STRING),
+            ("store_after", STRING),
+            ("time_unit", STRING),
         ],
         "pg_rdb_analytics_jobs" => &[
             ("table_name", STRING),
@@ -734,6 +885,18 @@ pub(crate) fn columns_of(view: &str) -> Option<&'static [(&'static str, crate::c
             ("last_partitions", I64),
             ("last_error", STRING),
             ("next_run", STRING),
+        ],
+        // The settling tables. A held one came with a dump, and settles
+        // nothing until its owner says so.
+        "pg_rdb_settling_tables" => &[
+            ("table_name", STRING),
+            ("rule", STRING),
+            ("settled_table", STRING),
+            ("whole_view", STRING),
+            ("rows_settled", I64),
+            ("held", crate::core::db_type::DbType::BOOL),
+            ("last_run", STRING),
+            ("last_error", STRING),
         ],
         // Every partition of a partitioned table, and every columnar table
         // as its own one.
@@ -762,29 +925,32 @@ pub(crate) fn columns_of(view: &str) -> Option<&'static [(&'static str, crate::c
 }
 
 /// A relation as the views count it.
-struct Counted {
-    columnar: bool,
+pub(super) struct Counted {
+    /// `row`, `columnar` or `column_only`.
+    storage: &'static str,
     groups: u64,
-    rows: u64,
-    /// Row versions past the last row group, dead ones too.
-    outside: u64,
+    pub(super) rows: u64,
+    /// The rows no row group has: a column-only table's that wait. A
+    /// columnar table's are the row versions past its last group, dead ones too.
+    pub(super) outside: u64,
     columnar_bytes: u64,
     total_bytes: u64,
     columns: Vec<(String, String, u64, u64)>,
 }
 
-async fn counted(database: &Arc<Database>, name: &str) -> Result<Counted, String> {
+pub(super) async fn counted(database: &Arc<Database>, name: &str, tx: Option<TxId>) -> Result<Counted, String> {
     let (total_bytes, live, _) = crate::core::rql::catalog_views::relation_size(database, name).await?;
-    let mut out = Counted { columnar: false, groups: 0, rows: 0, outside: live.max(0) as u64, columnar_bytes: 0, total_bytes, columns: Vec::new() };
+    let mut out = Counted { storage: "row", groups: 0, rows: 0, outside: live.max(0) as u64, columnar_bytes: 0, total_bytes, columns: Vec::new() };
     #[cfg(feature = "columnar")]
     if let Some(crate::core::database::relation::Relation::Plain(table)) = database.relation(name)
         && table.schema.special.is_columnar()
     {
-        let figures = crate::core::columnar::store::figures(&table).await.map_err(|e| e.to_string())?;
-        out.columnar = true;
+        let visibility = table.visibility_for(tx.unwrap_or(crate::core::mvcc::transaction::FROZEN_TX));
+        let figures = crate::core::columnar::store::figures_seen(&*table, &visibility).await.map_err(|e| e.to_string())?;
+        out.storage = if table.schema.special.is_column_only() { "column_only" } else { "columnar" };
         out.groups = figures.groups;
         out.rows = figures.rows;
-        out.outside = slots(database, name).await.saturating_sub(figures.frozen_slots);
+        out.outside = figures.outside;
         out.columnar_bytes = figures.bytes;
         for f in visible_fields(&table.schema) {
             if let Some(c) = figures.columns.get(&f.write_order) {
@@ -830,6 +996,8 @@ pub(crate) async fn rows_of(
                     Edge::Value(Scalar::Instant(at)) => analytics::printed(kind, *at),
                     Edge::Value(Scalar::Int(v)) => v.to_string(),
                     Edge::Value(Scalar::Text(v)) => v.clone(),
+                    // (No analytics table's key.)
+                    Edge::Value(_) => p.written.clone(),
                 })
                 .collect();
             V::T(each.join(", "))
@@ -842,7 +1010,7 @@ pub(crate) async fn rows_of(
                 let Some(options) = &parent.analytics else { continue };
                 let (mut rows, mut outside, mut columnar, mut total) = (0, 0, 0, 0);
                 for p in &parent.partitions {
-                    let c = counted(database, &p.name).await?;
+                    let c = counted(database, &p.name, tx).await?;
                     rows += c.rows;
                     outside += c.outside;
                     columnar += c.columnar_bytes;
@@ -854,7 +1022,7 @@ pub(crate) async fn rows_of(
                     None => "automatic".to_string(),
                 };
                 let ends = (held.iter().map(|h| h.from).min(), held.iter().map(|h| h.to).max());
-                let at = |v: Option<i64>| v.map_or(V::N, |v| V::T(analytics::printed(*kind, v)));
+                let at = |v: Option<i64>| v.map_or(V::N, |v| V::T(analytics::bound_text(*kind, options.time_unit, v)));
                 out.push(vec![
                     t(&parent.name),
                     t(parent.keys.last().map_or("", String::as_str)),
@@ -868,17 +1036,33 @@ pub(crate) async fn rows_of(
                     n(outside),
                     n(columnar),
                     n(total),
+                    options.column_only_after.as_deref().map_or(V::N, t),
+                    parent.buckets().and_then(|_| parent.keys.first()).map_or(V::N, |k| t(k)),
+                    parent.buckets().map_or(V::N, |b| n(b as u64)),
+                    options.row_group_size.map_or(V::N, |r| n(r as u64)),
+                    options.store.as_deref().map_or(V::N, t),
+                    options.store_after.as_deref().map_or(V::N, t),
+                    options.time_unit.map_or(V::N, |u| t(u.word())),
                 ]);
             }
         }
+        "pg_rdb_settling_tables" => {
+            #[cfg(feature = "columnar")]
+            out.extend(settling::shown(database, tx).await?);
+        }
         "pg_rdb_analytics_jobs" => {
             let every = JOB_SECS.load(Ordering::Relaxed);
-            for (name, job_secs) in rollups::listed(database, every, tx).await {
-                let ran = ran(database.id, &name, "rollup");
+            #[allow(unused_mut)]
+            let mut jobs: Vec<(String, u64, &'static str)> =
+                rollups::listed(database, every, tx).await.into_iter().map(|(name, secs)| (name, secs, "rollup")).collect();
+            #[cfg(feature = "columnar")]
+            jobs.extend(settling::listed(database, tx).await.into_iter().map(|name| (name, every, "settle")));
+            for (name, job_secs, job) in jobs {
+                let ran = ran(database.id, &name, job);
                 let shown = |at: i64| V::T(analytics::printed(Kind::TimestampTz, at / 1_000_000 * 1_000_000));
                 out.push(vec![
                     t(&name),
-                    t("rollup"),
+                    t(job),
                     n(job_secs),
                     ran.as_ref().map_or(V::N, |r| shown(r.at)),
                     ran.as_ref().map_or(V::N, |r| n(r.took_ms)),
@@ -934,7 +1118,7 @@ pub(crate) async fn rows_of(
                 }
             }
             for (table, partition, [from, to]) in parts {
-                let c = counted(database, &partition).await?;
+                let c = counted(database, &partition, tx).await?;
                 if view == "pg_rdb_columnar_columns" {
                     for (column, encodings, nulls, bytes) in c.columns {
                         out.push(vec![t(&table), t(&partition), V::T(column), V::T(encodings), n(nulls), n(bytes)]);
@@ -946,7 +1130,7 @@ pub(crate) async fn rows_of(
                     t(&partition),
                     from,
                     to,
-                    t(if c.columnar { "columnar" } else { "row" }),
+                    t(c.storage),
                     n(c.groups),
                     n(c.rows),
                     n(c.outside),
@@ -960,9 +1144,9 @@ pub(crate) async fn rows_of(
     // to read, and a superuser's.
     if let Some(at) = columns_of(view).and_then(|columns| columns.iter().position(|(name, _)| *name == "last_error"))
         && out.iter().any(|row| !matches!(row[at], V::N))
-        && let Some(who) = crate::core::cancel::viewer().filter(|who| !who.superuser)
+        && let Some(who) = crate::core::cancel::reader().filter(|who| !who.superuser)
     {
-        let rights = crate::core::rql::privileges::load_shared(database, tx).await.map_err(|e| e.to_string())?;
+        let rights = crate::core::rql::privileges::load_shared(database, tx).await?;
         for row in &mut out {
             if !matches!(&row[0], V::T(table) if crate::core::rql::privileges::owns(&rights, &who.user, table)) {
                 row[at] = V::N;
@@ -974,7 +1158,7 @@ pub(crate) async fn rows_of(
     // as PostgreSQL's `pg_stats` tells them.
     if view == "pg_rdb_columnar_columns"
         && !out.is_empty()
-        && let Some(who) = crate::core::cancel::viewer().filter(|who| !who.superuser)
+        && let Some(who) = crate::core::cancel::reader().filter(|who| !who.superuser)
     {
         use crate::core::rql::{policies, privileges};
         let rights = privileges::load_shared(database, tx).await?;
@@ -1004,47 +1188,62 @@ pub(crate) async fn rows_of(
     Ok(out)
 }
 
-/// Writes the rows of column-only `table`'s row groups back into its row
-/// files, in a transaction of the server's own that commits before this
-/// returns (`store::move_back`): the first half of `ALTER TABLE … SET ACCESS
-/// METHOD` away from `column_only`, whose statement holds the table's
-/// ACCESS EXCLUSIVE, so none is asked for here. A crash after it leaves a
-/// column-only table whose rows wait in its row files, which is one.
+#[cfg(any(feature = "columnar", feature = "sharding_raft"))]
+tokio::task_local! {
+    static OF_A_PEER: ();
+}
+
+/// Whether the statement is one of a peer's that this node runs again in a
+/// block of its own ([`alter_in_own_block`]): what it needs beside it comes
+/// from there too, and was judged there.
 #[cfg(feature = "columnar")]
-pub(crate) async fn move_back(database: &Arc<Database>, table: &str) -> Result<u64, Failure> {
-    use crate::core::mvcc::owner::{self, OwnerKind};
-    let Some(crate::core::database::relation::Relation::Plain(target)) = database.relation(table) else { return Ok(0) };
-    let mut own = Own::new(database, "rdb_analytics");
-    own.run("BEGIN").await?;
-    let Some(tx) = own.state.current_tx() else {
-        own.rollback().await;
-        return Err(engine("no transaction to move rows in".to_string()));
-    };
-    // The rows change place, not what they are: no slot is told.
-    let work = owner::under(&database.transactions, tx, OwnerKind::Block, async {
-        crate::core::columnar::store::move_back(&target, tx).await.map_err(|e| e.to_string())
-    });
-    #[cfg(feature = "logical_replication")]
-    let moved = crate::core::cdc::unstreamed(work).await;
-    #[cfg(not(feature = "logical_replication"))]
-    let moved = work.await;
-    match moved {
-        Ok(n) if n > 0 => match own.run("COMMIT").await {
-            Ok(()) => Ok(n),
-            Err(e) => {
-                own.rollback().await;
-                Err(e)
-            }
-        },
-        Ok(_) => {
-            own.rollback().await;
-            Ok(0)
+pub(super) fn is_of_a_peer() -> bool {
+    OF_A_PEER.try_with(|_| ()).is_ok()
+}
+
+/// Runs `sql`, an `ALTER TABLE` of a column-only table, or of several changes
+/// in a Raft group, that no block of its session holds, in a block of the
+/// server's own that commits: a failure or a crash puts the table's schema
+/// back with its rows. Under the locks of the statement it is run for
+/// (`owner::adopt_block`), which goes on to its peers as itself, and by that
+/// statement's clock and zone, which go with it: a peer would have another
+/// `now()` in the rows.
+///
+/// Named, not `async`, as [`Own::run`] is: the statement it runs is one that
+/// may have asked for it.
+#[cfg(any(feature = "columnar", feature = "sharding_raft"))]
+pub(crate) fn alter_in_own_block<'a>(database: &'a Arc<Database>, sql: &'a str) -> Boxed<'a, Result<(), Failure>> {
+    use crate::pgwire::view_statements::{open_own_block, run_resolved_ddl};
+    let of_a_peer = crate::core::mvcc::owner::current().is_some_and(|o| o.kind == crate::core::mvcc::owner::OwnerKind::Replication);
+    Box::pin(crate::replication::Replication::local_only(async move {
+        // What it says is said by the statement it is run for.
+        let _notices = crate::core::notice::hold();
+        let mut own = Own::new(database, "rdb_analytics");
+        // (It waits for the table as any statement does.)
+        own.state.lock_timeout_ms = None;
+        let clock = crate::core::statement_clock::current();
+        if let Some(clock) = clock {
+            own.state.message_us = clock.statement_us;
+            own.state.zone = clock.zone;
+            own.state.startup_settings.4 = Some(clock.zone);
         }
-        Err(e) => {
-            own.rollback().await;
-            Err(engine(e))
+        open_own_block(database, &mut own.state).await.map_err(|e| engine(e.to_string()))?.map_err(engine)?;
+        if let (Some(clock), Some(block)) = (clock, &mut own.state.transaction) {
+            block.started_us = clock.transaction_us;
         }
-    }
+        let run = run_resolved_ddl(database, &mut own.state, sql);
+        let ran = if of_a_peer { Box::pin(OF_A_PEER.scope((), run)).await } else { Box::pin(run).await };
+        let failure = match ran {
+            Ok(Ok(_)) => None,
+            Ok(Err(e)) => Some(e),
+            Err(e) => Some(e.to_string()),
+        };
+        let ended = Box::pin(crate::pgwire::end_own_block(database, &mut own.state, failure.is_none())).await;
+        match failure {
+            Some(e) => Err(engine(e)),
+            None => ended.map_err(|(code, e)| (code.to_string(), e)),
+        }
+    }))
 }
 
 /// Moves the rows that wait in column-only `table`'s row files into its row
@@ -1055,6 +1254,10 @@ pub(crate) async fn move_back(database: &Arc<Database>, table: &str) -> Result<u
 /// the compaction's to take away).
 #[cfg(feature = "columnar")]
 pub(crate) fn move_waiting_soon(database: Arc<Database>, table: String) {
+    #[cfg(feature = "sharding_raft")]
+    if !crate::core::shard::members::rows_may_move() {
+        return;
+    }
     static MOVING: LazyLock<std::sync::Mutex<HashMap<(u64, String), Option<std::time::Instant>>>> = LazyLock::new(Default::default);
     const REST: std::time::Duration = std::time::Duration::from_secs(5);
     let key = (database.id, table.clone());
@@ -1069,7 +1272,7 @@ pub(crate) fn move_waiting_soon(database: Arc<Database>, table: String) {
         moving.insert(key.clone(), None);
     }
     tokio::spawn(async move {
-        let moved = move_waiting(&database, &table).await;
+        let moved = move_by_groups(&database, &table).await;
         let mut moving = MOVING.lock().unwrap_or_else(|e| e.into_inner());
         match moved {
             Ok(n) if n > 0 => {
@@ -1085,9 +1288,165 @@ pub(crate) fn move_waiting_soon(database: Arc<Database>, table: String) {
     });
 }
 
-/// [`move_waiting_soon`], now: how many rows were moved.
+/// The rows waiting from which a move no longer needs the table to itself:
+/// every query reads them one by one, and one idle transaction that has
+/// written to the table would keep them there until it ends.
+#[cfg(feature = "columnar")]
+const PILED_UP: u64 = 1 << 18;
+
+/// Moves the waiting rows of `table` a row group at a time, each in a
+/// transaction of its own that holds the table in SHARE: writers wait for one
+/// group at most, and no statement has a row in hand that changes its place.
+/// The lock is asked for by trying. When it is not to be had, the rows wait
+/// for another time, or, where there are many, are moved beside the writers.
+#[cfg(feature = "columnar")]
+async fn move_by_groups(database: &Arc<Database>, table: &str) -> Result<u64, Failure> {
+    use crate::core::columnar::store;
+    use crate::core::database::relation::Relation;
+    let mut all = 0u64;
+    let mut last = None;
+    loop {
+        let Some(Relation::Plain(target)) = database.relation(table) else { break };
+        if !target.schema.special.is_column_only() {
+            break;
+        }
+        // Before the lock, or every writer would wait with this one for a
+        // merge that is still being made.
+        let Some(mover) = store::rewrite::try_mover(&*target) else { break };
+        let moved = move_one_group(database, table, &target, &mover).await?;
+        drop(mover);
+        match moved {
+            Some((0, _)) => {
+                last.get_or_insert(target);
+                break;
+            }
+            Some((n, more)) => {
+                all += n;
+                last = Some(target);
+                // Rows written since are the next query's to ask for. Under a
+                // steady stream of small inserts this would otherwise go on
+                // for ever, a few rows and a tiny group at a time.
+                if !more {
+                    break;
+                }
+            }
+            None => {
+                if store::waiting(&target).await.is_some_and(|slots| slots >= PILED_UP) {
+                    return Ok(all + move_waiting(database, table).await?);
+                }
+                log::debug!("columnar: the rows of {table} wait in its row files while others write to it");
+                last.get_or_insert(target);
+                break;
+            }
+        }
+    }
+    if let Some(target) = last
+        && all > 0
+    {
+        make_room(table, &target).await;
+    }
+    Ok(all)
+}
+
+/// [`move_by_groups`]' one step: how many rows were moved and whether more
+/// wait, or `None` when the writers of the table did not let go of it.
+#[cfg(feature = "columnar")]
+async fn move_one_group(
+    database: &Arc<Database>,
+    table: &str,
+    target: &rclite::Arc<crate::core::row::table::Table<crate::core::storage_providers::backend::DbStorageProvider>>,
+    mover: &tokio::sync::OwnedMutexGuard<()>,
+) -> Result<Option<(u64, bool)>, Failure> {
+    use crate::core::mvcc::owner::{self, OwnerKind};
+    let mut own = Own::new(database, "rdb_analytics");
+    own.run("BEGIN").await?;
+    let owner = own.state.current_tx().and_then(|tx| Some((tx, owner::LockOwner::block(tx)?)));
+    let Some((tx, holder)) = owner else {
+        own.rollback().await;
+        return Err(engine("no transaction to move rows in".to_string()));
+    };
+    let _mover = crate::core::columnar::store::carried::Mover::new(database.id, tx);
+    let mut held = false;
+    let mut wait = std::time::Duration::from_millis(5);
+    for _ in 0..8 {
+        held = database.row_locks.table_locks().try_acquire(holder, table, TableMode::Share);
+        if held || target.is_retired() {
+            break;
+        }
+        tokio::time::sleep(wait).await;
+        wait *= 2;
+    }
+    if !held {
+        own.rollback().await;
+        return Ok(None);
+    }
+    // (Another by this name now: the next look is at that one.)
+    if target.is_retired() {
+        own.rollback().await;
+        return Ok(Some((0, false)));
+    }
+    let moved = owner::under(&database.transactions, tx, OwnerKind::Block, crate::core::columnar::store::move_group(&**target, tx, mover)).await;
+    match moved {
+        Ok((0, _)) => {
+            own.rollback().await;
+            Ok(Some((0, false)))
+        }
+        Ok(found) => match own.run("COMMIT").await {
+            Ok(()) => Ok(Some(found)),
+            Err(e) => {
+                own.rollback().await;
+                Err(e)
+            }
+        },
+        Err(e) => {
+            own.rollback().await;
+            Err(engine(e.to_string()))
+        }
+    }
+}
+
+/// After rows of `target` were moved into row groups: those left behind are
+/// dead to every snapshot that begins now, and the row files give their room
+/// back, so that the next query does not read past them. The groups may be
+/// small ones, which are put together.
+#[cfg(feature = "columnar")]
+async fn make_room(
+    table: &str,
+    target: &rclite::Arc<crate::core::row::table::Table<crate::core::storage_providers::backend::DbStorageProvider>>,
+) {
+    if let Err(e) = target.compact().await {
+        log::debug!("columnar: the row files of {table} keep the room of the rows moved out of them for now: {e}");
+    }
+    crate::core::columnar::store::reclaim_soon(target.clone());
+}
+
+/// [`move_waiting_soon`], now, and all of them at once: how many rows were
+/// moved. A move that meets another of the same rows is made again: it finds
+/// them moved.
 #[cfg(feature = "columnar")]
 pub(crate) async fn move_waiting(database: &Arc<Database>, table: &str) -> Result<u64, Failure> {
+    #[cfg(feature = "sharding_raft")]
+    if !crate::core::shard::members::rows_may_move() {
+        return Ok(0);
+    }
+    move_waiting_here(database, table).await
+}
+
+/// [`move_waiting`] whatever the other members of a Raft group run: for a
+/// schema change that every one of them makes, too.
+#[cfg(feature = "columnar")]
+pub(crate) async fn move_waiting_here(database: &Arc<Database>, table: &str) -> Result<u64, Failure> {
+    for wait in [5, 20, 60] {
+        match move_waiting_once(database, table).await {
+            Err((code, _)) if code == "40001" => tokio::time::sleep(std::time::Duration::from_millis(wait)).await,
+            done => return done,
+        }
+    }
+    move_waiting_once(database, table).await
+}
+
+#[cfg(feature = "columnar")]
+async fn move_waiting_once(database: &Arc<Database>, table: &str) -> Result<u64, Failure> {
     use crate::core::mvcc::owner::{self, OwnerKind};
     let mut own = Own::new(database, "rdb_analytics");
     own.run("BEGIN").await?;
@@ -1095,6 +1454,7 @@ pub(crate) async fn move_waiting(database: &Arc<Database>, table: &str) -> Resul
         own.rollback().await;
         return Err(engine("no transaction to move rows in".to_string()));
     };
+    let _mover = crate::core::columnar::store::carried::Mover::new(database.id, tx);
     let moved = owner::under(&database.transactions, tx, OwnerKind::Block, async {
         let found = Box::pin(database.relation_for(table, owner::current(), TableMode::RowExclusive)).await;
         let Ok(Some(crate::core::database::relation::Relation::Plain(target))) = found else { return Ok((0, None)) };
@@ -1108,13 +1468,8 @@ pub(crate) async fn move_waiting(database: &Arc<Database>, table: &str) -> Resul
                 own.rollback().await;
                 return Err(e);
             }
-            // The rows left behind are dead to every snapshot that begins
-            // now: the row files give their room back, so that the next
-            // query does not read past them.
-            if let Some(target) = target
-                && let Err(e) = target.compact().await
-            {
-                log::debug!("columnar: the row files of {table} keep the room of the rows moved out of them for now: {e}");
+            if let Some(target) = target {
+                make_room(table, &target).await;
             }
             Ok(n)
         }

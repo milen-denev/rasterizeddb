@@ -253,9 +253,16 @@ public sealed class RasterizedDbConnection : DbConnection
         }
 
         var idle = connector.IdleMs;
-        if (!connector.Broken && (connector.InBlock ? idle < Connector.ServerIdleCloseMs : idle < IdleLimit(connector)))
+        if (connector.InBlock ? idle < Connector.ServerIdleCloseMs : idle < IdleLimit(connector))
         {
-            return new ValueTask<Connector>(connector);
+            if (!connector.Gone())
+            {
+                return new ValueTask<Connector>(connector);
+            }
+
+            // Closed by the other side. Nothing of this statement has left: outside a transaction it goes
+            // out on another connection, and a COMMIT is known not to have been sent.
+            connector.Break();
         }
 
         return Replace(connector, idle, async, cancellation);
@@ -273,7 +280,7 @@ public sealed class RasterizedDbConnection : DbConnection
                 : $"the transaction was idle for {idle / 1000.0:F1} s, and the server closes a connection idle for {Connector.ServerIdleCloseMs / 1000} s, rolling back its transaction";
             connector.Break();
             TransactionLost();
-            throw new RasterizedDbException(RasterizedDbErrorKind.TransactionLost, why);
+            throw new RasterizedDbException(RasterizedDbErrorKind.TransactionLost, why) { On = this };
         }
 
         _connector = null;

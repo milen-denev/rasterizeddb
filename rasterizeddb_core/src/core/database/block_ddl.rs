@@ -85,6 +85,13 @@ use crate::core::mvcc::transaction::ForgetPause;
 use crate::core::row::schema::TableSchema;
 use crate::core::storage_providers::traits::StorageIO;
 
+/// Whether `name`, held among the tables that are not open, is no table but
+/// the files a later start puts back over one: a block's copy, a rewrite's
+/// backup, the files a partitioned table had. Nobody may drop them.
+pub(crate) fn is_kept_aside(name: &str) -> bool {
+    [COPY_PREFIX, super::rewrite::BACKUP_PREFIX, super::PARTITION_FILE_PREFIX].iter().any(|prefix| name.starts_with(prefix))
+}
+
 const INTENT_PREFIX: &str = "__txddl_";
 const INTENT_EXTENSION: &str = "intent";
 /// Copies of a block's tables are named `__txb_<tx>_<seq>_<table>`.
@@ -139,6 +146,30 @@ impl std::fmt::Debug for SwapHold {
     }
 }
 
+/// The renames of blocks whose undo is running, by the database and the
+/// block, as [`renames`] has them: their steps are out of the block by then.
+static UNDOING: parking_lot::Mutex<Vec<(u64, TxId, String, String)>> = parking_lot::Mutex::new(Vec::new());
+
+/// Keeps a block's renames in [`UNDOING`] until its undo is over.
+struct Undoing(u64, TxId);
+
+impl Drop for Undoing {
+    fn drop(&mut self) {
+        UNDOING.lock().retain(|(database, root, ..)| (*database, *root) != (self.0, self.1));
+    }
+}
+
+/// What `steps` renamed: the name before, and the one it ended with.
+fn renames(steps: &[Step]) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    for step in steps {
+        let Undo::Renamed { from, to } = &step.undo else { continue };
+        out.iter_mut().filter(|(_, last)| last == from).for_each(|(_, last)| last.clone_from(to));
+        out.push((from.clone(), to.clone()));
+    }
+    out
+}
+
 /// The hidden name a dropped table is set aside under when the block
 /// creates a table of its name: `__txd_<tx>_<seq>`, which the catalogue views
 /// do not list (a `__` name is the engine's own).
@@ -154,11 +185,6 @@ tokio::task_local! {
 /// ([`Database::index_table`]).
 pub(crate) async fn with_own_temporaries<F: std::future::Future>(own: Vec<String>, run: F) -> F::Output {
     OWN_TEMPORARIES.scope(own, run).await
-}
-
-/// Whether this runs inside [`with_own_temporaries`].
-pub(crate) fn among_own_temporaries() -> bool {
-    OWN_TEMPORARIES.try_with(|_| ()).is_ok()
 }
 
 /// Which table's index a `DROP INDEX` drops ([`Database::index_drop`]).
@@ -228,6 +254,11 @@ pub(crate) struct Step {
     /// (`Replication::local_only`): a deferred drop then runs as one too,
     /// its table being on no peer.
     local: bool,
+    /// The mark a column-only table's layout had before a statement under
+    /// this step changed it (`columnar::store::note_relaid`), under the key
+    /// `relaid_key` gives: put back when the step is undone.
+    #[cfg(feature = "columnar")]
+    relaid: Option<(String, Option<TxId>)>,
     /// The statement dropped a column, or gave one a type that does not keep
     /// its values ([`Database::block_loses_values`]), or a default followed a
     /// renamed sequence.
@@ -367,6 +398,53 @@ pub(crate) fn rename_target(sql: &str) -> Option<(String, String)> {
     Some((unquote(words[i])?, unquote(words[i + 3])?))
 }
 
+/// `sql` with nothing left between its quotes: of its texts, or with `names`
+/// of its quoted names too. What is said there is no word of the statement.
+fn emptied_quotes(sql: &str, names: bool) -> String {
+    let bytes = sql.as_bytes();
+    let mut out = String::with_capacity(sql.len());
+    let (mut copied, mut i) = (0, 0);
+    while i < bytes.len() {
+        let Some(end) = crate::core::sql_scan::skip_quoted(bytes, i).map(|end| end.min(bytes.len())) else {
+            i += 1;
+            continue;
+        };
+        let text = bytes[i] != b'"';
+        if text || names {
+            out.push_str(&sql[copied..i]);
+            out.push_str(if text { "''" } else { "\"\"" });
+            copied = end;
+        }
+        i = end.max(i + 1);
+    }
+    out.push_str(&sql[copied..]);
+    out
+}
+
+/// The table a `CREATE TABLE`, `CREATE LEDGER TABLE` or `CREATE VAULT` makes.
+fn created_table(sql: &str) -> Option<String> {
+    created_or_kept(sql).map(|(name, _)| name)
+}
+
+/// [`created_table`], and whether it is made only `IF NOT EXISTS`.
+fn created_or_kept(sql: &str) -> Option<(String, bool)> {
+    let emptied = emptied_quotes(sql, false);
+    let words: Vec<&str> = emptied.split_whitespace().collect();
+    let is = |i: usize, word: &str| words.get(i).is_some_and(|w| w.eq_ignore_ascii_case(word));
+    let mut i = match (is(0, "CREATE"), is(1, "LEDGER"), is(1, "TABLE") || is(1, "VAULT")) {
+        (true, true, _) if is(2, "TABLE") => 3,
+        (true, _, true) => 2,
+        _ => return None,
+    };
+    let kept = is(i, "IF") && is(i + 1, "NOT") && is(i + 2, "EXISTS");
+    if kept {
+        i += 3;
+    }
+    let raw = words.get(i)?.trim_end_matches([';', '(']).split('(').next()?;
+    let name = crate::core::sql_scan::bare_name(raw);
+    (!name.is_empty()).then_some((name, kept))
+}
+
 /// The tables a block DDL statement changes, as `(existing, created)`, or
 /// `None` for a statement phase 1 does not make transactional. Each existing
 /// table comes with the files the statement can change: all of them for an
@@ -375,7 +453,8 @@ pub(crate) fn rename_target(sql: &str) -> Option<(String, String)> {
 /// ([`Database::block_ddl_prepare`]).
 pub(crate) fn targets(database: &Database, sql: &str) -> Option<(Vec<(String, FileSet)>, Vec<String>)> {
     use crate::core::rql::lock_set::{Tok, is_kw, tokens_spanned, word_text};
-    let words: Vec<&str> = sql.split_whitespace().collect();
+    let emptied = emptied_quotes(sql, false);
+    let words: Vec<&str> = emptied.split_whitespace().collect();
     let upper = |i: usize| words.get(i).map(|w| w.to_ascii_uppercase()).unwrap_or_default();
     let name_at = |i: usize| -> Option<String> {
         let raw = words.get(i)?.trim_end_matches([';', '(']);
@@ -391,30 +470,8 @@ pub(crate) fn targets(database: &Database, sql: &str) -> Option<(Vec<(String, Fi
         // out, they stayed through the ROLLBACK of a script whose role and
         // grant statements went with it (`drop_table_for_rollback` passes
         // their drop-idle lock: the block made the table).
-        ("CREATE", "LEDGER") | ("CREATE", "VAULT") => {
-            let mut i = if upper(1) == "LEDGER" {
-                if upper(2) != "TABLE" {
-                    return None;
-                }
-                3
-            } else {
-                2
-            };
-            if upper(i) == "IF" && upper(i + 1) == "NOT" && upper(i + 2) == "EXISTS" {
-                i += 3;
-            }
-            let name = name_at(i)?;
-            if database.relation(&name).is_some() {
-                return Some((Vec::new(), Vec::new()));
-            }
-            Some((Vec::new(), vec![name]))
-        }
-        ("CREATE", "TABLE") => {
-            let mut i = 2;
-            if upper(2) == "IF" && upper(3) == "NOT" && upper(4) == "EXISTS" {
-                i = 5;
-            }
-            let name = name_at(i)?;
+        ("CREATE", "LEDGER") | ("CREATE", "VAULT") | ("CREATE", "TABLE") => {
+            let name = created_table(sql)?;
             if database.relation(&name).is_some() {
                 // IF NOT EXISTS over a table that is there changes nothing.
                 return Some((Vec::new(), Vec::new()));
@@ -434,7 +491,9 @@ pub(crate) fn targets(database: &Database, sql: &str) -> Option<(Vec<(String, Fi
                 return None;
             }
             // `USING partition` is a conversion, which moves every row.
-            if sql.to_ascii_uppercase().contains(" USING PARTITION") {
+            // (Asked of what runs it: a line break before `USING` hid it from a
+            // look at the text, and the peer it came to again did not know it.)
+            if crate::core::partition::reshape::parse_partition_index(sql).is_some() {
                 return None;
             }
             // The table its owner was asked about: a comment or a quoted name
@@ -470,17 +529,51 @@ pub(crate) fn targets(database: &Database, sql: &str) -> Option<(Vec<(String, Fi
                 i += 1;
             }
             let name = name_at(i)?;
-            // A default is a schema file's alone. The rows are not copied for
-            // one: a sequence's rename changes those of every table that
-            // reads it.
+            // A default is a schema file's alone, in a block too. The rows are
+            // not copied for one: a sequence's rename changes those of every
+            // table that reads it.
             use crate::core::rql::lexer_alter::{AlterAction, parse_alter_table_actions};
             let defaults_only = parse_alter_table_actions(sql)
                 .is_ok_and(|all| !all.is_empty() && all.iter().all(|a| matches!(a.action, AlterAction::SetDefault { .. })));
-            let mut existing = vec![(name, if defaults_only { FileSet::Schema } else { FileSet::Whole })];
             // `RENAME TO` changes the name the undo would restore under.
-            let up = sql.to_ascii_uppercase();
-            if up.contains(" RENAME TO ") || up.contains(" SET TABLESPACE") || up.contains(" PARTITION ") {
+            let up = emptied_quotes(&emptied, true).to_ascii_uppercase();
+            // A column-only table may become a row table, and its row groups
+            // go.
+            let leaves = up.contains("ACCESS")
+                && database.schema_view(&name).is_some_and(|v| v.schema().special.is_column_only())
+                && crate::core::rql::lexer_alter::parse_alter_table_actions(sql)
+                    .is_ok_and(|actions| actions.iter().any(|a| a.action.leaves_column_only()));
+            // An owner is kept among the privileges, as rows of the block: no
+            // file of the table changes. With its rows, every `ALTER TABLE …
+            // OWNER TO` of a `DO` block, and of a partitioned table, which is
+            // a block of its own, wrote the whole table again.
+            let owner_only = {
+                let mut rest = up.trim_end().trim_end_matches(';').split_whitespace().skip(i + 1);
+                let words = (rest.next(), rest.next(), rest.next(), rest.next());
+                matches!(words, (Some("OWNER"), Some("TO"), Some(owner), None) if !owner.contains(','))
+            };
+            let set = match (leaves, defaults_only || owner_only) {
+                (true, _) => FileSet::All,
+                (_, true) => FileSet::Schema,
+                _ => FileSet::Whole,
+            };
+            let mut existing = vec![(name, set)];
+            // A conversion, or a change of the partitions: rows move. (Not a
+            // column called `partition`.)
+            let mut after = up.split_whitespace().skip(i + 1);
+            let moves = match (after.next(), after.next()) {
+                (Some("PARTITION"), Some("BY")) => true,
+                (Some("ATTACH" | "DETACH" | "SPLIT" | "MERGE"), Some("PARTITION")) => true,
+                _ => false,
+            };
+            if up.contains(" RENAME TO ") || moves {
                 return None;
+            }
+            // Taken, and nothing done: no copy is made for it.
+            if up.contains(" SET TABLESPACE") {
+                if parse_alter_table_actions(sql).is_ok_and(|all| all.iter().all(|a| matches!(a.action, AlterAction::NoOp { .. }))) {
+                    return Some((Vec::new(), Vec::new()));
+                }
             }
             // A foreign key's referenced table holds its side of the key. By
             // tokens, as the right to it is asked
@@ -502,6 +595,112 @@ pub(crate) fn targets(database: &Database, sql: &str) -> Option<(Vec<(String, Fi
         }
         _ => None,
     }
+}
+
+/// Whether every change of the `ALTER TABLE` `sql` is one of the schema files
+/// alone. In doubt, no. `rows`: no table it names is column-only, whose
+/// layout may be marked with more of them.
+///
+/// Indexes and keys are made of the rows when the table is opened: what is
+/// declared of them is in the schema files too. (A primary key also takes a
+/// column's place for NULL, and an exclusion of an expression adds a column.)
+fn declares_alone(sql: &str, rows: bool) -> bool {
+    use crate::core::rql::lexer_alter::{AlterAction, parse_alter_table_actions};
+    let declares = |action: &AlterAction| match action {
+        AlterAction::SetDefault { .. } | AlterAction::RenameColumn { .. } | AlterAction::NoOp { .. } => true,
+        AlterAction::ConstraintClause { drop: true, .. }
+        | AlterAction::ValidateConstraint { .. }
+        | AlterAction::RenameConstraint { .. }
+        | AlterAction::RenameIndex { .. }
+        | AlterAction::ReplicaIdentity { .. }
+        | AlterAction::SetRowCompression { .. } => rows,
+        AlterAction::ConstraintClause { drop: false, description } => {
+            rows && !crate::core::sql_scan::contains_ignore_ascii_case(description, b"PRIMARY")
+                && !crate::core::rql::exclusion::writes_rows(description)
+        }
+        _ => false,
+    };
+    crate::core::sql_scan::starts_with_keyword(sql.trim_start(), "ALTER")
+        && parse_alter_table_actions(sql).is_ok_and(|plans| !plans.is_empty() && plans.iter().all(|p| declares(&p.action)))
+}
+
+/// Whether `sql`, all that a peer's transaction does, is whole by itself and
+/// is found done by its name when it comes again: one column added or
+/// dropped, or a unique index with a name. A copy of the rows, which may be
+/// most of the disk, is not taken for one of these.
+pub(crate) fn found_done_by_name(database: &Database, sql: &str) -> bool {
+    use crate::core::rql::lexer_alter::{AlterAction, parse_alter_table_actions_tagged};
+    let plain = crate::core::sql_scan::plain_schema_change(sql);
+    let sql = plain.as_deref().unwrap_or(sql);
+    let words: Vec<String> = sql.split_whitespace().take(8).map(str::to_ascii_uppercase).collect();
+    let is = |i: usize, word: &str| words.get(i).is_some_and(|w| w == word);
+    if is(0, "CREATE") && is(1, "UNIQUE") && is(2, "INDEX") {
+        let mut i = 3;
+        if is(i, "CONCURRENTLY") {
+            i += 1;
+        }
+        if is(i, "IF") {
+            i += 3;
+        }
+        return !is(i, "ON");
+    }
+    // These become several changes, and the first stayed when a later failed.
+    let becomes_several = ["search_text", "COLLATE"].iter().any(|w| crate::core::sql_scan::contains_ignore_ascii_case(sql, w.as_bytes()));
+    if !is(0, "ALTER") || becomes_several {
+        return false;
+    }
+    let Ok(changes) = parse_alter_table_actions_tagged(sql) else { return false };
+    // (A constraint written on the column goes with it when it fails.)
+    let mut own = changes.iter().filter(|(_, inline)| !inline);
+    let (Some((change, _)), None) = (own.next(), own.next()) else { return false };
+    let Some(view) = database.schema_view(&change.table_name) else { return false };
+    // (What is computed from a dropped column goes with it, one by one.)
+    !view.schema().special.is_column_only()
+        && match &change.action {
+            AlterAction::AddColumn { json: false, generated: None, .. } => true,
+            AlterAction::DropColumn { cascade: false, .. } => view.schema().generated.iter().all(|g| g.is_deleted),
+            _ => false,
+        }
+}
+
+/// The table that `sql` converts to a partitioned one, when that is what it
+/// is already, by the same key: the conversion was made before. (How many
+/// partitions is each node's own.)
+pub(crate) fn stands_converted(database: &Database, sql: &str) -> Option<String> {
+    use crate::core::partition::reshape::{parse_partition_by, parse_partition_index};
+    let plain = crate::core::sql_scan::plain_schema_change(sql);
+    let sql = plain.as_deref().unwrap_or(sql);
+    let asked = parse_partition_by(sql).or_else(|| parse_partition_index(sql))?.ok()?;
+    let key = database.partitioned_table(&asked.table)?.key_columns().ok()?;
+    let same = key.len() == asked.key.len() && key.iter().zip(&asked.key).all(|(a, b)| a.eq_ignore_ascii_case(b));
+    same.then_some(asked.table)
+}
+
+/// Whether `sql`, a schema change made before the conversion of `table` in
+/// its transaction, is one of that table: the conversion put it beyond any
+/// undo ([`Database::block_ddl_table_moved`]). So is the drop of an index
+/// that is not here, which no longer says whose it was.
+pub(crate) fn stays_with_conversion(database: &Database, sql: &str, table: &str) -> bool {
+    let plain = crate::core::sql_scan::plain_schema_change(sql);
+    let folded = crate::core::sql_scan::fold_core_statement(plain.as_deref().unwrap_or(sql));
+    let sql = folded.as_ref();
+    targets(database, sql).is_some_and(|(existing, _)| match existing.as_slice() {
+        [] => crate::core::sql_scan::starts_with_keyword(sql.trim_start(), "DROP"),
+        some => some.iter().any(|(changed, _)| changed.eq_ignore_ascii_case(table)),
+    })
+}
+
+/// Of `sql`, for which [`Database::block_ddl_prepare`] kept nothing: whether
+/// that is because the table it changes is not here (or is renamed to its own
+/// name), not because it is made at once. It is refused then, and makes
+/// nothing.
+pub(crate) fn has_nothing_to_change(database: &Database, sql: &str) -> bool {
+    let plain = crate::core::sql_scan::plain_schema_change(sql);
+    let folded = crate::core::sql_scan::fold_core_statement(plain.as_deref().unwrap_or(sql));
+    let sql = folded.as_ref();
+    rename_target(sql).is_some()
+        || targets(database, sql)
+            .is_some_and(|(existing, _)| existing.first().is_some_and(|(table, _)| database.relation(table).is_none()))
 }
 
 impl Database {
@@ -632,6 +831,8 @@ impl Database {
     /// [`Database::block_ddl_prepare`] would take on), for the warning about
     /// the DDL that does not.
     pub(crate) fn block_ddl_covers(&self, sql: &str) -> bool {
+        let plain = crate::core::sql_scan::plain_schema_change(sql);
+        let sql = plain.as_deref().unwrap_or(sql);
         // Folded, as `block_ddl_prepare` reads it.
         let folded = crate::core::sql_scan::fold_core_statement(sql);
         let sql = folded.as_ref();
@@ -655,6 +856,19 @@ impl Database {
     /// the statement is not one phase 1 makes transactional (it then runs as
     /// before); `Ok(true)` when it is, and the block must keep its lock.
     pub(crate) async fn block_ddl_prepare(&self, root: TxId, sql: &str) -> Result<bool, String> {
+        self.ddl_prepare(root, sql, false).await
+    }
+
+    /// [`Self::block_ddl_prepare`] for a statement that is all its block has:
+    /// of one that writes nothing but the schema ([`declares_alone`]) no row
+    /// file is copied.
+    pub(crate) async fn block_ddl_prepare_alone(&self, root: TxId, sql: &str) -> Result<bool, String> {
+        self.ddl_prepare(root, sql, true).await
+    }
+
+    async fn ddl_prepare(&self, root: TxId, sql: &str, alone: bool) -> Result<bool, String> {
+        let plain = crate::core::sql_scan::plain_schema_change(sql);
+        let sql = plain.as_deref().unwrap_or(sql);
         // Folded as PostgreSQL folds a name (bare is lower case): an
         // unfolded `ALTER TABLE public.REALM_CLIENT …` (Liquibase writes
         // upper case, over pgjdbc's extended protocol) named no table here,
@@ -662,12 +876,47 @@ impl Database {
         // its dropped constraints dropped (Keycloak, #67).
         let folded = crate::core::sql_scan::fold_core_statement(sql);
         let sql = folded.as_ref();
+        // Aborted by another, as it runs or later (a certified entry that
+        // needs its rows), the block keeps its tables until its changes are
+        // undone ([`KeptLocks`]). An aborted owner's locks are otherwise
+        // anyone's to release, and a write let in before the undo was in
+        // files about to be replaced. Before the first lock.
+        self.transactions.owner_outlives(root);
         if let Some((from, to)) = rename_target(sql) {
             return self.block_rename_prepare(root, &from, &to).await;
         }
-        let Some((existing, created)) = targets(self, sql) else {
+        // The name a `CREATE` takes, before it is asked whether a table has it:
+        // while the statement waited for it, another block's `CREATE` or
+        // `DROP` of it ended, and this one's undo then dropped the other's
+        // table, or left its own. (Over a table that is there, `CREATE TABLE
+        // AS` waits for no one.)
+        let created = created_or_kept(sql);
+        // `IF NOT EXISTS` over a table that is there waits for its readers no
+        // more than PostgreSQL's does, and keeps nothing.
+        if let Some((name, true)) = &created
+            && self.table_stands(name)
+        {
+            self.note_found_there(root, name);
+            return Ok(true);
+        }
+        if let Some((name, kept)) = created
+            && (self.relation(&name).is_none() || crate::core::rql::ctas::parse(sql).is_none())
+        {
+            let exclusive = crate::core::mvcc::table_locks::TableMode::AccessExclusive;
+            let held = self.exclusive_held(&name);
+            Box::pin(self.lock_names(&[(name.clone(), exclusive)], crate::core::mvcc::owner::current())).await?;
+            if kept && !held && (self.has_table(&name) || self.is_partitioned(&name)) {
+                self.release_exclusive(&name);
+                self.note_found_there(root, &name);
+                return Ok(true);
+            }
+        }
+        let Some((mut existing, created)) = targets(self, sql) else {
             return Ok(false);
         };
+        if alone && declares_alone(sql, !existing.iter().any(|(t, _)| self.schema_view(t).is_some_and(|v| v.schema().special.is_column_only()))) {
+            existing.iter_mut().for_each(|(_, set)| *set = FileSet::Schema);
+        }
         if existing.is_empty() && created.is_empty() {
             return Ok(true);
         }
@@ -702,9 +951,51 @@ impl Database {
             }
         }
         for table in created {
-            self.register(root, Undo::Drop { table }, true)?;
+            // (One in memory is not there after a crash.)
+            let lasting = !table.starts_with(crate::core::rql::cte::TEMP_TABLE_PREFIX);
+            self.register(root, Undo::Drop { table }, lasting)?;
         }
         Ok(true)
+    }
+
+    /// Whether all that the open block `root` did to the schema of `table` is
+    /// to make it.
+    pub(crate) fn block_only_created(&self, root: TxId, table: &str) -> bool {
+        let Some(steps) = self.block_ddl.get(&root) else { return false };
+        let mut created = false;
+        for step in steps.iter() {
+            match &step.undo {
+                Undo::Drop { table: t } if t.eq_ignore_ascii_case(table) => created = true,
+                Undo::Restore { table: t, .. } | Undo::Swapped { table: t, .. } if t.eq_ignore_ascii_case(table) => return false,
+                Undo::Renamed { from, to } if from.eq_ignore_ascii_case(table) || to.eq_ignore_ascii_case(table) => return false,
+                _ => {}
+            }
+        }
+        created
+    }
+
+    /// Keeps that block `root` was to make `name` and found it there: no undo
+    /// is registered, and no lock is kept on it.
+    fn note_found_there(&self, root: TxId, name: &str) {
+        let mut found = self.found_there.lock();
+        // (A statement that failed before it looked left its own.)
+        found.retain(|(tx, _)| *tx != root && self.transactions.outcome(*tx) == crate::core::mvcc::TxOutcome::InProgress);
+        found.push((root, name.to_string()));
+    }
+
+    /// A `CREATE … IF NOT EXISTS` of the running block is to make `name`,
+    /// whose ACCESS EXCLUSIVE it holds. Where another session dropped the
+    /// table after [`Self::block_ddl_prepare`] found it, its undo is registered
+    /// now: the table stayed through the block's ROLLBACK.
+    pub(crate) fn undo_a_late_create(&self, name: &str) -> Result<(), String> {
+        let Some(root) = crate::core::mvcc::owner::current().map(|o| o.owner.id()) else { return Ok(()) };
+        {
+            let mut found = self.found_there.lock();
+            let Some(at) = found.iter().position(|(tx, n)| *tx == root && n.eq_ignore_ascii_case(name)) else { return Ok(()) };
+            found.swap_remove(at);
+        }
+        self.transactions.mark_wrote(root);
+        self.register(root, Undo::Drop { table: name.to_string() }, true)
     }
 
     /// Whether `sql`, an `ALTER TABLE` of block `root` about to run, drops a
@@ -724,7 +1015,7 @@ impl Database {
         let field = |name: &str| view.schema().fields.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(name));
         actions.iter().any(|a| match &a.action {
             // `IF EXISTS` of a column that is not there drops nothing.
-            AlterAction::DropColumn { name, if_exists } => !*if_exists || field(name).is_some(),
+            AlterAction::DropColumn { name, if_exists, .. } => !*if_exists || field(name).is_some(),
             AlterAction::AlterColumn { name, detail } => match detail.trim_start().split_at_checked(4) {
                 Some((word, written)) if word.eq_ignore_ascii_case("TYPE") => !field(name).is_some_and(|f| keeps_values(f, written)),
                 _ => false,
@@ -853,6 +1144,8 @@ impl Database {
             hold,
             _pause: pause.map(std::sync::Arc::new),
             local: crate::replication::Replication::is_local_only(),
+            #[cfg(feature = "columnar")]
+            relaid: None,
             loses: false,
         });
         Ok(seq)
@@ -872,6 +1165,61 @@ impl Database {
                     .any(|s| matches!(&s.undo, Undo::Restore { table: t, stem: st, .. } if t == table && st == stem))
             })
             .map(|entry| *entry.key())
+    }
+
+    /// Whether a block holds every file of plain table `table` aside, its
+    /// rows as well as its schema: what a statement does to both is then
+    /// undone together. (Its ACCESS EXCLUSIVE makes that block the caller's.)
+    pub(crate) fn block_holds_rows(&self, table: &str) -> bool {
+        self.block_ddl.iter().any(|entry| {
+            entry.value().iter().any(|s| {
+                matches!(&s.undo, Undo::Restore { table: t, set: FileSet::Whole | FileSet::All, .. } if t.eq_ignore_ascii_case(table))
+            })
+        })
+    }
+
+    /// [`Self::block_holds_rows`], also of a partitioned table: the files its
+    /// rows are in stay as they are to the block's end, and a rewrite makes
+    /// new ones (`Database::rewrite_partitioned`).
+    pub(crate) fn block_keeps_rows(&self, table: &str) -> bool {
+        let name = self.resolve_key(table);
+        let name = name.as_deref().unwrap_or(table);
+        if self.is_partitioned(name) {
+            return self.block_holding(name, &self.schema_files_stem(name)).is_some();
+        }
+        self.block_holds_rows(name)
+    }
+
+    /// Whether a block holds a copy of column-only `table`'s row groups as
+    /// well ([`FileSet::All`]), as they were when it last was one.
+    #[cfg(feature = "columnar")]
+    pub(crate) fn block_holds_groups(&self, table: &str) -> bool {
+        self.block_ddl.iter().any(|entry| {
+            let last = entry.value().iter().rev().find_map(|s| match &s.undo {
+                Undo::Restore { table: t, set, .. } if t.eq_ignore_ascii_case(table) => Some(*set),
+                _ => None,
+            });
+            last == Some(FileSet::All)
+        })
+    }
+
+    /// Marks the layout of column-only `table`, whose files a block holds
+    /// aside ([`Self::block_holds_rows`]), as changed by `tx`. The mark it
+    /// had is kept with the block's newest copy of the table and comes back
+    /// with it: a rolled-back `ALTER` must not hide one that committed before.
+    #[cfg(feature = "columnar")]
+    pub(crate) fn block_relaid(&self, table: &str, key: &str, tx: TxId) {
+        let previous = crate::core::columnar::store::note_relaid(key, tx);
+        for mut entry in self.block_ddl.iter_mut() {
+            let held = entry.value_mut().iter_mut().rev().find(|s| {
+                matches!(&s.undo, Undo::Restore { table: t, set: FileSet::Whole | FileSet::All, .. } if t.eq_ignore_ascii_case(table))
+            });
+            if let Some(step) = held {
+                // (The first under this copy is what it goes back to.)
+                step.relaid.get_or_insert_with(|| (key.to_string(), previous));
+                return;
+            }
+        }
     }
 
     /// Before block `root`'s rewrite of partitioned table `table` moves its
@@ -919,6 +1267,22 @@ impl Database {
             true => (FileSet::Schema, self.schema_files_stem(table)),
             false => (set, table.to_string()),
         };
+        // Row groups are moved in their file without the table's lock.
+        #[cfg(feature = "columnar")]
+        let _still = match (set, self.relation(table)) {
+            (FileSet::All, Some(super::relation::Relation::Plain(t))) => Some(crate::core::columnar::store::leave::still(&*t).await),
+            _ => None,
+        };
+        // So are a column-only table's row files compacted, after a move of
+        // their rows: a file cut while it is copied here ends the process (a
+        // page past the cut is a SIGBUS). `still` holds the same gate.
+        #[cfg(feature = "columnar")]
+        let _uncut = match (set, self.relation(table)) {
+            (FileSet::Whole, Some(super::relation::Relation::Plain(t))) if t.schema.special.is_column_only() => {
+                Some(t.compaction_gate.clone().write_owned().await)
+            }
+            _ => None,
+        };
         // Before the first byte is copied (see [`Step`]'s `_pause`).
         let pause = (set != FileSet::Schema).then(|| self.transactions.forget_pause());
         let seq = self.next_seq(root);
@@ -962,6 +1326,12 @@ impl Database {
     /// `tx`: the block, or the savepoint the statement runs under. A Raft
     /// group's entry of the block has the drop from here.
     pub(crate) async fn block_drop_defer(&self, root: TxId, tx: TxId, drops: Vec<(String, String)>) -> Result<(), String> {
+        // All of them at once, in the order every statement takes them: a
+        // partitioned parent is dropped after its partitions and locked
+        // before them.
+        let exclusive = crate::core::mvcc::table_locks::TableMode::AccessExclusive;
+        let set: Vec<_> = drops.iter().map(|(table, _)| (table.clone(), exclusive)).collect();
+        self.lock_names(&set, crate::core::mvcc::owner::current()).await?;
         for (table, _) in &drops {
             let relation = self
                 .relation_for(
@@ -984,7 +1354,7 @@ impl Database {
             // The block's own row locks on it would outlive the table, keyed
             // by a name the next table could take: refused now, as the drop
             // itself refuses it (55006), not at the commit.
-            if crate::core::mvcc::owner::current().is_some_and(|o| self.row_locks.txn_holds_rows_on(table, o.owner.id())) {
+            if self.row_locks.txn_holds_rows_on(table, root) {
                 return Err(format!(
                     "cannot DROP TABLE on \"{table}\" because it is being used by active queries in this session: the \
                      transaction holds row locks on the table, which this would orphan; end the transaction first"
@@ -997,8 +1367,11 @@ impl Database {
         for (table, sql) in drops {
             let incarnation = self.incarnation_of(&table);
             let lasting = self.survives_a_crash(&table);
+            // Not a JSON column's shadow table: the statement on its parent
+            // drops it on every member. An ALTER that puts the documents back
+            // into the rows is recorded after this, and would find them gone.
             #[cfg(feature = "sharding_raft")]
-            if crate::core::shard::capture::active() {
+            if crate::core::shard::capture::active() && !crate::core::rql::json_map::is_shadow_table(&table) {
                 crate::core::shard::capture::record_deferred_drop(self.id, tx, &sql);
             }
             #[cfg(not(feature = "sharding_raft"))]
@@ -1015,6 +1388,37 @@ impl Database {
         self.schema_view(table).map_or(0, |v| v.schema().incarnation)
     }
 
+    /// Whether an open block other than `root` has run DDL its `ROLLBACK`
+    /// would take back.
+    pub(crate) fn other_block_ddl_open(&self, root: Option<TxId>) -> bool {
+        self.block_ddl.iter().any(|steps| Some(*steps.key()) != root && !steps.value().is_empty())
+    }
+
+    /// The renames of every block that has not ended, or whose undo is
+    /// running: the table has its name before for everybody else.
+    #[cfg(feature = "logical_replication")]
+    pub(crate) fn renames_in_blocks(&self) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        for steps in self.block_ddl.iter() {
+            out.extend(renames(steps.value()));
+        }
+        // After the blocks: a step is here before it is out of its block.
+        let undoing = UNDOING.lock();
+        out.extend(undoing.iter().filter(|(database, ..)| *database == self.id).map(|(_, _, from, to)| (from.clone(), to.clone())));
+        out
+    }
+
+    /// Notes the renames among block `root`'s steps past `keep`, which are to
+    /// be undone, before they are taken out of it.
+    fn undoing(&self, root: TxId, keep: usize) -> Option<Undoing> {
+        let renamed = self.block_ddl.get(&root).map(|steps| renames(steps.get(keep..).unwrap_or_default()))?;
+        if renamed.is_empty() {
+            return None;
+        }
+        UNDOING.lock().extend(renamed.into_iter().map(|(from, to)| (self.id, root, from, to)));
+        Some(Undoing(self.id, root))
+    }
+
     /// The tables block `root` has a deferred drop pending for.
     pub(crate) fn block_drops_pending(&self, root: TxId) -> Vec<String> {
         self.block_ddl.get(&root).map_or_else(Vec::new, |steps| {
@@ -1026,6 +1430,30 @@ impl Database {
                 })
                 .collect()
         })
+    }
+
+    /// The tables whose changes in block `root` keep it from being prepared
+    /// (`PREPARE TRANSACTION`): those its rollback would have to undo, and
+    /// those a drop still waits for. The undo runs in the session's block,
+    /// and a start runs it for every transaction that has not committed, a
+    /// prepared one too; and a `COMMIT PREPARED` runs no drops. Not the
+    /// session's temporary tables, which end with the session whatever
+    /// becomes of the transaction, nor a table created and gone again.
+    #[cfg(feature = "sharding_2pc")]
+    pub(crate) fn block_ddl_unprepared(&self, root: TxId) -> Vec<String> {
+        let mut tables: Vec<String> = Vec::new();
+        for step in self.block_ddl.get(&root).iter().flat_map(|steps| steps.iter()) {
+            let table = match &step.undo {
+                Undo::Restore { table, .. } | Undo::Swapped { table, .. } | Undo::DropAtCommit { table, .. } => table,
+                Undo::Renamed { to, .. } => to,
+                Undo::Drop { table } if self.has_table(table) || self.is_partitioned(table) => table,
+                Undo::Drop { .. } => continue,
+            };
+            if !crate::core::mvcc::row_locks::is_temporary(table) && !tables.contains(table) {
+                tables.push(table.clone());
+            }
+        }
+        tables
     }
 
     /// [`Database::block_drops_pending`] of the block the running statement is
@@ -1107,10 +1535,12 @@ impl Database {
 
     /// Block `root` committed durably: its intents go, then its copies.
     pub(crate) async fn block_ddl_commit(&self, root: TxId) {
+        self.views.temporary.ended(root, true);
         #[cfg(feature = "db_branching")]
         if let Some(dir) = &self.location {
             crate::core::database::catalog::branch::block_ended(dir, u64::from(root), true);
         }
+        let _kept = KeptLocks(self, root);
         let Some((_, steps)) = self.block_ddl.remove(&root) else { return };
         // The intents first, each directory synced once after all of them:
         // a migration's few hundred statements synced it a few hundred
@@ -1177,10 +1607,13 @@ impl Database {
     /// locks it still holds. A step that fails keeps its intent, so the next
     /// open finishes it.
     pub(crate) async fn block_ddl_abort(&self, root: TxId) {
+        self.views.temporary.ended(root, false);
         #[cfg(feature = "db_branching")]
         if let Some(dir) = &self.location {
             crate::core::database::catalog::branch::block_ended(dir, u64::from(root), false);
         }
+        let _undoing = self.undoing(root, 0);
+        let _kept = KeptLocks(self, root);
         let Some((_, steps)) = self.block_ddl.remove(&root) else { return };
         // Boxed, here and in `block_ddl_rollback_to`: undoing a step reopens
         // tables, and that future (12 KB) held inline was part of every
@@ -1249,6 +1682,7 @@ impl Database {
     /// block's ROLLBACK, or the next open, tries them again; the caller must
     /// not let the block commit over them.
     pub(crate) async fn block_ddl_rollback_to(&self, root: TxId, keep: usize) -> Result<(), String> {
+        let _undoing = self.undoing(root, keep);
         let undone = match self.block_ddl.get_mut(&root) {
             Some(mut steps) if steps.len() > keep => steps.split_off(keep),
             _ => return Ok(()),
@@ -1311,6 +1745,10 @@ impl Database {
         let mut failed = Vec::new();
         for (index, step) in steps.into_iter().enumerate().rev() {
             if superseded[index] {
+                #[cfg(feature = "columnar")]
+                if let Some((key, previous)) = &step.relaid {
+                    crate::core::columnar::store::restore_relaid(key, *previous);
+                }
                 if let Undo::Restore { copy, .. } = &step.undo {
                     let seed = self.seed_of(copy).await;
                     if discard_files_in(&seed, &self.storage, self.location.as_deref(), copy, RENAMED_SUFFIXES).await {
@@ -1375,6 +1813,10 @@ impl Database {
                 },
             };
             if done {
+                #[cfg(feature = "columnar")]
+                if let Some((key, previous)) = &step.relaid {
+                    crate::core::columnar::store::restore_relaid(key, *previous);
+                }
                 if let Some(path) = &step.intent {
                     let _ = super::rewrite::remove_intent(path);
                 }
@@ -1489,7 +1931,19 @@ impl Database {
                 )
                 .await
             }
-            FileSet::Whole => restore.await,
+            FileSet::Whole | FileSet::All => restore.await,
+        }
+    }
+}
+
+/// Block `root` has no schema change left to undo once this is dropped: its
+/// table locks are an ordinary transaction's again (`Database::ddl_prepare`).
+struct KeptLocks<'a>(&'a Database, TxId);
+
+impl Drop for KeptLocks<'_> {
+    fn drop(&mut self) {
+        if self.0.transactions.outlives(self.1) {
+            self.0.transactions.owner_released(self.1);
         }
     }
 }
@@ -1497,7 +1951,8 @@ impl Database {
 /// Moves each counter among `sequences` that is spelled `<from>_<column>_seq`
 /// to `<to>_<column>_seq`, keeping the larger where both count.
 fn carry_counters(database: u64, sequences: &[String], from: &str, to: &str) {
-    let prefix = format!("{}_", from.to_ascii_lowercase());
+    // As the sequences are spelled, whatever the table's name holds.
+    let prefix = format!("{}_", crate::core::sql_scan::stored_identifier(&from.to_ascii_lowercase()));
     for name in sequences {
         let Some(column) = name.strip_prefix(&prefix).and_then(|rest| rest.strip_suffix("_seq")) else { continue };
         crate::core::rql::sequence::rename(database, name, &crate::core::rql::sequence::sequence_name(to, column));
@@ -1520,6 +1975,8 @@ fn carry_counters(database: u64, sequences: &[String], from: &str, to: &str) {
 /// back and puts those files back ([`Database::rename_back`]).
 pub(crate) async fn set_aside(database: &rclite::Arc<Database>, root: TxId, name: &str) -> Result<(), String> {
     use crate::core::mvcc::table_locks::TableMode;
+    // (As in `Database::ddl_prepare`.)
+    database.transactions.owner_outlives(root);
     let Some(table) = database
         .block_drops_pending(root)
         .into_iter()
@@ -1719,7 +2176,17 @@ pub(super) async fn recover_files(
                 later.push(Recovered::Undo(tx, Vec::new()));
             }
             // Newest first here; reversed below, as `undo_steps` takes them.
-            group.push(Step { undo, intent: Some(path), seq: 0, hold: None, _pause: None, local: false, loses: false });
+            group.push(Step {
+                undo,
+                intent: Some(path),
+                seq: 0,
+                hold: None,
+                _pause: None,
+                local: false,
+                #[cfg(feature = "columnar")]
+                relaid: None,
+                loses: false,
+            });
             continue;
         }
         let done = match (&undo, committed(tx)) {
@@ -1822,7 +2289,19 @@ impl Database {
     /// none). A table created under the name since is left alone.
     async fn finish_committed_drop(&self, table: &str, incarnation: u128) -> io::Result<()> {
         if self.relation(table).is_none() {
-            return Ok(());
+            if !self.is_unopened(table) {
+                return Ok(());
+            }
+            // Its files cannot say whether it is the one: the intent stays
+            // for the start that opens it. Taken away here, the table the
+            // block dropped was back with its disk.
+            if incarnation != 0 {
+                return Err(io::Error::other(format!(
+                    "it is not open; the start that opens it drops it, or DROP TABLE {} FORCE does now",
+                    crate::core::rql::ctas::quote_ident(table)
+                )));
+            }
+            return self.drop_unopened(table, false).await.map(drop);
         }
         if incarnation != 0 && self.incarnation_of(table) != incarnation {
             info!("Not dropping \"{table}\": the table under that name is not the one a committed block dropped");
@@ -1869,6 +2348,15 @@ pub(crate) mod swap_back_hooks {
 mod tests {
     use super::*;
 
+    /// Breaks when an exclusion of an expression, which adds a stored column,
+    /// is taken for a change of the schema files alone.
+    #[test]
+    fn an_exclusion_of_an_expression_writes_rows() {
+        assert!(declares_alone("ALTER TABLE t ADD EXCLUDE (a WITH =)", true));
+        assert!(!declares_alone("ALTER TABLE t ADD EXCLUDE (lower(a) WITH =)", true));
+        assert!(!declares_alone("ALTER TABLE t ADD CONSTRAINT c EXCLUDE (a WITH =, (b + 1) WITH =)", true));
+    }
+
     /// Breaks when a copy a later start may put back is not told of, or one
     /// it will not is.
     #[test]
@@ -1876,7 +2364,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().to_string_lossy().into_owned();
         // (Transaction 9 cannot be read; 7 committed.)
-        for (tx, set) in [(5, FileSet::Whole), (6, FileSet::Schema), (7, FileSet::Whole), (9, FileSet::Whole)] {
+        for (tx, set) in [(5, FileSet::Whole), (6, FileSet::Schema), (7, FileSet::Whole), (8, FileSet::All), (9, FileSet::Whole)] {
             let undo = Undo::Restore { table: "t".into(), copy: format!("{COPY_PREFIX}{tx}_0_t"), set, stem: "t".into() };
             super::super::rewrite::write_intent(&intent_path(&root, tx, 0), &encode(tx, &undo)).unwrap();
         }
@@ -1884,7 +2372,49 @@ mod tests {
         let outcome = |tx: TxId| if tx == 9 { Err(std::io::Error::other("unreadable")) } else { Ok(tx == 7) };
         let mut copies = copies_waiting(&root, outcome);
         copies.sort();
-        assert_eq!(copies, ["__txb_5_0_t", "__txb_9_0_t"]);
+        assert_eq!(copies, ["__txb_5_0_t", "__txb_8_0_t", "__txb_9_0_t"]);
+    }
+
+    /// Breaks when a text or a quoted name that reads as words of the
+    /// statement leaves it without an undo.
+    #[tokio::test]
+    async fn a_text_has_no_words_of_the_statement() {
+        let db = crate::replication::test_support::in_memory_database().await;
+        for sql in [
+            "ALTER TABLE t ADD COLUMN c TEXT DEFAULT 'a PARTITION b'",
+            "ALTER TABLE t ADD COLUMN c TEXT DEFAULT ' it''s RENAME TO  SET TABLESPACE'",
+            "ALTER TABLE t ADD COLUMN \"a PARTITION b\" INT",
+            "ALTER TABLE t ADD COLUMN c TEXT DEFAULT $x$ PARTITION REFERENCES other $x$",
+        ] {
+            let (existing, created) = targets(&db, sql).unwrap_or_else(|| panic!("{sql}"));
+            assert_eq!(existing.into_iter().map(|(t, _)| t).collect::<Vec<_>>(), ["t"], "{sql}");
+            assert!(created.is_empty());
+        }
+        for sql in [
+            "ALTER TABLE t RENAME TO u",
+            "ALTER TABLE t MERGE PARTITION a",
+            "ALTER TABLE t PARTITION BY HASH (id)",
+            "ALTER TABLE ONLY t ATTACH PARTITION a DEFAULT",
+            "ALTER TABLE \"t\" DETACH PARTITION a",
+            "ALTER TABLE t\n  PARTITION BY HASH (id)",
+            "ALTER TABLE t\tPARTITION  BY\nHASH(id)",
+            "CREATE INDEX i ON t USING partition (id)",
+            "CREATE INDEX i ON t\nUSING partition (id)",
+            "CREATE INDEX ON t USING\t partition(id)",
+        ] {
+            assert!(targets(&db, sql).is_none(), "{sql}");
+        }
+        // A column of the name, and what is done beside a tablespace: each was
+        // made at once, and stayed when its block was rolled back.
+        for sql in [
+            "ALTER TABLE t ADD COLUMN partition INT",
+            "ALTER TABLE t ADD PRIMARY KEY ( partition )",
+            "ALTER TABLE t ADD COLUMN c INT, SET TABLESPACE pg_default",
+        ] {
+            assert_eq!(targets(&db, sql).map(|(existing, _)| existing.len()), Some(1), "{sql}");
+        }
+        assert!(targets(&db, "ALTER TABLE t SET TABLESPACE pg_default").is_some_and(|(e, c)| e.is_empty() && c.is_empty()));
+        assert_eq!(emptied_quotes("é 'a' \"b\" $1 $$c$$ d", false), "é '' \"b\" $1 '' d");
     }
 
     #[test]
@@ -1898,6 +2428,7 @@ mod tests {
                 set: FileSet::Schema,
                 stem: "__pt_9".into(),
             },
+            Undo::Restore { table: "t".into(), copy: format!("{COPY_PREFIX}7_4_t"), set: FileSet::All, stem: "t".into() },
             Undo::Drop { table: "new_t".into() },
             Undo::DropAtCommit {
                 table: "gone".into(),

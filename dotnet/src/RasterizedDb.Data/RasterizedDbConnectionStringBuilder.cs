@@ -66,6 +66,7 @@ public sealed class RasterizedDbConnectionStringBuilder : DbConnectionStringBuil
         ["Connection Idle Lifetime"] = "Connection Idle Lifetime", ["ConnectionIdleLifetime"] = "Connection Idle Lifetime",
         ["Keepalive"] = "Keepalive", ["Keep Alive"] = "Keepalive",
         ["Idle Reconnect"] = "Idle Reconnect", ["IdleReconnect"] = "Idle Reconnect",
+        ["Check Connection"] = "Check Connection", ["CheckConnection"] = "Check Connection",
         ["Max Message Size"] = "Max Message Size", ["MaxMessageSize"] = "Max Message Size",
         ["Notices"] = "Notices",
         ["Application Name"] = "Application Name", ["ApplicationName"] = "Application Name",
@@ -225,11 +226,19 @@ public sealed class RasterizedDbConnectionStringBuilder : DbConnectionStringBuil
     /// </summary>
     public int IdleReconnect { get => Int("Idle Reconnect", 20); set => Set("Idle Reconnect", value); }
 
+    /// <summary>
+    /// Whether a connection is looked at before a statement is sent on it (true): one the server or a
+    /// gateway has closed meanwhile, as an update does, is replaced, and the statement goes out on the
+    /// new one. The look waits for nothing and sends nothing; it costs one system call.
+    /// </summary>
+    public bool CheckConnection { get => Bool("Check Connection", true); set => Set("Check Connection", value); }
+
     /// <summary>The largest answer accepted, in bytes (8 MiB). One past it fails whole and costs the connection.</summary>
     public int MaxMessageSize { get => Int("Max Message Size", 8 * 1024 * 1024); set => Set("Max Message Size", value); }
 
     /// <summary>Whether connections ask the server for notices (true).</summary>
     public bool Notices { get => Bool("Notices", true); set => Set("Notices", value); }
 
+    /// <summary>What <c>pg_stat_activity</c> lists the connections as (<c>rastcp</c>; always so on servers before 1.3.0).</summary>
     public string? ApplicationName { get => Text("Application Name"); set => Set("Application Name", value); }
 }

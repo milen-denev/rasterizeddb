@@ -247,7 +247,6 @@ engine, each of these is stored as a zero and the statement reports success:
 | `numeric '1e40'` | `0` |
 | `uuid 'not-a-uuid'` | the nil UUID |
 | `inet 'garbage'` | all zeroes |
-| `timestamp 'infinity'` | the epoch |
 | `timestamp '0001-01-01 BC'` | the epoch |
 
 An import that turned a balance of `0.1234567891` into `0` and reported
@@ -341,6 +340,8 @@ The report at the end names every difference. Nothing is silent. The classes:
 - **Partial and expression unique indexes.** They constrain something other than
   "these columns are unique together", which is the only shape this engine has,
   so they are reported rather than approximated into a different constraint.
+- **Exclusion constraints.** Each is reported with the `ALTER TABLE … ADD
+  CONSTRAINT` that adds it, to be run after the import.
 - **Composite foreign keys.** This engine's foreign keys are single-column, and
   several single-column keys forbid different rows from what one composite key
   forbids.
@@ -461,19 +462,30 @@ PARTITION BY` a dump writes. A single synthetic leaf (`FOR VALUES WITH
 a second, plain table (there is no `ATTACH PARTITION`), which would receive
 the rows.
 
-**What comes across:** tables, columns and their types (arrays and enum types
-too), `NOT NULL`, `DEFAULT`, `CHECK`, `PRIMARY KEY`, `UNIQUE`, `FOREIGN KEY`,
-secondary indexes, `SERIAL` and explicit sequences with their values, identity
-columns, views and materialized views. A `SERIAL`'s value is the one its next
+**What comes across:** tables, columns and their types (arrays, enum types and
+domains too), `NOT NULL`, `DEFAULT`, `CHECK`, `PRIMARY KEY`, `UNIQUE`,
+`FOREIGN KEY`, secondary indexes, `SERIAL` and explicit sequences with their
+values, identity columns, views and materialized views, functions and
+procedures, triggers, row-level security (its policies, and whether it is on
+or forced), rights on tables, columns, sequences, functions and the schema
+(the database's own with `--create`), default privileges, and comments. A
+`SERIAL`'s value is the one its next
 insert would seed, even right after a restart, when `pg_sequences` shows none
 yet. Expressions are schema-qualified as PostgreSQL's deparser writes them for
 the empty `search_path` a restore may run under (`nextval('public.s'::regclass)`,
 `REFERENCES public.t(id)`, a view's `FROM public.t`).
 
 **What does not**, said in a `WARNING` the session sends as `pg_dump` lists
-the relations (shown by `pg_dump --verbose` only): functions and procedures,
-triggers, domains (their columns keep the base type), and `GRANT`s; column
-collations (`rdb_ci`, …). Owners come across as the owning role's name; use
+the relations (shown by `pg_dump --verbose` only): the `MAINTAIN` right, which
+the PostgreSQL 16 this server presents itself as does not have, and rights on
+a broker's topics and exchanges. Not named there: publications, and the
+engine's own column collations (`rdb_ci`, …; one made by `CREATE COLLATION`
+comes across). Roles and memberships are no database's, as in PostgreSQL. A
+`GRANT` or a policy `TO` a role needs that role on the target before the
+restore. A right someone other than the owner gave is written as given by the
+owner, and default privileges set `IN SCHEMA` as the role's own everywhere,
+since a schema is no more than a name here.
+`LANGUAGE javascript` functions restore into RasterizedDB only. Owners come across as the owning role's name; use
 `--no-owner` on a target without those roles (a server run with `--pg-auth
 trust` and no `--pg-user` has none, and every `OWNER TO` fails there).
 
@@ -502,4 +514,5 @@ restores, and every counter carrying on past the restored keys.
 Tests: `tests/pg_dump_round_trip.rs`. `catalogue_answers_dump_every_partitioned_row`
 needs no PostgreSQL; `real_pg_dump_round_trips_plain_and_partitioned_tables`
 runs the real `pg_dump`, `pg_restore` and `psql` when they are on `PATH` (or
-in `RDB_PG_BIN`) and is skipped otherwise.
+in `RDB_PG_BIN`) and is skipped otherwise, as is
+`real_pg_dump_round_trips_routines_triggers_domains_and_comments`.

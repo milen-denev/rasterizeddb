@@ -96,7 +96,7 @@ impl<'a, 'b> QueryParser<'a, 'b> {
             }
             _ => {
                 let text = crate::core::rql::subquery::value_to_literal(from, mb.into_slice())?;
-                crate::core::value_codec::own_scale_cell(&crate::core::value_codec::unquote_sql(&text))?
+                crate::core::value_codec::own_scale_cell_any(&crate::core::value_codec::unquote_sql(&text))?
             }
         };
         let mut out = MEMORY_POOL.acquire(cell.len());
@@ -293,26 +293,13 @@ impl<'a, 'b> QueryParser<'a, 'b> {
             // A quoted number too: `v = '2.251'` over a `NUMERIC(10,2)` comes
             // here when the column's scale cannot hold it.
             ComparisonOperand::Direct(_) if numeric || *db_type == DbType::STRING => {
-                let rescaled = Self::rescale_decimal_literal(
-                    &operand,
-                    db_type,
-                    crate::core::value_codec::DECIMAL_SCALE,
-                )
-                .ok_or_else(|| {
-                    // Past nine places is a number this arithmetic cannot
-                    // carry, which is not the same as no number at all
-                    // (that was XX000 for `a + 0.000000000001 > 1`).
-                    let places = Self::rescale_decimal_literal(&operand, db_type, 38).is_some();
-                    if places {
-                        format!(
-                            "a NUMERIC literal with more than {} decimal places is not supported in WHERE-clause \
-                             arithmetic",
-                            crate::core::value_codec::DECIMAL_SCALE
-                        )
-                    } else {
-                        "a literal in NUMERIC arithmetic is not a number".to_string()
-                    }
-                })?;
+                // Past nine places, the literal as a cell with its own scale,
+                // which the arithmetic and the comparison read by value.
+                let rescaled = Self::literal_exact_at(&operand, db_type, crate::core::value_codec::DECIMAL_SCALE)
+                    .then(|| Self::rescale_decimal_literal(&operand, db_type, crate::core::value_codec::DECIMAL_SCALE))
+                    .flatten()
+                    .or_else(|| Self::own_scale_literal(&operand, db_type))
+                    .ok_or_else(|| "a literal in NUMERIC arithmetic is not a number".to_string())?;
                 Ok((rescaled, None))
             }
             ComparisonOperand::DirectWithIndex(mb, index)
@@ -1079,10 +1066,14 @@ impl<'a, 'b> QueryParser<'a, 'b> {
                             let reason = crate::core::jsonb::encode_text(&text)
                                 .err()
                                 .unwrap_or_default();
+                            let reason = format!("{} ({reason})", crate::core::value_codec::quote_sql(&text));
+                            return Err(crate::core::json_text::refusal(&text, &reason));
+                        }
+                        // PostgreSQL reads the constant before a row, too.
+                        None if matches!(left_type, DbType::INET | DbType::CIDR) => {
                             return Err(format!(
-                                "invalid input syntax for type json: {} ({})",
-                                crate::core::value_codec::quote_sql(&text),
-                                reason
+                                "invalid input syntax for type inet: \"{}\"",
+                                String::from_utf8_lossy(literal.into_slice())
                             ));
                         }
                         None => (right_op, right_type),
@@ -1434,6 +1425,16 @@ impl<'a, 'b> QueryParser<'a, 'b> {
             let bytes = crate::core::value_codec::coerce_literal(literal.into_slice(), from, to).ok_or_else(|| {
                 if *from == DbType::STRING {
                     let text = String::from_utf8_lossy(literal.into_slice());
+                    // A JSON column kept as a reference has a uuid's type
+                    // here, and the document it refers to is not at hand:
+                    // that is what is refused, not a bad uuid.
+                    if *to == DbType::UUID
+                        && text.trim_start().starts_with(['{', '['])
+                        && crate::core::rql::json_map::references_seen()
+                    {
+                        return "comparing a JSON column kept in a table of its own (--json-shadow-tables) with a document is not supported in a condition"
+                            .to_string();
+                    }
                     crate::core::value_codec::refusal_message(to, &crate::core::value_codec::quote_sql(&text))
                 } else {
                     format!("literal cannot be compared against a {} column", to)
@@ -1449,11 +1450,7 @@ impl<'a, 'b> QueryParser<'a, 'b> {
         fn json_literal(literal: &MemoryBlock) -> Result<MemoryBlock, String> {
             let text = String::from_utf8_lossy(literal.into_slice());
             let bytes = crate::core::jsonb::encode_text(&text).map_err(|reason| {
-                format!(
-                    "invalid input syntax for type json: {} ({})",
-                    crate::core::value_codec::quote_sql(&text),
-                    reason
-                )
+                crate::core::json_text::refusal(&text, &format!("{} ({reason})", crate::core::value_codec::quote_sql(&text)))
             })?;
             let mut mb = MEMORY_POOL.acquire(bytes.len());
             mb.into_slice_mut().copy_from_slice(&bytes);

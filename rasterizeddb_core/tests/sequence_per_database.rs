@@ -478,3 +478,43 @@ async fn a_table_created_under_a_renamed_tables_name_survives_a_restart_fresh() 
         "the new table's counter seeded from the renamed table's rows"
     );
 }
+
+/// A program that is not async itself calls the engine through `block_on` and
+/// drops it outside the runtime, or after it: neither leaves a gap. Catches
+/// the counters written only where the drop finds a runtime around it.
+#[test]
+fn a_catalogue_dropped_outside_its_runtime_leaves_no_gap() {
+    init_globals();
+    let root = tempfile::tempdir().unwrap();
+    let root_str = root.path().to_str().unwrap().to_string();
+
+    for (round, runtime_first) in [false, true, false].into_iter().enumerate() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let catalog = runtime
+            .block_on(DatabaseCatalog::open(Some(&root_str), "postgres"))
+            .unwrap();
+        let first = round as i64 * 3 + 1;
+        runtime.block_on(async {
+            let postgres = catalog.get("postgres").expect("the default database");
+            if round == 0 {
+                ok(&postgres, CREATE_TENANT).await;
+            }
+            assert_eq!(
+                add_tenants(&postgres, first, 3).await,
+                expected(first, 3),
+                "round {round}"
+            );
+        });
+        if runtime_first {
+            drop(runtime);
+            drop(catalog);
+        } else {
+            drop(catalog);
+            drop(runtime);
+        }
+    }
+}

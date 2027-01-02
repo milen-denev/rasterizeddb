@@ -817,13 +817,8 @@ fn corrupt_or_incompatible_checkpoints_are_rejected() {
     bad[10..12].copy_from_slice(&256u16.to_le_bytes());
     assert_eq!(load(&bad), LoadReject::Geometry);
 
-    // `enable_long_row` toggled: every fingerprint would describe another row,
+    // Pointer record length: every fingerprint would describe another row,
     // since `slot = offset / ROW_POINTER_RECORD_LEN`.
-    //
-    // Perturb the stored length rather than hardcoding "the other" value: 21 and
-    // 92 swap roles with the feature flag, so a literal here passes under one
-    // build and silently writes the *correct* length under the other, making the
-    // checkpoint load cleanly and this assertion panic on an `Ok`.
     let mut bad = good.clone();
     bad[12] = bad[12].wrapping_add(1);
     assert_eq!(load(&bad), LoadReject::RecordLen);

@@ -11,6 +11,7 @@
 pub mod anchor;
 pub mod clauses;
 pub mod clock;
+pub mod member;
 pub mod policy;
 #[cfg(feature = "pqc")]
 pub mod sign;
@@ -20,7 +21,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use parking_lot::{Mutex, RwLock};
-use rasterizeddb_core::core::ledger_hooks::{LedgerHooks, LedgerReply, LedgerRequest, WriteKind};
+use rasterizeddb_core::core::ledger_hooks::{LedgerHooks, LedgerReply, LedgerRequest, SidecarPart, WriteKind};
 use rasterizeddb_core::core::mvcc::TxId;
 use rasterizeddb_core::core::row::schema::{SpecialTable, TableSchema};
 
@@ -46,12 +47,58 @@ pub struct LedgerGuard {
     anchors_of: RwLock<HashMap<u128, Vec<String>>>,
     /// A vault's changes by running transactions, to be audited at their
     /// commit (`(store, vault id, line)`): audited as they ran, a SET or
-    /// DELETE a ROLLBACK undid stayed in the audit as done.
+    /// DELETE a ROLLBACK undid stayed in the audit as done. A prepared one is
+    /// kept with its transaction ([`KeptPending`]), and written when that
+    /// commits.
     audits: Mutex<HashMap<TxId, Vec<(String, u128, String)>>>,
+    /// The purges among the rows running transactions wrote, `(vault id,
+    /// secret, its newest version then)`: on a replica that applies one, the
+    /// keys go here too, at its commit. Where it ran they are gone already.
+    #[cfg(feature = "vault")]
+    purges: Mutex<HashMap<TxId, Vec<(u128, String, i64)>>>,
     /// Policy records an `ALTER LEDGER TABLE` returned, by their bytes: the
     /// chain items for each and its ledger id, chained and put in force
     /// once core has written the record (`records_written`).
     policy_pending: Mutex<HashMap<Vec<u8>, (String, u128, Vec<Item>)>>,
+}
+
+/// Whether the columns `table` got after a row was chained with `width` of
+/// them are NULL in it (`cells`), as the only `ADD COLUMN` a ledger table
+/// takes leaves them. The row's leaf does not cover them, and a value
+/// written into one past the guard read as `OK`.
+fn empty_since(table: &TableSchema, width: u32, cells: &[(u32, &[u8])]) -> bool {
+    use rasterizeddb_core::core::rql::nullable::{flag_is_set, is_flag_name_of};
+    if cells.iter().all(|(order, _)| *order < width) {
+        return true;
+    }
+    table.fields.iter().filter(|column| column.write_order as u32 >= width).all(|column| {
+        let flag = table.fields.iter().find(|f| is_flag_name_of(&f.name, &column.name)).map(|f| f.write_order as u32);
+        cells.iter().all(|(order, cell)| Some(*order) != flag || flag_is_set(cell))
+    })
+}
+
+/// How each event chained under `ledger` stands, by its leaf: the word its
+/// line of the audit begins with. An event is chained before its transaction
+/// commits: a change whose commit then failed, or that a crash cut off, is not
+/// to read as done.
+#[cfg(any(feature = "vault", test))]
+pub(crate) fn audited(read: &store::ChainRead, ledger: u128, request: &LedgerRequest<'_>) -> HashMap<store::Hash, &'static str> {
+    use rasterizeddb_core::core::ledger_hooks::Chained;
+    let mut out = HashMap::new();
+    for e in &read.entries {
+        let mut events = e.items.iter().filter(|i| i.op == store::OP_EVENT && i.ledger == ledger).peekable();
+        if events.peek().is_none() {
+            continue;
+        }
+        let stands = match request.chained.map_or(Ok(Chained::Committed), |chained| chained(e.txid)) {
+            Ok(Chained::Committed) => "chained  ",
+            Ok(Chained::NotCommitted) => "undone   ",
+            Ok(Chained::Later) => "open     ",
+            Err(_) => "UNKNOWN  ",
+        };
+        out.extend(events.map(|i| (i.leaf, stands)));
+    }
+    out
 }
 
 fn what(table: &TableSchema) -> &'static str {
@@ -76,6 +123,8 @@ impl LedgerGuard {
             overlay: RwLock::new(HashMap::new()),
             anchors_of: RwLock::new(HashMap::new()),
             audits: Mutex::new(HashMap::new()),
+            #[cfg(feature = "vault")]
+            purges: Mutex::new(HashMap::new()),
             policy_pending: Mutex::new(HashMap::new()),
         }
     }
@@ -315,6 +364,12 @@ impl LedgerHooks for LedgerGuard {
 
     fn on_insert(&self, table: &TableSchema, tx: TxId, ts: i64, cells: &[(u32, &[u8])]) {
         let Ok(policy) = self.policy(table) else { return };
+        #[cfg(feature = "vault")]
+        if policy.kind == SpecialTable::Vault
+            && let Some((name, through)) = crate::vault::purge_in(table, cells)
+        {
+            self.purges.lock().entry(tx).or_default().push((policy.id, name, through));
+        }
         let (width, leaf) = store::leaf(policy.id, ts, cells);
         self.note_anchors(&policy);
         self.pending
@@ -353,6 +408,19 @@ impl LedgerHooks for LedgerGuard {
         self.policy(table).is_ok_and(|p| p.versioned)
     }
 
+    /// Not one of a width that the version has a value past: it was not
+    /// chained like that ([`empty_since`]).
+    fn version_leaves(&self, store_key: &str, table: &TableSchema, ts: i64, cells: &[(u32, &[u8])]) -> Vec<(u32, store::Hash)> {
+        let Ok(policy) = self.policy(table) else { return Vec::new() };
+        let Ok(chain) = store::chain(store_key) else { return Vec::new() };
+        let widths = chain.lock().widths.get(&policy.id).cloned().unwrap_or_default();
+        widths
+            .into_iter()
+            .filter(|width| empty_since(table, *width, cells))
+            .map(|width| (width, store::leaf_upto(policy.id, ts, width, cells)))
+            .collect()
+    }
+
     fn has_pending(&self, ids: &[TxId]) -> bool {
         let pending = self.pending.lock();
         let audits = self.audits.lock();
@@ -369,8 +437,8 @@ impl LedgerHooks for LedgerGuard {
             // holds the bytes it was opened with).
             self.overlay.write().entry(ledger).or_default().extend_from_slice(record);
             let chain = store::chain(store_key).map_err(|e| crate::server_names::without_paths(store_key, e))?;
-            let hash = chain.lock().append(0, &items).map_err(|e| format!("55000: the policy change is recorded but could not be chained ({e})"))?;
-            anchor::note_append(store_key, &chain, hash);
+            chain.lock().append(0, &items).map_err(|e| format!("55000: the policy change is recorded but could not be chained ({e})"))?;
+            anchor::note_append(store_key, &chain);
         }
         Ok(())
     }
@@ -388,6 +456,8 @@ impl LedgerHooks for LedgerGuard {
     fn discard(&self, tx: TxId) {
         self.pending.lock().remove(&tx);
         self.audits.lock().remove(&tx);
+        #[cfg(feature = "vault")]
+        self.purges.lock().remove(&tx);
     }
 
     fn prepare_commit(&self, store_key: &str, members: &[(TxId, bool)]) -> Result<(), String> {
@@ -420,6 +490,18 @@ impl LedgerHooks for LedgerGuard {
                 }
             }
         }
+        #[cfg(feature = "vault")]
+        let mut purges: HashMap<u128, HashMap<String, i64>> = HashMap::new();
+        #[cfg(feature = "vault")]
+        {
+            let mut noted = self.purges.lock();
+            for (vault, name, through) in
+                members.iter().filter_map(|(id, survives)| noted.remove(id).filter(|_| *survives)).flatten()
+            {
+                let at = purges.entry(vault).or_default().entry(name).or_insert(through);
+                *at = (*at).max(through);
+            }
+        }
         if items.is_empty() && audits.is_empty() {
             return Ok(());
         }
@@ -431,10 +513,15 @@ impl LedgerHooks for LedgerGuard {
         for (_, vault, line) in &audits {
             items.push(crate::vault::audit_line(store_key, *vault, line)?);
         }
+        // Before the commit: after it, a crash would leave the keys for good.
+        #[cfg(feature = "vault")]
+        for (vault, purged) in &purges {
+            crate::vault::destroy(store_key, *vault, purged).map_err(|e| crate::server_names::without_paths(store_key, e))?;
+        }
         let top = members.iter().map(|(id, _)| *id).min().unwrap_or(0);
         let chain = store::chain(store_key).map_err(|e| crate::server_names::without_paths(store_key, e))?;
-        let hash = chain.lock().append(top, &items)?;
-        anchor::note_append(store_key, &chain, hash);
+        chain.lock().append(top, &items)?;
+        anchor::note_append(store_key, &chain);
         Ok(())
     }
 
@@ -510,14 +597,48 @@ impl LedgerHooks for LedgerGuard {
         Ok(())
     }
 
-    fn database_opened(&self, store_key: &str) {
+    fn database_opened(&self, store_key: &str, table: &TableSchema) {
         // Reading the chain raises the trusted clock past every stamp in it.
         if let Err(e) = store::reopen(store_key) {
             log::error!("ledger chain of {store_key}: {e}");
         }
+        // Its policy was read by `check_open`, or the table is not open.
+        if let Ok(policy) = self.policy(table) {
+            anchor::add_sinks(store_key, &crate::server_names::sinks(&policy));
+        }
         if let Ok(chain) = store::chain(store_key) {
             anchor::note_open(store_key, &chain);
         }
+    }
+
+    fn forget_store(&self, store_key: &str) {
+        store::forget(store_key);
+        anchor::forget(store_key);
+    }
+
+    fn copy_chain(&self, store_key: &str, into: &std::path::Path) -> Result<(), String> {
+        store::copy_chain(store_key, into)
+    }
+
+    fn member_logs(&self, store_key: &str) -> Result<Vec<(String, SidecarPart)>, String> {
+        member::logs(store_key)
+    }
+
+    fn member_keys(&self, store_key: &str) -> Result<Vec<(String, SidecarPart)>, String> {
+        member::keys(store_key)
+    }
+
+    fn adopt_sidecars(&self, store_key: &str, shipped: &[std::path::PathBuf], own: &[std::path::PathBuf]) -> Result<(), String> {
+        member::adopt(store_key, shipped, own)
+    }
+
+    fn claim_sidecar_dir(&self, store_key: &str) -> Result<std::path::PathBuf, String> {
+        store::claim_dir(store_key)
+    }
+
+    #[cfg(feature = "vault")]
+    fn settle_vault(&self, store_key: &str, table: &TableSchema, rows: &[(i64, Vec<(u32, Vec<u8>)>)]) -> Result<(), String> {
+        crate::vault::settle(self, store_key, table, rows)
     }
 
     fn statement(&self, store_key: &str, request: LedgerRequest<'_>) -> Result<LedgerReply, String> {
@@ -636,6 +757,7 @@ pub(crate) fn guard() -> Option<&'static LedgerGuard> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rasterizeddb_core::core::ledger_hooks::Chained;
 
     fn ledger(retention_us: i64) -> TableSchema {
         let mut s = TableSchema::new("payments".into(), false);
@@ -808,22 +930,26 @@ mod tests {
             g.on_insert(&t, tx, ts, &[(0, b"a")]);
             g.prepare_commit(store, &[(tx, true)]).unwrap();
         }
-        let receipt = |ts: i64, aborted: &(dyn Fn(TxId) -> Result<bool, String> + Sync)| {
+        let receipt = |ts: i64, chained: &(dyn Fn(TxId) -> Result<Chained, String> + Sync)| {
             let request = LedgerRequest {
                 sql: &format!("SHOW LEDGER RECEIPT payments {ts}"),
                 tables: vec![(&t, Vec::new())],
+                retired: Vec::new(),
+                others: Vec::new(),
                 versions: Vec::new(),
                 role: "auditor",
                 superuser: true,
                 tx: 0,
-                aborted: Some(aborted),
+                chained: Some(chained),
             };
             g.statement(store, request).map(|reply| reply.lines)
         };
-        let ends = |tx| if tx == 11 { Ok(true) } else { Ok(false) };
-        assert_eq!(receipt(100, &ends).unwrap()[0], "receipt rdb-v1");
-        assert!(receipt(101, &ends).unwrap_err().starts_with("42704"));
-        assert_eq!(receipt(101, &|_| Ok(false)).unwrap()[0], "receipt rdb-v1");
+        for ended in [Chained::NotCommitted, Chained::Later] {
+            let ends = |tx| Ok(if tx == 11 { ended } else { Chained::Committed });
+            assert_eq!(receipt(100, &ends).unwrap()[0], "receipt rdb-v1");
+            assert!(receipt(101, &ends).unwrap_err().starts_with("42704"), "{ended:?}");
+        }
+        assert_eq!(receipt(101, &|_| Ok(Chained::Committed)).unwrap()[0], "receipt rdb-v1");
         let unread = |_| Err("no file has it".to_string());
         assert!(receipt(101, &unread).unwrap_err().starts_with("58030"));
     }
@@ -841,26 +967,20 @@ mod tests {
             g.prepare_commit(store, &[(tx, true)]).unwrap();
         }
         let row = |ts: i64, cell: &[u8]| (ts, vec![(0u32, cell.to_vec())]);
-        let verify = |rows: &[(i64, Vec<(u32, Vec<u8>)>)], aborted: &(dyn Fn(TxId) -> Result<bool, String> + Sync)| {
-            let request = LedgerRequest {
-                sql: "VERIFY LEDGER payments",
-                tables: vec![(&t, rows.to_vec())],
-                versions: Vec::new(),
-                role: "auditor",
-                superuser: true,
-                tx: 0,
-                aborted: Some(aborted),
-            };
-            let lines = g.statement(store, request).unwrap().lines;
-            lines.into_iter().filter(|l| l.contains("payments") || l.starts_with(' ')).collect::<Vec<_>>()
+        let verify = |rows: &[(i64, Vec<(u32, Vec<u8>)>)], chained: &(dyn Fn(TxId) -> Result<Chained, String> + Sync)| {
+            verified(&g, store, &t, rows, Vec::new(), chained)
         };
         // 11's rows never committed.
         let rows = [row(100, b"a"), row(102, b"c")];
-        assert_eq!(verify(&rows, &|tx| Ok(tx == 11)), ["OK        payments: 2 row(s) match the chain"]);
-        let lines = verify(&rows, &|_| Ok(false));
+        assert_eq!(verify(&rows, &|tx| Ok(if tx == 11 { Chained::NotCommitted } else { Chained::Committed })), [
+            "WARNING   payments: 1 transaction(s) in the chain did not commit, by this database's record of them, and their rows \
+             were not looked for (a crash or a failed commit leaves such an entry, and so does a restore to a point before it): 11",
+            "OK        payments: 2 row(s) match the chain",
+        ]);
+        let lines = verify(&rows, &|_| Ok(Chained::Committed));
         assert!(lines[0].starts_with("TAMPERED  payments: 1 problem(s)") && lines[1].contains("101 is missing"), "{lines:?}");
         // How 11 ended cannot be read, whether its row is there or not.
-        let unread = |tx| if tx == 11 { Err("no file has it".to_string()) } else { Ok(false) };
+        let unread = |tx| if tx == 11 { Err("no file has it".to_string()) } else { Ok(Chained::Committed) };
         for with_it in [false, true] {
             let mut rows = rows.to_vec();
             if with_it {
@@ -872,5 +992,313 @@ mod tests {
         }
         let lines = verify(&[row(100, b"x"), row(102, b"c")], &unread);
         assert!(lines[1].starts_with("TAMPERED") && lines[2].contains("100 differs"), "{lines:?}");
+    }
+
+    type Rows = Vec<(i64, Vec<(u32, Vec<u8>)>)>;
+
+    /// What `VERIFY` says of `t` whose rows read `rows`.
+    fn verified(
+        g: &LedgerGuard,
+        store: &str,
+        t: &TableSchema,
+        rows: &[(i64, Vec<(u32, Vec<u8>)>)],
+        retired: Vec<rasterizeddb_core::core::ledger_hooks::RetiredVersion>,
+        chained: &(dyn Fn(TxId) -> Result<Chained, String> + Sync),
+    ) -> Vec<String> {
+        let request = LedgerRequest {
+            sql: "VERIFY LEDGER payments",
+            tables: vec![(t, rows.to_vec())],
+            retired: vec![retired],
+            others: Vec::new(),
+            versions: Vec::new(),
+            role: "auditor",
+            superuser: true,
+            tx: 0,
+            chained: Some(chained),
+        };
+        let lines = g.statement(store, request).unwrap().lines;
+        lines.into_iter().filter(|l| l.contains("payments") || l.starts_with(' ') || l.starts_with("TAMPERED")).collect()
+    }
+
+    /// The rows are of one moment: what was chained by transactions not over
+    /// then, an insert, an update, a delete, says nothing about them, and
+    /// what is wrong with them is found all the same.
+    #[test]
+    fn verify_judges_the_chain_as_of_the_moment_of_the_rows() {
+        let g = LedgerGuard::new();
+        let mut t = ledger(0);
+        let mut policy = LedgerPolicy::new(SpecialTable::Ledger, 0, 0);
+        policy.versioned = true;
+        t.ledger_policy = policy::record(&policy.creation_payload());
+        let store = "memory:unit-moment";
+        let row = |ts: i64, cell: &[u8]| (ts, vec![(0u32, cell.to_vec())]);
+        for ts in 100..104 {
+            g.on_insert(&t, 10, ts, &[(0, b"a")]);
+        }
+        g.prepare_commit(store, &[(10, true)]).unwrap();
+        // 11 updates, deletes and inserts, in a savepoint too.
+        g.on_update(&t, 11, 101, &[(0, b"b")]);
+        g.on_delete(&t, 12, 102);
+        g.on_insert(&t, 12, 104, &[(0, b"n")]);
+        g.prepare_commit(store, &[(11, true), (12, true)]).unwrap();
+        let before = [row(100, b"a"), row(101, b"a"), row(102, b"a"), row(103, b"a")];
+        let after = [row(100, b"a"), row(101, b"b"), row(103, b"a"), row(104, b"n")];
+        let leaves = |ts: i64, cell: &[u8]| (ts, 10, g.version_leaves(store, &t, ts, &[(0, cell)]));
+        let old = || vec![leaves(101, b"a"), leaves(102, b"a")];
+        let running = |tx| Ok(if tx == 11 { Chained::Later } else { Chained::Committed });
+        let over = |_| Ok(Chained::Committed);
+        let ok = ["OK        payments: 4 row(s) match the chain"];
+        assert_eq!(verified(&g, store, &t, &before, Vec::new(), &running), ok);
+        assert_eq!(verified(&g, store, &t, &after, old(), &over), ok);
+        // Read at different moments they do not agree, which it said of any
+        // write committed while it ran.
+        assert!(verified(&g, store, &t, &before, Vec::new(), &over).iter().any(|l| l.starts_with("TAMPERED")));
+        // A change past the guard while 11 runs, and the same once it is over.
+        let edited = |rows: &Rows, at: usize| -> Rows {
+            let mut rows = rows.clone();
+            rows[at].1[0].1 = b"!".to_vec();
+            rows
+        };
+        for at in 0..4 {
+            for (rows, retired, chained) in
+                [(&before, Vec::new(), &running as &(dyn Fn(TxId) -> Result<Chained, String> + Sync)), (&after, old(), &over)]
+            {
+                let lines = verified(&g, store, &t, &edited(&rows.to_vec(), at), retired.clone(), chained);
+                assert!(lines[0].starts_with("TAMPERED  payments: 1 problem(s)") && lines[1].contains("differs"), "{lines:?}");
+                let mut cut = rows.to_vec();
+                cut.remove(at);
+                let lines = verified(&g, store, &t, &cut, retired, chained);
+                assert!(lines.iter().any(|l| l.contains("is missing")), "{lines:?}");
+            }
+        }
+        // A row of 11's that reads as committed before it was: past the guard.
+        let mut early = before.to_vec();
+        early.push(row(104, b"n"));
+        assert!(verified(&g, store, &t, &early, Vec::new(), &running)[1].contains("104 is not in the chain"));
+    }
+
+    /// A versioned table of `a` and, from the third write order on, `x`,
+    /// which was added later: `(schema, the cells of a version)`.
+    fn versioned() -> (TableSchema, impl Fn(&str, Option<&str>) -> Vec<(u32, Vec<u8>)>) {
+        use rasterizeddb_core::core::db_type::DbType;
+        use rasterizeddb_core::core::row::schema::SchemaField;
+        let mut t = ledger(0);
+        let mut policy = LedgerPolicy::new(SpecialTable::Ledger, 0, 0);
+        policy.versioned = true;
+        t.ledger_policy = policy::record(&policy.creation_payload());
+        for (order, (name, ty)) in
+            [("a", DbType::STRING), ("x", DbType::STRING), ("__null_x", DbType::BOOL)].into_iter().enumerate()
+        {
+            t.fields.push(SchemaField::new(name.to_string(), ty, 1, order as u64, order as u64, false));
+        }
+        let cells = |a: &str, x: Option<&str>| {
+            vec![(0u32, a.into()), (1, x.unwrap_or("").into()), (2, vec![u8::from(x.is_none())])]
+        };
+        (t, cells)
+    }
+
+    fn refs(cells: &[(u32, Vec<u8>)]) -> Vec<(u32, &[u8])> {
+        cells.iter().map(|(order, cell)| (*order, cell.as_slice())).collect()
+    }
+
+    /// The versions a versioned table keeps are checked too: an altered one
+    /// is tampering, and one gone is said.
+    #[test]
+    fn verify_checks_the_versions_a_table_keeps() {
+        let g = LedgerGuard::new();
+        let (t, cells) = versioned();
+        let store = "memory:unit-versions";
+        // Before `x` was added, and after: `one`, `one`+x, then in one
+        // transaction two versions, the second in savepoint 13.
+        g.on_insert(&t, 10, 100, &refs(&cells("one", None)[..1]));
+        g.prepare_commit(store, &[(10, true)]).unwrap();
+        g.on_update(&t, 11, 100, &refs(&cells("one", Some("x"))));
+        g.prepare_commit(store, &[(11, true)]).unwrap();
+        g.on_update(&t, 12, 100, &refs(&cells("two", None)));
+        g.on_update(&t, 13, 100, &refs(&cells("three", None)));
+        g.prepare_commit(store, &[(12, true), (13, true)]).unwrap();
+        g.on_update(&t, 14, 100, &refs(&cells("last", None)));
+        g.prepare_commit(store, &[(14, true)]).unwrap();
+        let now = [(100i64, cells("last", None))];
+        let over = |_| Ok(Chained::Committed);
+        let say = |versions: &[(TxId, Vec<(u32, Vec<u8>)>)]| {
+            let retired = versions.iter().map(|(xmin, c)| (100i64, *xmin, g.version_leaves(store, &t, 100, &refs(c))));
+            verified(&g, store, &t, &now, retired.collect(), &over)
+        };
+        let ok = "OK        payments: 1 row(s) match the chain";
+        let kept = [
+            (10, cells("one", None)),
+            (11, cells("one", Some("x"))),
+            (12, cells("two", None)),
+            (13, cells("three", None)),
+        ];
+        assert_eq!(say(&kept), [ok]);
+        // One altered, in the column added later too, to a value or to what
+        // another version has; and two exchanged.
+        let changed = |at: usize, to: Vec<(u32, Vec<u8>)>| {
+            let mut versions = kept.to_vec();
+            versions[at].1 = to;
+            versions
+        };
+        let mut exchanged = kept.to_vec();
+        (exchanged[1].0, exchanged[2].0) = (12, 11);
+        for (altered, versions, problems) in [
+            ("a value", changed(0, cells("zzz", None)), 1),
+            ("one added later", changed(1, cells("one", Some("FORGED"))), 1),
+            ("one it did not have yet", changed(0, cells("one", Some("FORGED"))), 1),
+            ("a copy of the first", changed(1, cells("one", None)), 1),
+            ("a copy, of a savepoint's", changed(3, cells("two", None)), 1),
+            ("two exchanged", exchanged, 2),
+        ] {
+            let lines = say(&versions);
+            assert!(lines[0].starts_with(&format!("TAMPERED  payments: {problems} problem(s)")), "{altered}: {lines:?}");
+            assert!(lines[1].contains("an earlier version of the row stamped 100"), "{altered}: {lines:?}");
+        }
+        // With the first one gone, the next is not taken for it.
+        let lines = say(&changed(1, cells("one", Some("FORGED")))[1..]);
+        assert!(lines.iter().any(|l| l.starts_with("TAMPERED")), "{lines:?}");
+        // Gone alone, it is said.
+        for gone in 0..4 {
+            let mut versions = kept.to_vec();
+            versions.remove(gone);
+            let lines = say(&versions);
+            assert!(lines[0].starts_with("WARNING   payments: 1 earlier version(s)"), "{lines:?}");
+            assert_eq!(lines[1..], [ok]);
+        }
+    }
+
+    /// Of a deleted row every version is an earlier one.
+    #[test]
+    fn a_deleted_rows_only_version_is_missed() {
+        let g = LedgerGuard::new();
+        let (t, cells) = versioned();
+        let store = "memory:unit-deleted";
+        g.on_insert(&t, 10, 100, &refs(&cells("one", None)));
+        g.on_delete(&t, 11, 100);
+        g.prepare_commit(store, &[(10, true)]).unwrap();
+        g.prepare_commit(store, &[(11, true)]).unwrap();
+        let over = |_| Ok(Chained::Committed);
+        let there = (100, 10, g.version_leaves(store, &t, 100, &refs(&cells("one", None))));
+        let ok = "OK        payments: 0 row(s) match the chain";
+        assert_eq!(verified(&g, store, &t, &[], vec![there], &over), [ok]);
+        let lines = verified(&g, store, &t, &[], Vec::new(), &over);
+        assert!(lines[0].starts_with("WARNING   payments: 1 earlier version(s)"), "{lines:?}");
+    }
+
+    /// A row's leaf covers the columns it was written with. One added later
+    /// is NULL in it, and a value there was written past the guard.
+    #[test]
+    fn a_value_in_a_column_added_later_is_told() {
+        let g = LedgerGuard::new();
+        let (t, cells) = versioned();
+        let store = "memory:unit-added";
+        g.on_insert(&t, 10, 100, &refs(&cells("one", None)[..1]));
+        g.on_insert(&t, 10, 101, &refs(&cells("two", Some("x"))));
+        g.prepare_commit(store, &[(10, true)]).unwrap();
+        let over = |_| Ok(Chained::Committed);
+        let say = |x| verified(&g, store, &t, &[(100, cells("one", x)), (101, cells("two", Some("x")))], Vec::new(), &over);
+        assert_eq!(say(None), ["OK        payments: 2 row(s) match the chain"]);
+        let lines = say(Some("FORGED"));
+        assert!(lines[0].starts_with("TAMPERED") && lines[1].contains("100 has a value in a column added after"), "{lines:?}");
+    }
+
+    /// `SHOW LEDGER HISTORY` takes an entry for one version, as `VERIFY` does.
+    #[test]
+    fn a_history_shows_a_copy_of_a_version_as_unchained() {
+        let g = LedgerGuard::new();
+        let (t, cells) = versioned();
+        let store = "memory:unit-history";
+        g.on_insert(&t, 10, 100, &refs(&cells("one", None)));
+        g.prepare_commit(store, &[(10, true)]).unwrap();
+        g.on_update(&t, 11, 100, &refs(&cells("two", None)));
+        g.prepare_commit(store, &[(11, true)]).unwrap();
+        let words = |second: &str| -> Vec<bool> {
+            let request = LedgerRequest {
+                sql: "SHOW LEDGER HISTORY payments 100",
+                tables: vec![(&t, Vec::new())],
+                retired: Vec::new(),
+                others: Vec::new(),
+                versions: vec![(10, 11, cells("one", None)), (11, 0, cells(second, None))],
+                role: "auditor",
+                superuser: true,
+                tx: 0,
+                chained: None,
+            };
+            let lines = g.statement(store, request).unwrap().lines;
+            lines.iter().filter(|l| l.starts_with('v')).map(|l| l.contains(" chained ")).collect()
+        };
+        assert_eq!(words("two"), [true, true]);
+        assert_eq!(words("one"), [true, false]);
+    }
+
+    /// A vault's change is chained before its transaction commits: the audit
+    /// has it as done only once it is.
+    #[test]
+    fn an_audited_change_reads_as_its_transaction_ended() {
+        let store = "memory:unit-audit";
+        let chain = store::chain(store).unwrap();
+        let event = |vault: u128, n: u8| Item { op: store::OP_EVENT, ledger: vault, row_ts: 1, width: 0, leaf: [n; 32] };
+        // A read (in no transaction), four changes, and another vault's.
+        for (tx, item) in [(0, event(7, 0)), (10, event(7, 1)), (11, event(7, 2)), (12, event(7, 3)), (13, event(7, 4)), (10, event(8, 5))] {
+            chain.lock().append(tx, &[item]).unwrap();
+        }
+        let chained = |tx| match tx {
+            0 | 10 => Ok(Chained::Committed),
+            11 => Ok(Chained::NotCommitted),
+            12 => Ok(Chained::Later),
+            _ => Err("no file has it".to_string()),
+        };
+        let request = LedgerRequest {
+            sql: "VAULT v AUDIT",
+            tables: Vec::new(),
+            retired: Vec::new(),
+            others: Vec::new(),
+            versions: Vec::new(),
+            role: "auditor",
+            superuser: true,
+            tx: 0,
+            chained: Some(&chained),
+        };
+        let read = chain.lock().reread().unwrap();
+        let mut said: Vec<(u8, &str)> = audited(&read, 7, &request).into_iter().map(|(leaf, word)| (leaf[0], word.trim_end())).collect();
+        said.sort_unstable();
+        assert_eq!(said, [(0, "chained"), (1, "chained"), (2, "undone"), (3, "open"), (4, "UNKNOWN")]);
+    }
+
+    /// The anchors of a dropped database stay in their sink: the one made
+    /// again in its place is told of them until they are acknowledged.
+    #[test]
+    fn a_database_made_again_acknowledges_the_anchors_of_the_dropped_one() {
+        let g = LedgerGuard::new();
+        let t = ledger(0);
+        let (dir, sink) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let path = dir.path().join("db");
+        let store = path.to_str().unwrap();
+        let sinks = [format!("dir:{}", sink.path().display())];
+        let over = |_| Ok(Chained::Committed);
+        let write = |tx: TxId, ts: i64| {
+            anchor::add_sinks(store, &sinks);
+            g.on_insert(&t, tx, ts, &[(0, b"a")]);
+            g.prepare_commit(store, &[(tx, true)]).unwrap();
+        };
+        write(10, 100);
+        write(11, 101);
+        // The worker anchors once a second.
+        let anchored = || std::fs::read_dir(sink.path()).unwrap().flatten().any(|d| std::fs::read_dir(d.path()).unwrap().count() > 0);
+        for _ in 0..200 {
+            if anchored() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(anchored());
+        std::fs::remove_dir_all(&path).unwrap();
+        g.forget_store(store);
+        write(10, 500);
+        let row = [(500i64, vec![(0u32, b"a".to_vec())])];
+        let lines = verified(&g, store, &t, &row, Vec::new(), &over);
+        assert!(lines[0].starts_with("TAMPERED  anchor") && lines[0].contains("made again"), "{lines:?}");
+        anchor::acknowledge_rollback(store, "dropped", "admin").unwrap();
+        assert_eq!(verified(&g, store, &t, &row, Vec::new(), &over), ["OK        payments: 1 row(s) match the chain"]);
     }
 }

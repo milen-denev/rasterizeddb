@@ -46,6 +46,10 @@ pub enum Kind {
     LogBundle = 1,
     /// One file of a snapshot archive: its name and its bytes.
     SnapshotEntry = 2,
+    /// Any object of an encrypted backup (`backup::crypt`).
+    BackupObject = 3,
+    /// An encrypted backup's catalogue.
+    BackupCatalogue = 4,
 }
 
 /// Whether `bytes` start like an envelope.

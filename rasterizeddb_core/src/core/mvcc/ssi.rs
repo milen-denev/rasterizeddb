@@ -49,6 +49,16 @@
 //! that began before its commit still runs, since a dependency on it can
 //! still be found.
 //!
+//! # Prepared transactions
+//!
+//! One that was prepared (`PREPARE TRANSACTION`) has passed its commit check
+//! and waits as one that is committing. What it read and wrote is kept with
+//! it on disk ([`Ssi::touched`]), and the next run of the server takes it
+//! back ([`Ssi::restore_prepared`]) with both marks set, as PostgreSQL does:
+//! which dependencies it had by the time the server stopped is not known. So
+//! after a restart a serializable transaction that writes what it read, or
+//! reads what it wrote, fails until it has ended.
+//!
 //! # Order with the snapshot
 //!
 //! [`Ssi::begin`] is called *before* the transaction's snapshot is pinned,
@@ -193,6 +203,15 @@ pub struct Target {
     pub insert_only: bool,
     /// A top-level `column = constant` of its `WHERE`.
     pub point: Option<(String, Key)>,
+}
+
+/// What a serializable transaction read and wrote of one table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Touched {
+    /// As its lock is named, in lowercase.
+    pub table: String,
+    pub read: Option<Access>,
+    pub write: Option<Access>,
 }
 
 tokio::task_local! {
@@ -454,6 +473,46 @@ impl Ssi {
         }
     }
 
+    /// What `tx` read and wrote, by table; `None` for one that is not
+    /// recorded, which was not serializable.
+    pub fn touched(&self, tx: TxId) -> Option<Vec<Touched>> {
+        if self.idle() {
+            return None;
+        }
+        let inner = self.inner.lock();
+        let own = inner.records.get(&tx).filter(|r| r.state != State::Doomed)?;
+        let mut tables: Vec<&str> = own.reads.keys().chain(own.writes.keys()).map(|t| &**t).collect();
+        tables.sort_unstable();
+        tables.dedup();
+        let of = |table: &str| Touched {
+            table: table.to_string(),
+            read: own.reads.get(table).cloned(),
+            write: own.writes.get(table).cloned(),
+        };
+        Some(tables.into_iter().map(of).collect())
+    }
+
+    /// Records `tx`, which an earlier run of the server prepared, with what
+    /// it read and wrote ([`Ssi::touched`]). Both marks are set: the ones it
+    /// had when the server stopped are not known.
+    pub fn restore_prepared(&self, tx: TxId, touched: Vec<Touched>) {
+        let (mut reads, mut writes) = (HashMap::new(), HashMap::new());
+        for Touched { table, read, write } in touched {
+            let table: Box<str> = table.into();
+            if let Some(read) = read {
+                reads.insert(table.clone(), read);
+            }
+            if let Some(write) = write {
+                writes.insert(table, write);
+            }
+        }
+        let mut inner = self.inner.lock();
+        inner.sequence += 1;
+        let began = inner.sequence;
+        inner.records.insert(tx, Record { began, state: State::Prepared, conflict_in: true, conflict_out: true, reads, writes });
+        self.recorded.store(inner.records.len(), Ordering::Relaxed);
+    }
+
     /// `tx` committed in the transaction manager.
     pub fn committed(&self, tx: TxId) {
         if self.idle() {
@@ -484,13 +543,13 @@ impl Ssi {
     }
 
     /// Drops the committed records no running transaction can depend on:
-    /// those committed before every running one began.
+    /// those committed before every running one began. One past its commit
+    /// check looks for no more dependencies, and does not count: prepared
+    /// (`PREPARE TRANSACTION`) it may stay for days, and kept every
+    /// serializable transaction since in memory.
     fn prune(&self, inner: &mut Inner) {
-        let oldest = inner.records.values().filter(|r| !matches!(r.state, State::Committed(_))).map(|r| r.began).min();
-        match oldest {
-            None => inner.records.clear(),
-            Some(oldest) => inner.records.retain(|_, r| !matches!(r.state, State::Committed(at) if at < oldest)),
-        }
+        let oldest = inner.records.values().filter(|r| r.state == State::Active).map(|r| r.began).min();
+        inner.records.retain(|_, r| !matches!(r.state, State::Committed(at) if oldest.is_none_or(|oldest| at < oldest)));
         self.recorded.store(inner.records.len(), Ordering::Relaxed);
     }
 
@@ -621,6 +680,74 @@ mod tests {
         write(&ssi, 2, "log").unwrap();
         assert!(ssi.precommit(1));
         assert!(ssi.precommit(2));
+    }
+
+    /// Breaks when a write skew passes because one half of it was prepared
+    /// by an earlier run of the server.
+    #[test]
+    fn a_prepared_one_taken_back_conflicts_with_what_touches_its_rows() {
+        let before = Ssi::default();
+        before.begin(1);
+        before.record(1, "x", Some(key(1)), None).unwrap();
+        write(&before, 1, "y").unwrap();
+        assert!(before.precommit(1));
+        let touched = before.touched(1).unwrap();
+        assert_eq!(
+            touched,
+            [
+                Touched { table: "x".into(), read: Some(key(1)), write: None },
+                Touched { table: "y".into(), read: None, write: Some(Access::All) },
+            ]
+        );
+        assert_eq!(before.touched(2), None, "it was not serializable");
+
+        let ssi = Ssi::default();
+        ssi.restore_prepared(1, touched);
+        // Reading what it wrote is enough, and so is writing what it read:
+        // its other dependency may be of before the restart.
+        ssi.begin(2);
+        assert!(read(&ssi, 2, "y").is_err());
+        ssi.aborted(2);
+        ssi.begin(3);
+        assert!(ssi.record(3, "x", None, Some(key(1))).is_err());
+        ssi.aborted(3);
+        // Another key, and the reads of both, are free.
+        ssi.begin(4);
+        ssi.record(4, "x", Some(key(1)), Some(key(2))).unwrap();
+        assert!(ssi.precommit(4));
+        ssi.committed(4);
+        // Committed, it still counts for one that began before.
+        ssi.begin(5);
+        ssi.committed(1);
+        assert!(read(&ssi, 5, "y").is_err());
+        ssi.aborted(5);
+        assert_eq!(ssi.recorded(), 0);
+    }
+
+    #[test]
+    fn a_prepared_one_keeps_no_others_in_memory() {
+        let ssi = Ssi::default();
+        ssi.begin(1);
+        write(&ssi, 1, "t").unwrap();
+        assert!(ssi.precommit(1));
+        for tx in 2..50 {
+            ssi.begin(tx);
+            write(&ssi, tx, "u").unwrap();
+            assert!(ssi.precommit(tx));
+            ssi.committed(tx);
+        }
+        assert_eq!(ssi.recorded(), 1, "itself");
+        // It is not forgotten with them: this one reads what it wrote, and
+        // would be a pivot with a second dependency.
+        ssi.begin(60);
+        read(&ssi, 60, "t").unwrap();
+        ssi.begin(61);
+        read(&ssi, 61, "v").unwrap();
+        assert!(write(&ssi, 60, "v").is_err());
+        ssi.aborted(60);
+        ssi.aborted(61);
+        ssi.aborted(1);
+        assert_eq!(ssi.recorded(), 0);
     }
 
     #[test]

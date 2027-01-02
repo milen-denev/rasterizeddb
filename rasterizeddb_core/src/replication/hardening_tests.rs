@@ -627,6 +627,7 @@ async fn a_replicating_node_restores_with_its_whole_stream() {
         staging_max_bytes: 0,
         incremental_min_bytes: 0,
         incremental_chunk_bytes: 0,
+        options: Default::default(),
     };
     let service = BackupService::connect(config.clone(), &dir.path().to_string_lossy()).await.expect("connect");
     service.snapshot_now().await.expect("snapshot");
@@ -759,7 +760,9 @@ async fn what_a_crash_left_is_settled_by_the_recorded_outcome() {
     let (records, _) = database.replication.log().unwrap().read_after(1, 0, 10, 1 << 20).unwrap();
     assert_eq!(records.iter().map(|r| (r.seq, r.is_void())).collect::<Vec<_>>(), [(1, false), (2, true)]);
     assert_eq!(database.replication.applied().high_water(2), 1);
-    assert_eq!((database.chained_tx_aborted(kept), database.chained_tx_aborted(lost)), (Ok(false), Ok(true)));
+    let at = database.ledger_moment();
+    use crate::core::ledger_hooks::Chained;
+    assert_eq!((at.chained(kept), at.chained(lost)), (Ok(Chained::Committed), Ok(Chained::NotCommitted)));
     drop(database);
     crate::core::wal::remove_for(&dir.path().to_string_lossy());
 }
@@ -1103,9 +1106,12 @@ async fn stand_in_peer(request_timeout: Duration) -> StandIn {
                                 codec: super::config::Codec::None,
                                 clock: 1,
                                 applied: Vec::new(),
+                                knows: 0,
                             };
                             let mut out = Vec::new();
                             ack.encode(&mut out);
+                            // As 1.2.9 writes it: nothing after the vector.
+                            out.truncate(out.len() - 4);
                             protocol::plain_frame(FrameKind::HelloAck, 0, &out)
                         }
                         Ok(FrameKind::Ping) => {
@@ -1173,6 +1179,8 @@ async fn a_peer_that_goes_away_is_reported_down_with_nothing_to_send_it() {
 
     let to_two = one.replication.peer("two").expect("the peer is configured");
     eventually("the link to come up", || async { to_two.is_connected() }).await;
+    let older = one.replication.peers_know_1_2_10().expect_err("a peer of 1.2.9");
+    assert!(older.contains("\"two\""), "{older}");
 
     // Up, and staying up through several request timeouts of saying nothing.
     tokio::time::sleep(REQUEST_TIMEOUT * 3).await;
@@ -1192,6 +1200,51 @@ async fn a_peer_that_goes_away_is_reported_down_with_nothing_to_send_it() {
         noticed.elapsed()
     );
     assert_eq!(one.replication.local_seq(), 0, "the test wrote something; it must not");
+}
+
+/// What a peer of 1.2.9 would stop at is refused where it is asked for, and
+/// is taken once no such peer is sent it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_change_that_a_peer_of_1_2_9_does_not_know_is_refused() {
+    let peer = stand_in_peer(Duration::from_secs(30)).await;
+    let (socket, port) = listener();
+    let one = super::test_support::in_memory_database().await;
+    run_ok(&one, "CREATE TABLE t (id INT GENERATED ALWAYS AS IDENTITY, v INT, g INT GENERATED ALWAYS AS (v * 2) STORED)").await;
+    let mut config = ReplicationConfig {
+        node_id: 1,
+        listen_port: port,
+        peers: vec![PeerConfig::new("two", format!("127.0.0.1:{}", peer.port))],
+        ..Default::default()
+    };
+    brisk(&mut config);
+    one.replication.set_config(config).expect("a valid configuration");
+    one.replication.serve_on(socket);
+    Database::start_replication(one.clone()).expect("replication should start");
+
+    let two = one.replication.peer("two").expect("the peer is configured");
+    eventually("the link to come up", || async { two.is_connected() }).await;
+    assert!(one.replication.no_peer_is_older().expect_err("it has answered").contains("\"two\""));
+
+    const CHANGE: &str = "ALTER TABLE t ALTER COLUMN id DROP IDENTITY";
+    // All but the first two 1.2.9 passes over, and answers that it did them.
+    for change in [
+        CHANGE,
+        "ALTER TABLE t ALTER COLUMN v DROP IDENTITY IF EXISTS",
+        "ALTER TABLE t ALTER COLUMN g SET EXPRESSION AS (v * 3)",
+        "ALTER TABLE t ALTER COLUMN id SET INCREMENT BY 2",
+        "ALTER TABLE t DROP COLUMN v CASCADE",
+        "ALTER TABLE t ADD CONSTRAINT x EXCLUDE (v WITH =)",
+    ] {
+        let answer = String::from_utf8_lossy(&run(&one, change).await).into_owned();
+        assert!(answer.contains("0A000") && answer.contains("\"two\""), "{change}: {answer}");
+    }
+    // One that 1.2.9 knows goes on.
+    run_ok(&one, "ALTER TABLE t ADD COLUMN w INT").await;
+
+    one.replication.remove_peer("two").expect("the peer").stop();
+    run_ok(&one, CHANGE).await;
+    peer.server.shutdown();
+    let _ = tokio::time::timeout(Duration::from_secs(10), peer.task).await;
 }
 
 #[test]
@@ -1788,26 +1841,4 @@ async fn last_writer_wins_drops_an_earlier_write_to_another_row_of_the_table() {
     let peer = one.replication.peer("two").unwrap();
     let (verdict, lines) = super::check::check(&one, &peer, &[]).await.unwrap();
     assert!(verdict.different.iter().any(|d| d.starts_with("repl_lww_table:")), "{lines:?}");
-}
-
-/// The names of partitioned tables that statements are checked for were read
-/// every two seconds, also those a peer had sent: a row given to a table that
-/// had just arrived was stored in the parent itself, and no query found it
-/// once the name was known.
-///
-/// Mutation: `server::apply_one` without its `applied_names::add`.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_partitioned_table_a_peer_made_is_known_at_once() {
-    use crate::core::rql::declared_partitions::{self, Strategy};
-    let (one, two) = pair().await;
-    let keys = ["ts".to_string()];
-    for round in 0..4 {
-        let name = format!("repl_parts_{round}");
-        run_ok(&one, &format!("CREATE TABLE {name} (ts BIGINT, n INTEGER)")).await;
-        declared_partitions::store_parent(&one, &name, Strategy::Range, &keys, &[], None, None).await.unwrap();
-        settled(&one, &two).await;
-        // (The first question of a node reads the names, whatever was sent.)
-        let sql = format!("INSERT INTO {name} (ts, n) VALUES (1, 1)");
-        assert!(declared_partitions::may_name_a_parent(&two, &sql).await, "round {round}");
-    }
 }

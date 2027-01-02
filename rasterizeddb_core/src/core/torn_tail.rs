@@ -76,9 +76,18 @@
 //! its name, so a dropped, recreated, renamed, copied or restored file never
 //! inherits another file's floor. A file shrunk in place (`VACUUM`'s pointer
 //! compaction, a mirror rebuild) lowers its floor durably before and again
-//! after the shrink, through the provider's `truncate`. Each open clamps every
-//! floor to its file's length after the cut and forgets files that are gone,
-//! so a floor never outlives the run that could not lower it.
+//! after the shrink, through the provider's `truncate`. A checkpoint that
+//! sampled the length before a cut would raise the floor again after it, so
+//! the lowest cut since each sample is kept with the floors ([`Floors::sampled`])
+//! and bounds what the checkpoint stores; the file's length then is no answer,
+//! since what was appended after the cut may not be synced. Each open clamps
+//! every floor to its file's length after the cut and forgets files that are
+//! gone, so a floor never outlives the run that could not lower it; and again
+//! after the replay, which cuts files too, before the log is emptied; the files
+//! it wrote and synced take their whole length as their floor there. A crash
+//! inside that replay leaves the floors as they were: a refused file is
+//! checked once more against the lowest cut the log itself holds for it, past
+//! which every byte is in the log.
 //!
 //! # Which files
 //!
@@ -86,7 +95,7 @@
 //!
 //! | file | stride |
 //! |---|---|
-//! | `<t>_pointers.db` | `ROW_POINTER_RECORD_LEN` (37; 108 with `enable_long_row`) |
+//! | `<t>_pointers.db` | `ROW_POINTER_RECORD_LEN` (37) |
 //! | `<t>_schema_FIELDS.db` | `SCHEMA_FIELD_SIZE` (153) |
 //! | `<t>_schema_FK.db` | `FOREIGN_KEY_SIZE` (519) |
 //! | `<t>_schema_DEF.db` | `COLUMN_DEFAULT_SIZE` (387) |
@@ -276,9 +285,18 @@ pub fn classify_path(path: &Path) -> Option<FixedRecordFile> {
 pub struct SidecarWrites {
     /// Each write: the file, where (`None`: at its end), the bytes.
     files: Vec<(String, Option<u64>, Vec<u8>)>,
+    /// Not without a log ([`SidecarWrites::only_logged`]).
+    must_log: bool,
 }
 
 impl SidecarWrites {
+    /// Writes that may not land one by one: [`SidecarWrites::commit`] refuses
+    /// them (`Unsupported`), having written nothing, where there is no log to
+    /// make them one step.
+    pub fn only_logged() -> SidecarWrites {
+        SidecarWrites { must_log: true, ..SidecarWrites::default() }
+    }
+
     /// Adds `bytes`, whole records, to the end of sidecar `file`, after any
     /// added to it before.
     pub fn add(&mut self, file: String, bytes: &[u8]) {
@@ -317,7 +335,7 @@ impl SidecarWrites {
             providers.push(if *file == schema_io.get_name() {
                 schema_io.clone()
             } else {
-                schema_io.create_new(file.clone()).await
+                schema_io.try_create_new(file.clone()).await?
             });
         }
         // A `memory:` table has no log, but its definition has a copy on
@@ -325,6 +343,9 @@ impl SidecarWrites {
         // this statement's records together, as a log's transaction would.
         let definition = schema_io.hold_definition();
         let txn = providers[0].begin_txn();
+        if txn == 0 && self.must_log {
+            return Err(io::Error::new(io::ErrorKind::Unsupported, "nothing is logged here"));
+        }
         let mut logged = None;
         for (io, (_, offset, bytes)) in providers.iter().zip(&self.files) {
             let at = match offset {
@@ -357,6 +378,40 @@ impl SidecarWrites {
 /// file `schema_io` writes: `<schema file less .db>_<suffix>`.
 pub fn sidecar_name<S: crate::core::storage_providers::traits::StorageIO>(schema_io: &S, suffix: &str) -> String {
     format!("{}_{}", schema_io.get_name().replace(".db", ""), suffix)
+}
+
+/// The side file `file` of the table whose schema file is `schema_io`,
+/// opened to be read. That it could not be opened (no file handle left, a
+/// refused permission) is an error of the statement: a table without what
+/// the file declares would answer and take rows it must refuse.
+pub(crate) async fn open_sidecar<S: crate::core::storage_providers::traits::StorageIO>(schema_io: &S, file: String) -> std::io::Result<S> {
+    schema_io.try_create_new(file.clone()).await.map_err(|e| unread(&file, &e))
+}
+
+/// Reads the next record of `io` into `buffer`; false where the file ends
+/// before it does, as a cut append leaves it.
+pub(crate) async fn read_record<S: crate::core::storage_providers::traits::StorageIO>(
+    io: &S,
+    position: &mut u64,
+    buffer: &mut [u8],
+) -> std::io::Result<bool> {
+    match io.read_data_into_buffer(position, buffer).await {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(false),
+        Err(e) => Err(unread(&io.get_name(), &e)),
+    }
+}
+
+/// The error of a file of a table that is there and did not read. Of a kind
+/// of its own: `NotFound` and `InvalidData` say there is no schema.
+pub(crate) fn unread(file: &str, e: &std::io::Error) -> std::io::Error {
+    std::io::Error::other(format!("{file} could not be read: {e}"))
+}
+
+/// Whether a schema's load says there is none, or none that a build reads,
+/// rather than that its files could not be read just now.
+pub(crate) fn says_no_schema(e: &std::io::Error) -> bool {
+    matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidData)
 }
 
 /// Whether `record` is a schema sidecar record of zeros: never written by a
@@ -421,7 +476,7 @@ pub fn truncate_to_whole_records(
                 "{} ends inside a record: it is {len} bytes, its records are {stride} bytes \
                  after a {header_len}-byte header, so its last whole record ends at {to}; \
                  but its durable floor is {durable_floor} bytes, the whole records the last \
-                 checkpoint synced before dropping them from the log. Cutting it back would \
+                 checkpoint or restart synced before dropping them from the log. Cutting it back would \
                  remove a committed record that nothing else holds, so the database was not \
                  opened. The file lost bytes after they were synced: a storage fault, or \
                  something outside the database shortened it. Restore the file (or the \
@@ -517,6 +572,12 @@ impl FileIdentity {
             .unwrap_or(0);
         FileIdentity { dev, ino, born }
     }
+
+    /// Who the file is on its device, as text. Without the device, whose
+    /// number some file systems hand out anew at each mount.
+    pub(crate) fn on_its_device(&self) -> String {
+        format!("{}:{}", self.ino, self.born)
+    }
 }
 
 const FLOORS_MAGIC: &str = "rdb-floors 1";
@@ -528,6 +589,9 @@ const FLOORS_MAGIC: &str = "rdb-floors 1";
 pub struct Floors {
     /// identity -> (file name when recorded, floor)
     entries: HashMap<FileIdentity, (String, u64)>,
+    /// The files the running checkpoint has sampled, and the lowest cut of
+    /// each since (`u64::MAX`: none). Never stored; empty between checkpoints.
+    cut_since: HashMap<FileIdentity, u64>,
 }
 
 impl Floors {
@@ -559,8 +623,30 @@ impl Floors {
         self.entries.insert(id, new.clone()) != Some(new)
     }
 
+    /// A checkpoint is about to take `id`'s length as its floor: cuts from
+    /// here on bound it. Called before the length is read, under the same
+    /// lock.
+    pub fn sampled(&mut self, id: FileIdentity) {
+        self.cut_since.insert(id, u64::MAX);
+    }
+
+    /// [`Floors::set`] for a length sampled at [`Floors::sampled`], or the
+    /// lowest cut since if that is less.
+    pub fn set_sampled(&mut self, id: FileIdentity, name: &str, floor: u64) -> bool {
+        let cut = self.cut_since.remove(&id).unwrap_or(u64::MAX);
+        self.set(id, name, floor.min(cut))
+    }
+
+    /// Forgets the samples of a checkpoint that ended, or never got to record.
+    pub fn forget_samples(&mut self) {
+        self.cut_since.clear();
+    }
+
     /// Lowers `id`'s floor to `to` if it is above. Whether anything changed.
     pub fn lower(&mut self, id: FileIdentity, to: u64) -> bool {
+        if let Some(cut) = self.cut_since.get_mut(&id) {
+            *cut = (*cut).min(to);
+        }
         match self.entries.get_mut(&id) {
             Some((_, floor)) if *floor > to => {
                 *floor = to;
@@ -645,7 +731,7 @@ impl Floors {
             let name = parts.next()?.to_string();
             entries.insert(FileIdentity { dev, ino, born }, (name, floor));
         }
-        Some(Floors { entries })
+        Some(Floors { entries, ..Default::default() })
     }
 
     fn render(&self) -> String {
@@ -676,7 +762,8 @@ impl Floors {
 }
 
 /// Lowers `path`'s floor in `floors`, the floors of the log at `wal_path`,
-/// to `len` cut back to whole records, and stores them if that changed it.
+/// to `len` cut back to whole records, and stores them if that changed it. A
+/// failed store leaves the floor as it was, so the next try stores again.
 pub fn lower_floor_in(floors: &mut Floors, wal_path: &Path, path: &Path, len: u64) -> io::Result<()> {
     let meta = match std::fs::metadata(path) {
         Ok(m) => m,
@@ -684,8 +771,13 @@ pub fn lower_floor_in(floors: &mut Floors, wal_path: &Path, path: &Path, len: u6
         Err(e) => return Err(e),
     };
     let to = classify_path(path).map_or(len, |kind| kind.whole(len));
-    if floors.lower(FileIdentity::of(path, &meta), to) {
-        floors.store(&Floors::path_for(wal_path))?;
+    let id = FileIdentity::of(path, &meta);
+    let before = floors.entries.get(&id).cloned();
+    if floors.lower(id, to)
+        && let Err(e) = floors.store(&Floors::path_for(wal_path))
+    {
+        floors.entries.extend(before.map(|entry| (id, entry)));
+        return Err(e);
     }
     Ok(())
 }

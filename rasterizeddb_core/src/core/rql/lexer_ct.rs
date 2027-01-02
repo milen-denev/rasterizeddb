@@ -100,7 +100,7 @@ impl CreateTable {
                     self.type_modifiers
                         .iter()
                         .find(|m| !m.is_deleted && m.column.eq_ignore_ascii_case(&c.name))
-                        .map(|m| m.precision),
+                        .map(|m| (m.precision, m.scale)),
                 )
             })
             .map(|c| c.name.clone())
@@ -279,7 +279,14 @@ fn parse_create_table(qp: &QueryPurpose, rejection: &mut Option<String>) -> Opti
         let mut primary_key: Option<String> = None;
         // The columns a table-level `PRIMARY KEY (…)` names, of any arity.
         let mut key_columns: Vec<String> = Vec::new();
+        // And those a table-level `NOT NULL a` does.
+        let mut not_null_columns: Vec<String> = Vec::new();
         let mut generated: Vec<crate::core::rql::generated::GeneratedColumn> = Vec::new();
+        // The `EXCLUDE`s without a name, each with its `<table>_<columns>`,
+        // and the hidden columns the expressions of any are kept in.
+        let mut unnamed_exclusions: Vec<(usize, String)> = Vec::new();
+        let mut exclusion_columns: Vec<(String, String)> = Vec::new();
+        let mut exclusion_included: Vec<String> = Vec::new();
         let mut checks: Vec<crate::core::rql::check::CheckConstraint> = Vec::new();
         // Whether each check's name was written (`CONSTRAINT c CHECK …`)
         // rather than derived, for the duplicate rule below.
@@ -300,14 +307,20 @@ fn parse_create_table(qp: &QueryPurpose, rejection: &mut Option<String>) -> Opti
             // than discarded.
             if is_table_constraint(col_def) {
                 // A table-level `CHECK (…)`, which may name several columns.
-                let (_, table_check) = crate::core::rql::check::split_clause(col_def);
+                let (beside, table_check) = crate::core::rql::check::split_clause(col_def);
                 if let Some(expression) = table_check {
+                    if let Err(reason) = crate::core::rql::check::not_deferrable(&beside) {
+                        rejection.replace(reason);
+                        return None;
+                    }
                     named_checks.push(constraint_name(col_def).is_some());
                     check_columns.push(None);
                     checks.push(crate::core::rql::check::CheckConstraint {
                         // An unnamed one is named once every check is read.
                         name: constraint_name(col_def).unwrap_or_default(),
                         expression,
+                        written: None,
+                        not_valid: false,
                         is_deleted: false,
                     });
                     continue;
@@ -338,6 +351,40 @@ fn parse_create_table(qp: &QueryPurpose, rejection: &mut Option<String>) -> Opti
                         }
                     }
                 }
+                match crate::core::rql::unique_key::not_null_clause(col_def) {
+                    Ok(Some(column)) => {
+                        if let Ok((Some(given), _)) = crate::core::rql::unique_key::split_constraint_name(col_def) {
+                            type_modifiers.extend(crate::core::rql::not_null_names::record(&column, &given));
+                        }
+                        not_null_columns.push(column);
+                        continue;
+                    }
+                    Ok(None) => {}
+                    Err(reason) => {
+                        rejection.replace(reason);
+                        return None;
+                    }
+                }
+                match crate::core::rql::exclusion::parse(col_def, &table_name) {
+                    Ok(Some(read)) => {
+                        if !read.named {
+                            unnamed_exclusions.push((unique_keys.len(), read.stem));
+                        }
+                        unique_keys.push(read.key);
+                        exclusion_included.extend(read.included);
+                        for expression in read.expressions {
+                            if !exclusion_columns.contains(&expression) {
+                                exclusion_columns.push(expression);
+                            }
+                        }
+                        continue;
+                    }
+                    Ok(None) => {}
+                    Err(reason) => {
+                        rejection.replace(reason);
+                        return None;
+                    }
+                }
                 // Table-level `UNIQUE (...)` / `PRIMARY KEY (...)`, of any
                 // arity. A composite constrains the tuple, so it goes to the
                 // sidecar rather than onto the columns individually — flagging
@@ -351,6 +398,13 @@ fn parse_create_table(qp: &QueryPurpose, rejection: &mut Option<String>) -> Opti
                             key_columns.extend(key.columns.iter().cloned());
                         }
                         unique_keys.push(key);
+                    }
+                    // Read as nothing there is, it would be dropped in silence.
+                    Ok(None) if foreign_key_clause(col_def).is_none() => {
+                        let rest = crate::core::rql::unique_key::split_constraint_name(col_def).map_or(col_def, |(_, rest)| rest);
+                        let word = rest.split_whitespace().next().unwrap_or(")");
+                        rejection.replace(format!("syntax error at or near \"{word}\""));
+                        return None;
                     }
                     Ok(None) => {}
                     Err(reason) => {
@@ -392,6 +446,9 @@ fn parse_create_table(qp: &QueryPurpose, rejection: &mut Option<String>) -> Opti
                     }
                 };
             let col_def = col_def_owned.as_str();
+            // (Either clause written after it is left in.)
+            let identity_again = identity.is_some() && crate::core::rql::sequence::split_identity_clause(col_def).is_ok_and(|(_, again)| again.is_some());
+            let generated_too = identity.is_some() && (generated_expression.is_some() || crate::core::rql::generated::split_clause(col_def).1.is_some());
 
             // The DEFAULT clause is taken out before the type and constraints
             // are read, so its expression cannot be mistaken for either.
@@ -421,8 +478,20 @@ fn parse_create_table(qp: &QueryPurpose, rejection: &mut Option<String>) -> Opti
             }
 
             // A time column's 100 ns digit (`__t7_`) is declared, by the
-            // SQL Server front end.
-            if crate::core::rql::nullable::is_hidden(&name) && !crate::core::rql::nullable::is_tick_digit(&name) {
+            // SQL Server front end; and a row's version, by a statement's own
+            // copy of whole rows (`cte::whole_rows_with_hidden`).
+            let copied = name == crate::core::rql::row_version::COLUMN
+                && table_name.starts_with(crate::core::rql::cte::TEMP_TABLE_PREFIX)
+                // And a search column's companions, by a derived table whose
+                // rows are searched (`search::sql::carrying`), whatever its
+                // alias: `tmp_d` makes a name that begins as a session's do.
+                || crate::core::search::is_companion(&name)
+                    && table_name.starts_with(crate::core::rql::cte::TEMP_TABLE_PREFIX)
+                    && crate::core::rql::temp_views::shown_name(&table_name).is_none()
+                // And a function's oid, by a statement's catalogue relation.
+                || name.starts_with(crate::core::rql::catalog_model::OID_BESIDE)
+                    && table_name.starts_with(crate::core::rql::catalog_views::TEMP_PREFIX);
+            if crate::core::rql::nullable::is_hidden(&name) && !crate::core::rql::nullable::is_tick_digit(&name) && !copied {
                 rejection.replace(format!(
                     "column names beginning with __null_ are reserved: '{}'",
                     name
@@ -447,18 +516,53 @@ fn parse_create_table(qp: &QueryPurpose, rejection: &mut Option<String>) -> Opti
             let serial = crate::core::rql::sequence::serial_type(&type_phrase);
             let constraints =
                 parse_constraints(&tokens[1 + tokens_used..], serial.is_some() || identity.is_some());
-            // `b INT UNIQUE NULLS NOT DISTINCT`: the flag above is a plain
-            // UNIQUE, under which two NULLs never conflict.
-            if tokens[1 + tokens_used..]
-                .windows(3)
-                .any(|w| w.iter().map(|t| t.to_ascii_uppercase()).eq(["NULLS", "NOT", "DISTINCT"]))
-            {
-                rejection.replace(format!(
-                    "UNIQUE NULLS NOT DISTINCT is not supported: NULLs are always distinct here, so two rows \
-                     with a NULL in column {} never conflict",
-                    name
-                ));
+            // `NULL` beside what makes the column NOT NULL. (Not that of a
+            // `DEFAULT`, taken out above, or of `ON DELETE SET NULL`.)
+            let written = &tokens[1 + tokens_used..];
+            let says_null = |i: usize| {
+                let after = i.checked_sub(1).map(|before| written[before].to_ascii_uppercase());
+                written[i].eq_ignore_ascii_case("NULL") && matches!(after.as_deref(), None | Some("NULL" | "KEY" | "UNIQUE"))
+            };
+            if !constraints.nullable && (0..written.len()).any(says_null) {
+                rejection.replace(format!("conflicting NULL/NOT NULL declarations for column \"{name}\" of table \"{table_name}\""));
                 return None;
+            }
+            // `b INT UNIQUE NULLS NOT DISTINCT`: the flag on a column is a
+            // plain UNIQUE, so this one is a key of the table over the one
+            // column, under the name written or the one it would have had.
+            let nulls_equal = constraints.unique
+                && !constraints.primary_key
+                && crate::core::rql::unique_key::nulls_clause(&tokens[1 + tokens_used..].join(" "))
+                    == Some(crate::core::rql::unique_key::NullsAre::Equal);
+            // Nor has the flag a place for `DEFERRABLE`.
+            let deferral = match crate::core::rql::unique_key::inline_deferral(&tokens[1 + tokens_used..]) {
+                Ok(deferral) => deferral,
+                Err(reason) => {
+                    rejection.replace(reason);
+                    return None;
+                }
+            };
+            let primary = constraints.primary_key;
+            let word = if primary { "PRIMARY" } else { "UNIQUE" };
+            let written = tokens[1 + tokens_used..]
+                .windows(3)
+                .find(|w| w[0].eq_ignore_ascii_case("CONSTRAINT") && w[2].eq_ignore_ascii_case(word))
+                .map(|w| crate::core::rql::unique_key::stored_name(&crate::core::sql_scan::bare_name(w[1])));
+            // Nor for a name of its own.
+            let of_the_table = nulls_equal || deferral.deferrable() || written.is_some();
+            if of_the_table {
+                unique_keys.push(crate::core::rql::unique_key::UniqueKey {
+                    nulls_equal,
+                    deferral,
+                    primary,
+                    ..crate::core::rql::unique_key::UniqueKey::new(
+                        written.unwrap_or_else(|| match primary {
+                            true => crate::core::rql::unique_key::pkey_name(&table_name),
+                            false => crate::core::rql::unique_key::implicit_key_name(&table_name, &name),
+                        }),
+                        vec![name.clone()],
+                    )
+                });
             }
 
             // Map SQL type to DbType (Postgres-friendly mapping; extend as needed)
@@ -475,6 +579,10 @@ fn parse_create_table(qp: &QueryPurpose, rejection: &mut Option<String>) -> Opti
                 "JSON" | "JSONB"
             );
 
+            if let Some(reason) = crate::core::rql::type_modifier::array_element_refusal(&full_type) {
+                rejection.replace(reason);
+                return None;
+            }
             // `character(n)` and `character varying(n)`: the length is
             // recorded (`type_modifier::TextTypmod`), so every write is held
             // to it and a `character(n)` value is stored, compared and keyed
@@ -482,6 +590,8 @@ fn parse_create_table(qp: &QueryPurpose, rejection: &mut Option<String>) -> Opti
             // (`column_type_span`).
             match crate::core::rql::type_modifier::parse_text_typmod(&full_type)
                 .or_else(|| crate::core::rql::type_modifier::parse_time_precision(&full_type))
+                .or_else(|| crate::core::rql::type_modifier::parse_bit_typmod(&full_type))
+                .or_else(|| crate::core::rql::type_modifier::parse_catalogue_type(&full_type).map(Ok))
                 .or_else(|| crate::core::rql::type_modifier::parse_array_element(&full_type).map(Ok))
             {
                 Some(Ok(typmod)) => type_modifiers.push(typmod.marker(&name)),
@@ -512,7 +622,10 @@ fn parse_create_table(qp: &QueryPurpose, rejection: &mut Option<String>) -> Opti
                 None => {}
             }
 
-            let data_type = if is_json && crate::json_shadow_tables() {
+            // (A column-only table's rows go into row groups, as do those of
+            // a table made for a file.)
+            let whole = kind.is_column_only() || crate::core::rql::cte::is_file_stage(&table_name);
+            let data_type = if is_json && !whole && crate::core::rql::json_map::shreds_new_columns() {
                 // Shredded: the column holds a reference and the sidecar says
                 // which table the document was taken apart into.
                 json_columns.push(crate::core::rql::json_map::JsonColumn {
@@ -559,7 +672,12 @@ fn parse_create_table(qp: &QueryPurpose, rejection: &mut Option<String>) -> Opti
 
             if identity.is_some() {
                 // PostgreSQL's checks, in its words.
-                let refusal = if default_expression.is_some() {
+                let of = format!("for column \"{name}\" of table \"{table_name}\"");
+                let refusal = if identity_again {
+                    Some(format!("multiple identity specifications {of}"))
+                } else if generated_too {
+                    Some(format!("both identity and generation expression specified {of}"))
+                } else if default_expression.is_some() {
                     Some(format!(
                         "both default and identity specified for column \"{name}\" of table \"{table_name}\""
                     ))
@@ -590,19 +708,22 @@ fn parse_create_table(qp: &QueryPurpose, rejection: &mut Option<String>) -> Opti
                 defaults.push(crate::core::rql::column_default::ColumnDefault {
                     column: name.clone(),
                     expression,
+                    written: None,
                     is_deleted: false,
                     identity,
                 });
             } else if let Some(expression) = default_expression {
+                // `DEFAULT 'today'` is the day the table is made, as in
+                // PostgreSQL.
+                let expression = crate::core::date_input::freeze_words(&expression, Some(&data_type), &|_| None)
+                    .filter(|e| e.len() <= crate::core::rql::column_default::MAX_EXPRESSION_LEN)
+                    .unwrap_or(expression);
+                let expression = crate::core::rql::reg_columns::default_of(
+                    expression,
+                    crate::core::rql::type_modifier::text_typmod_of(&name, &type_modifiers),
+                );
                 if let Err(reason) =
-                    crate::core::rql::column_default::validate(
-                        &expression,
-                        &data_type,
-                        data_type == DbType::DECIMAL
-                            && !type_modifiers
-                                .iter()
-                                .any(|m| !m.is_deleted && m.column.eq_ignore_ascii_case(&name)),
-                    )
+                    crate::core::rql::column_default::validate_as_read(&expression, &data_type)
                 {
                     rejection.replace(reason);
                     return None;
@@ -610,6 +731,7 @@ fn parse_create_table(qp: &QueryPurpose, rejection: &mut Option<String>) -> Opti
                 defaults.push(crate::core::rql::column_default::ColumnDefault {
                     column: name.clone(),
                     expression,
+                    written: None,
                     is_deleted: false,
                     identity: None,
                 });
@@ -623,6 +745,7 @@ fn parse_create_table(qp: &QueryPurpose, rejection: &mut Option<String>) -> Opti
                         "nextval('{}')",
                         crate::core::rql::sequence::sequence_name(&table_name, &name)
                     ),
+                    written: None,
                     is_deleted: false,
                     identity: None,
                 });
@@ -644,6 +767,8 @@ fn parse_create_table(qp: &QueryPurpose, rejection: &mut Option<String>) -> Opti
                     // An unnamed one is named once every check is read.
                     name: check_name.unwrap_or_default(),
                     expression,
+                    written: None,
+                    not_valid: false,
                     is_deleted: false,
                 });
             }
@@ -659,6 +784,7 @@ fn parse_create_table(qp: &QueryPurpose, rejection: &mut Option<String>) -> Opti
                 generated.push(crate::core::rql::generated::GeneratedColumn {
                     column: name.clone(),
                     expression,
+                    written: None,
                     is_deleted: false,
                 });
             }
@@ -666,7 +792,10 @@ fn parse_create_table(qp: &QueryPurpose, rejection: &mut Option<String>) -> Opti
             if constraints.nullable {
                 nullable_columns.push(name.clone());
             }
-            if constraints.unique {
+            if let Some((_, given)) = crate::core::rql::not_null_names::written(&tokens[1 + tokens_used..]) {
+                type_modifiers.extend(crate::core::rql::not_null_names::record(&name, &given));
+            }
+            if constraints.unique && !of_the_table {
                 unique_columns.push(name.clone());
             }
             if constraints.primary_key && primary_key.is_none() {
@@ -721,6 +850,15 @@ fn parse_create_table(qp: &QueryPurpose, rejection: &mut Option<String>) -> Opti
         // b)` left both nullable, and `INSERT … VALUES (NULL, 1)` was stored.
         // Nullability is the companion column, so a key column gets none.
         nullable_columns.retain(|c| !key_columns.iter().any(|k| k == c));
+        if let Some(refusal) = crate::core::rql::not_null_names::given_twice(&table_name, &type_modifiers, &checks, &unique_keys) {
+            rejection.replace(refusal);
+            return None;
+        }
+        if let Some(unknown) = not_null_columns.iter().find(|c| !columns.iter().any(|have| have.name.eq_ignore_ascii_case(c))) {
+            rejection.replace(format!("column \"{unknown}\" of relation \"{table_name}\" does not exist"));
+            return None;
+        }
+        nullable_columns.retain(|c| !not_null_columns.iter().any(|k| k.eq_ignore_ascii_case(c)));
 
         // An unnamed foreign key is `<table>_<column>_fkey`, numbered past
         // every other constraint name the statement declares, as
@@ -758,6 +896,48 @@ fn parse_create_table(qp: &QueryPurpose, rejection: &mut Option<String>) -> Opti
                     }
                 }
             }
+        }
+
+        let declared = |c: &str| columns.iter().any(|have| have.name.eq_ignore_ascii_case(c));
+        if let Some(reason) = crate::core::rql::exclusion::included_missing(&exclusion_included, declared) {
+            rejection.replace(reason);
+            return None;
+        }
+
+        // An unnamed exclusion constraint is `<table>_<columns>_excl`,
+        // numbered past the others, as PostgreSQL's `ChooseIndexName` has it.
+        for (at, stem) in unnamed_exclusions {
+            let taken = |name: &str| {
+                unique_keys.iter().enumerate().any(|(i, k)| i < at && k.name.eq_ignore_ascii_case(name))
+                    || checks.iter().any(|c| c.name.eq_ignore_ascii_case(name))
+            };
+            match crate::core::rql::unique_key::choose_name(&stem, crate::core::rql::exclusion::LABEL, taken) {
+                Ok(name) => unique_keys[at].name = name,
+                Err(reason) => {
+                    rejection.replace(reason);
+                    return None;
+                }
+            }
+        }
+        // The expressions of the exclusion constraints, each in a hidden
+        // column whose type is read once the table's columns are known
+        // (`exclusion::settle`).
+        for (column, expression) in exclusion_columns {
+            if expression.len() > crate::core::rql::generated::MAX_EXPRESSION_LEN {
+                rejection.replace(format!(
+                    "a generation expression may be at most {} characters",
+                    crate::core::rql::generated::MAX_EXPRESSION_LEN
+                ));
+                return None;
+            }
+            nullable_columns.push(column.clone());
+            columns.push(CreateColumnData { name: column.clone(), data_type: DbType::STRING });
+            generated.push(crate::core::rql::generated::GeneratedColumn {
+                column,
+                expression,
+                written: None,
+                is_deleted: false,
+            });
         }
 
         // Companion columns come after every declared column, so the user's
@@ -884,10 +1064,10 @@ fn top_level_pieces(sql: &str) -> (Vec<TopLevel>, bool) {
 }
 
 /// `sql` with `USING <method>` after its column list, when it is a plain
-/// `CREATE TABLE name (…)` that names no access method: the session's
-/// `default_table_access_method`. `None` leaves it as written (another
-/// statement, `CREATE TABLE … AS`, one that names a method or takes
-/// options after its column list).
+/// `CREATE TABLE name (…)` or a `CREATE TABLE … AS` that names no access
+/// method: the session's `default_table_access_method`. `None` leaves it as
+/// written (another statement, one that names a method or takes options
+/// after its column list).
 pub(crate) fn with_access_method(sql: &str, method: &str) -> Option<String> {
     let body = sql.trim().trim_end_matches(';').trim_end();
     let mut words = body.split_ascii_whitespace();
@@ -896,7 +1076,15 @@ pub(crate) fn with_access_method(sql: &str, method: &str) -> Option<String> {
     }
     let next = words.next()?;
     let table = if next.eq_ignore_ascii_case("unlogged") { words.next()? } else { next };
-    if !table.eq_ignore_ascii_case("table") || !body.ends_with(')') {
+    if !table.eq_ignore_ascii_case("table") {
+        return None;
+    }
+    let plain_name = method.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    if plain_name && let Some(made) = crate::core::rql::ctas::parse(body) {
+        let own = made.storage.get(..5).is_some_and(|w| w.eq_ignore_ascii_case("USING"));
+        return (!own).then(|| format!("{} USING {method}{}", &body[..made.storage_at], &body[made.storage_at..]));
+    }
+    if !body.ends_with(')') {
         return None;
     }
     let (pieces, balanced) = top_level_spans(body);
@@ -911,7 +1099,7 @@ pub(crate) fn with_access_method(sql: &str, method: &str) -> Option<String> {
     if pieces.iter().any(|(p, _)| matches!(p, TopLevel::Word(w) if w == "USING" || w == "AS")) {
         return None;
     }
-    if !method.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+    if !plain_name {
         return None;
     }
     Some(format!("{body} USING {method}"))
@@ -1049,9 +1237,7 @@ fn top_level_spans(sql: &str) -> (Vec<(TopLevel, std::ops::Range<usize>)>, bool)
                 out.push((TopLevel::Str, at..i));
             }
         } else if c == b'-' && bytes.get(i + 1) == Some(&b'-') {
-            while i < bytes.len() && bytes[i] != b'\n' {
-                i += 1;
-            }
+            i = crate::core::sql_scan::line_comment_end(bytes, i);
         } else if c == b'/' && bytes.get(i + 1) == Some(&b'*') {
             // Nested, as PostgreSQL's are: `/* /* */ ( */` is all comment.
             let mut nest = 1usize;
@@ -1615,6 +1801,7 @@ fn is_table_constraint(def: &str) -> bool {
         "CHECK",
         "CONSTRAINT",
         "EXCLUDE",
+        "NOT NULL",
     ]
     .iter()
     .any(|kw| {

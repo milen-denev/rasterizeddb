@@ -1,52 +1,85 @@
-//! The owner, the grants and the `SECURITY DEFINER` mark of each overload of
-//! a function or a procedure (`functions::Routine`: a name and a number of
-//! arguments).
+//! The rights on one function of several with its name. The owner, the grants
+//! and the marks of a function are rows of the ACL under its name
+//! (`@function:f`), of every function of the name. Where a statement gives
+//! one of several rights of its own, each has its rows from then on, under
+//! its name and its types ([`key`]), told by the mark [`SIGNED`].
 //!
-//! Releases before 1.2.10 keep them by the name alone, `@function:f`, and so
-//! does this one while every overload has the same ones: a database with no
-//! function of that kind reads as it always did. Where they differ, each
-//! overload has its own rows beside those, `@function/2:f` for the one of two
-//! arguments, with an [`OVERLOAD`] marker, and the rows of the name are for
-//! the earlier releases, which read no others: every grant, as such a release
-//! would have written them, but an owner or a `SECURITY DEFINER` mark only
-//! where all the overloads share it ([`summed`]).
+//! What is under the name stays, for a release that knows no other, and for
+//! who asks by the name alone: it allows what each of them allows
+//! ([`settle`]). What such a release writes, it writes to the name. The rows
+//! a function has of its own count only while the name's are what [`common`]
+//! makes of them, so such a write is for every function of the name, as it
+//! was meant. One that leaves the name's as they are (a REVOKE of what one of
+//! them alone has) is not told from none.
 //!
-//! What an earlier release writes, it writes to the name. The overloads' own
-//! rows count only while the name's are the sum of them, so such a write is
-//! for every overload, as it was meant. One that leaves the sum as it is (a
-//! REVOKE that another overload had) is not told from none: RELEASES.md says
-//! to repeat it.
+//! 1.2.10 tells the functions of a name apart by the number of their
+//! arguments: `@function/2:f` for the one of two, with the mark [`OVERLOAD`].
+//! They count while the name's rows are the sum of them ([`summed`]), and
+//! are written anew by their types by the next statement that changes a right
+//! of the name ([`apart`]).
 
+use super::functions::{self, Routine, RoutineKind};
+use super::overloads;
+use super::privileges::{self, AclRow, DEFINER, NOEXECUTE};
+use crate::core::database::Database;
+use crate::core::mvcc::transaction::TxId;
+use rclite::Arc;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
-use rclite::Arc;
-
-use super::functions::Routine;
-use super::privileges::{self, AclRow, DEFINER};
-use crate::core::database::Database;
-use crate::core::mvcc::TxId;
-
-/// The marker row of an overload that has rows of its own: one may hold no
-/// other.
+/// The mark that a function has rows of its own; held by no role.
+pub(crate) const SIGNED: &str = "SIGNED";
+/// The same of 1.2.10's rows, which are told by a number of arguments.
 const OVERLOAD: &str = "OVERLOAD";
-/// Who holds a marker: no role.
+/// Who holds a mark: no role.
 const NOBODY: &str = "-";
 
-/// The rows of each overload, by its number of arguments, under the key of
-/// the name.
-pub type Overloads = BTreeMap<usize, Vec<AclRow>>;
-
-/// The key of every overload of `name`, a `function` or a `procedure`.
-pub fn name_key(kind: &str, name: &str) -> String {
-    format!("@{kind}:{name}")
+/// The key of every function of a name: a `function`'s or a `procedure`'s.
+pub(crate) fn name_key(noun: &str, name: &str) -> String {
+    format!("@{noun}:{name}")
 }
 
-fn overload_key(kind: &str, name: &str, args: usize) -> String {
-    format!("@{kind}/{args}:{name}")
+/// What the rights of a function of these types are kept under, where it has
+/// its own: `@function:f(integer,text)`.
+pub(crate) fn signed(noun: &str, name: &str, types: &[String]) -> String {
+    format!("@{noun}:{name}({})", types.join(","))
 }
 
-/// What `relation` is the key of, if an overload's: its kind, its number of
-/// arguments and its name.
+/// What the rights on `routine` are asked for by ([`kept_under`]).
+pub(crate) fn key(routine: &Routine) -> String {
+    // (The types of a polymorphic one are the call's by now: those it was
+    // declared with are in the name it is called by.)
+    if let Some((name, types)) = overloads::signature_of(&routine.called) {
+        let given: Vec<String> = types.into_iter().enumerate().filter(|(n, _)| !routine.is_out(*n)).map(|(_, ty)| ty).collect();
+        return signed(routine.kind.noun(), &name, &given);
+    }
+    signed(routine.kind.noun(), &routine.name, &routine.input_types())
+}
+
+/// [`key`] of the routine a statement writes as `f(int, b text)`, or its name
+/// alone.
+pub(crate) fn key_of(noun: &str, written: &str) -> String {
+    let name = |text: &str| privileges::name_of(text.trim());
+    let Some(open) = written.find('(') else { return format!("@{noun}:{}", name(written)) };
+    let kind = (noun == "procedure").then_some(RoutineKind::Procedure);
+    let types = crate::core::sql_scan::matching_close(written, open).and_then(|close| functions::signature_types(kind, &written[open + 1..close]).ok());
+    match types {
+        Some(types) => signed(noun, &name(&written[..open]), &types),
+        None => format!("@{noun}:{}", name(&written[..open])),
+    }
+}
+
+fn is_routine(key: &str) -> bool {
+    key.starts_with("@function:") || key.starts_with("@procedure:")
+}
+
+/// The name in a key, `@function:f` of `@function:f(integer)`.
+fn of_the_name(key: &str) -> &str {
+    if key.ends_with(')') { key.find('(').map_or(key, |open| &key[..open]) } else { key }
+}
+
+/// What 1.2.10's key `relation` is of: its kind, its number of arguments and
+/// its name.
 fn overload_of(relation: &str) -> Option<(&'static str, usize, &str)> {
     let (head, name) = relation.strip_prefix('@')?.split_once(':')?;
     let (kind, args) = head.split_once('/')?;
@@ -54,13 +87,30 @@ fn overload_of(relation: &str) -> Option<(&'static str, usize, &str)> {
     Some((kind, args.parse().ok()?, name))
 }
 
+fn overload_key(noun: &str, name: &str, args: usize) -> String {
+    format!("@{noun}/{args}:{name}")
+}
+
+/// The key of the name, where `relation` is the key of one function of it.
+fn name_of_own(relation: &str) -> Option<Cow<'_, str>> {
+    if let Some((noun, _, name)) = overload_of(relation) {
+        return Some(Cow::Owned(name_key(noun, name)));
+    }
+    let of_name = of_the_name(relation);
+    (is_routine(relation) && of_name != relation).then_some(Cow::Borrowed(of_name))
+}
+
+fn is_mark(row: &AclRow) -> bool {
+    row.privilege == SIGNED || row.privilege == OVERLOAD
+}
+
 /// What rows allow, whoever granted it.
 fn rights(rows: &[AclRow]) -> BTreeSet<(&str, &str, bool)> {
     rows.iter().map(|r| (r.grantee.as_str(), r.privilege.as_str(), r.grantable)).collect()
 }
 
-/// The rows of the name of overloads that have `sets`.
-fn summed(sets: &Overloads) -> Vec<AclRow> {
+/// What 1.2.10 keeps under the name of functions that have `sets`.
+fn summed(sets: &BTreeMap<String, Vec<AclRow>>) -> Vec<AclRow> {
     let mut out: Vec<AclRow> = Vec::new();
     for row in sets.values().flatten() {
         let same = |r: &AclRow| r.grantee == row.grantee && r.privilege == row.privilege;
@@ -75,108 +125,276 @@ fn summed(sets: &Overloads) -> Vec<AclRow> {
     out
 }
 
-/// The overloads of `name` that have rows of their own, and those; none when
-/// the name's rows are not the sum of them.
-fn told_apart(rows: &[AclRow], kind: &str, name: &str) -> Overloads {
-    let key = name_key(kind, name);
-    let (mut sets, mut marked) = (Overloads::new(), BTreeSet::new());
-    for row in rows {
-        let Some((_, args, _)) = overload_of(&row.relation).filter(|(k, _, n)| *k == kind && *n == name) else { continue };
-        if row.privilege == OVERLOAD {
-            marked.insert(args);
-            sets.entry(args).or_default();
-        } else {
-            sets.entry(args).or_default().push(AclRow { relation: key.clone(), ..row.clone() });
+/// What is kept under the name of functions that have `sets`: what each of
+/// them allows.
+fn common(sets: &BTreeMap<String, Vec<AclRow>>) -> Vec<AclRow> {
+    let mut out: Vec<AclRow> = Vec::new();
+    for row in sets.values().flatten() {
+        let same = |r: &AclRow| r.grantee == row.grantee && r.privilege == row.privilege;
+        if out.iter().any(same) {
+            continue;
+        }
+        // (PUBLIC executes one that no mark forbids it.)
+        let allows = |set: &Vec<AclRow>| set.iter().any(same) || (row.privilege == "EXECUTE" && !set.iter().any(|r| r.privilege == NOEXECUTE));
+        if row.privilege == NOEXECUTE || sets.values().all(allows) {
+            let grantable = sets.values().all(|set| set.iter().any(|r| same(r) && r.grantable));
+            out.push(AclRow { grantable, ..row.clone() });
         }
     }
-    sets.retain(|args, _| marked.contains(args));
-    let of_the_name: Vec<AclRow> = rows.iter().filter(|r| r.relation == key).cloned().collect();
-    if rights(&summed(&sets)) != rights(&of_the_name) {
-        sets.clear();
-    }
-    sets
+    out
 }
 
-/// The key that `rows` keep the rights of the overload of `name` with `args`
-/// arguments under: what `privileges::may_execute`, `owns`, `owner_of` and
-/// `is_definer` are asked with.
-pub fn key_of(rows: &[AclRow], kind: &str, name: &str, args: usize) -> String {
-    let own = overload_key(kind, name, args);
+/// The rows each function of the name `of_name` is has of its own, by the key
+/// they are under; none where the name's are not what those make them.
+fn told_apart(rows: &[AclRow], of_name: &str) -> BTreeMap<String, Vec<AclRow>> {
+    let of_the_mark = |mark: &str| {
+        let marked = rows.iter().filter(|r| r.privilege == mark && name_of_own(&r.relation).is_some_and(|name| name == of_name));
+        let mut sets: BTreeMap<String, Vec<AclRow>> = marked.map(|r| (r.relation.clone(), Vec::new())).collect();
+        for row in rows.iter().filter(|r| !is_mark(r)) {
+            if let Some(set) = sets.get_mut(&row.relation) {
+                set.push(row.clone());
+            }
+        }
+        sets
+    };
+    if !rows.iter().any(|r| is_mark(r)) {
+        return BTreeMap::new();
+    }
+    let named: Vec<AclRow> = rows.iter().filter(|r| r.relation == of_name).cloned().collect();
+    // (1.2.10's first: it has written since where they still count.)
+    let counted = of_the_mark(OVERLOAD);
+    if !counted.is_empty() && rights(&summed(&counted)) == rights(&named) {
+        return counted;
+    }
+    let by_types = of_the_mark(SIGNED);
+    if !by_types.is_empty() && rights(&common(&by_types)) == rights(&named) {
+        return by_types;
+    }
+    BTreeMap::new()
+}
+
+/// The key the rows are under that the function `own` is the key of has for
+/// itself; `None` where its rights are those of its name.
+fn own_rows(rows: &[AclRow], own: &str) -> Option<String> {
     // (Few are told apart, and this is asked at each call.)
-    if rows.iter().any(|r| r.privilege == OVERLOAD && r.relation == own) && told_apart(rows, kind, name).contains_key(&args) {
-        own
-    } else {
-        name_key(kind, name)
+    let of_name = of_the_name(own);
+    if of_name == own || !rows.iter().any(|r| is_mark(r) && name_of_own(&r.relation).is_some_and(|name| name == of_name)) {
+        return None;
+    }
+    let sets = told_apart(rows, of_name);
+    if sets.contains_key(own) {
+        return Some(own.to_string());
+    }
+    let (noun, name) = of_name.split_once(':')?;
+    let types = own.get(of_name.len() + 1..own.len() - 1)?;
+    let args = if types.is_empty() { 0 } else { crate::core::sql_scan::split_top_level(types, b',').len() };
+    let counted = overload_key(&noun[1..], name, args);
+    sets.contains_key(&counted).then_some(counted)
+}
+
+/// What the rows on `key` are under: a function's own where it has some, else
+/// those of its name.
+pub(crate) fn kept_under<'k>(rows: &[AclRow], key: &'k str) -> Cow<'k, str> {
+    if !is_routine(key) {
+        return Cow::Borrowed(key);
+    }
+    // One a call was written with (`overloads`).
+    if let Some((noun, called)) = key.split_once(':')
+        && let Some((name, types)) = overloads::signature_of(called)
+    {
+        return Cow::Owned(own_rows(rows, &signed(&noun[1..], &name, &types)).unwrap_or_else(|| format!("{noun}:{name}")));
+    }
+    match own_rows(rows, key) {
+        Some(own) if own == key => Cow::Borrowed(key),
+        Some(own) => Cow::Owned(own),
+        None => Cow::Borrowed(of_the_name(key)),
     }
 }
 
-/// [`key_of`] of `routine`.
-pub fn key_for(rows: &[AclRow], routine: &Routine) -> String {
-    key_of(rows, routine.kind.noun(), &routine.name, routine.arg_types.len())
+/// [`kept_under`] of `routine`.
+pub(crate) fn key_for(rows: &[AclRow], routine: &Routine) -> String {
+    kept_under(rows, &key(routine)).into_owned()
 }
 
-/// The keys of every overload of `name` that `rows` know of.
-pub fn keys_of(rows: &[AclRow], kind: &str, name: &str) -> Vec<String> {
-    let apart = told_apart(rows, kind, name);
-    if apart.is_empty() { vec![name_key(kind, name)] } else { apart.into_keys().map(|args| overload_key(kind, name, args)).collect() }
+/// What the rows of every function `name` are under.
+pub(crate) fn keys_of(rows: &[AclRow], noun: &str, name: &str) -> Vec<String> {
+    let of_name = name_key(noun, name);
+    let own: Vec<String> = told_apart(rows, &of_name).into_keys().collect();
+    if own.is_empty() { vec![of_name] } else { own }
 }
 
-/// The rows of each overload of `name`: `there` are those there are.
-pub fn overloads(rows: &[AclRow], kind: &str, name: &str, there: &[usize]) -> Overloads {
-    let key = name_key(kind, name);
-    let mut apart = told_apart(rows, kind, name);
-    there
-        .iter()
-        .map(|args| {
-            let own = apart.remove(args);
-            (*args, own.unwrap_or_else(|| rows.iter().filter(|r| r.relation == key).cloned().collect()))
+/// Whether a function of the name `key` is, with rows of its own, is
+/// `SECURITY DEFINER`.
+pub(crate) fn one_is_definer(rows: &[AclRow], key: &str) -> bool {
+    is_routine(key) && of_the_name(key) == key && told_apart(rows, key).values().flatten().any(|r| r.privilege == DEFINER)
+}
+
+/// The name to list the rows on `key` under; `None` for those of a name whose
+/// functions have their own, and for some that do not count.
+pub(crate) fn listed<'k>(rows: &[AclRow], key: &'k str) -> Option<&'k str> {
+    let shown = match name_of_own(key) {
+        Some(of_name) => told_apart(rows, &of_name).contains_key(key),
+        None => told_apart(rows, key).is_empty(),
+    };
+    shown.then(|| of_the_name(key).split_once(':').map(|(_, name)| name)).flatten()
+}
+
+/// The kind and the name of each routine whose functions are told apart.
+pub(crate) fn names_told_apart(rows: &[AclRow]) -> Vec<(&'static str, String)> {
+    let names: BTreeSet<Cow<'_, str>> = rows.iter().filter(|r| is_mark(r)).filter_map(|r| name_of_own(&r.relation)).collect();
+    names
+        .into_iter()
+        .filter(|of_name| !told_apart(rows, of_name).is_empty())
+        .filter_map(|of_name| {
+            let (noun, name) = of_name.split_once(':')?;
+            Some((if noun == "@procedure" { "procedure" } else { "function" }, name.to_string()))
         })
         .collect()
 }
 
-/// The rows the catalogue keeps for `sets`: each overload's own as well when
-/// they differ, or when `apart`.
-fn laid_out(kind: &str, name: &str, sets: &Overloads, apart: bool) -> Vec<AclRow> {
-    let Some(first) = sets.values().next() else { return Vec::new() };
-    if !apart && sets.values().all(|set| rights(set) == rights(first)) {
-        return first.clone();
+/// `rows` for a list by name: what a function has of its own, which counts,
+/// under the key of its name.
+pub(crate) fn by_name(rows: &[AclRow]) -> Cow<'_, [AclRow]> {
+    if !rows.iter().any(|r| name_of_own(&r.relation).is_some()) {
+        return Cow::Borrowed(rows);
     }
-    let mut out = Vec::new();
-    for (args, set) in sets {
-        let relation = overload_key(kind, name, *args);
-        out.extend(set.iter().map(|row| AclRow { relation: relation.clone(), ..row.clone() }));
-        out.push(AclRow {
-            relation,
-            grantee: NOBODY.to_string(),
-            privilege: OVERLOAD.to_string(),
-            grantor: NOBODY.to_string(),
-            grantable: false,
-        });
+    let apart: Vec<String> = names_told_apart(rows).iter().map(|(noun, name)| name_key(noun, name)).collect();
+    let mut out: Vec<AclRow> =
+        rows.iter().filter(|r| name_of_own(&r.relation).is_none() && !apart.contains(&r.relation)).cloned().collect();
+    for of_name in apart {
+        for row in told_apart(rows, &of_name).into_values().flatten() {
+            let row = AclRow { relation: of_name.clone(), ..row };
+            if !out.contains(&row) {
+                out.push(row);
+            }
+        }
     }
-    out.extend(summed(sets));
-    out
+    Cow::Owned(out)
 }
 
-/// Makes `sets` the rows of `name`: what is there already is not written
-/// again, and what is not among them goes.
-async fn write(database: &Arc<Database>, kind: &str, name: &str, sets: &Overloads, apart: bool, tx: Option<TxId>) -> Result<(), String> {
-    let key = name_key(kind, name);
-    let mut there = privileges::load(database, tx).await?;
-    there.retain(|r| r.relation == key || overload_of(&r.relation).is_some_and(|(k, _, n)| k == kind && n == name));
-    let wanted = laid_out(kind, name, sets, apart);
-    let is = |a: &AclRow, b: &AclRow| a.relation == b.relation && a.grantee == b.grantee && a.privilege == b.privilege;
-    let gone: Vec<&AclRow> = there.iter().filter(|row| !wanted.iter().any(|w| is(w, row))).collect();
+fn under(key: &str) -> String {
+    format!("relation = {}", crate::auth::quote(key))
+}
+
+fn mark(key: &str) -> AclRow {
+    AclRow { relation: key.to_string(), grantee: NOBODY.to_string(), privilege: SIGNED.to_string(), grantor: NOBODY.to_string(), grantable: false }
+}
+
+async fn of_the_kind(database: &Arc<Database>, noun: &str, name: &str, tx: Option<TxId>) -> Result<Vec<Routine>, String> {
+    let mut found = functions::load(database, Some(name), tx).await?;
+    found.retain(|r| r.kind.noun() == noun);
+    Ok(found)
+}
+
+/// The keys of functions of the name `of_name` is that `rows` have marks of,
+/// whether what is under them counts or not.
+fn marked<'r>(rows: &'r [AclRow], of_name: &str) -> BTreeSet<&'r str> {
+    let of_it = rows.iter().filter(|r| name_of_own(&r.relation).is_some_and(|name| name == of_name));
+    of_it.map(|r| r.relation.as_str()).collect()
+}
+
+/// Gives each of `found` rows of its own by its types: those that `rows` hold
+/// it to now.
+async fn give_own(database: &Arc<Database>, rows: &[AclRow], found: &[Routine], tx: Option<TxId>) -> Result<(), String> {
+    for routine in found {
+        let own = key(routine);
+        let had = kept_under(rows, &own);
+        if had == own {
+            continue;
+        }
+        privileges::delete_where(database, &under(&own), tx).await?;
+        // (What forbids first: cut off, it is held to less, not to more.)
+        let (forbids, allows): (Vec<&AclRow>, Vec<&AclRow>) =
+            rows.iter().filter(|r| r.relation == *had && !is_mark(r)).partition(|r| r.privilege == NOEXECUTE);
+        for row in forbids.into_iter().chain(allows) {
+            privileges::put(database, &AclRow { relation: own.clone(), ..row.clone() }, tx).await?;
+        }
+        privileges::put(database, &mark(&own), tx).await?;
+    }
+    Ok(())
+}
+
+/// Gives each function `name` rows of its own, those that hold for it now;
+/// whether they have. The one of `new`, which has just been made, has none
+/// but the mark, until who made it writes them; [`settle`] is due then, and
+/// after a change of any of them. A statement that is in no block holds
+/// `privileges::naming_all` of the names from before the first of these to
+/// after the last [`settle`]: another's between the two would find rows that
+/// do not count yet.
+pub(crate) async fn apart(database: &Arc<Database>, noun: &str, name: &str, new: Option<&Routine>, tx: Option<TxId>) -> Result<bool, String> {
+    let mut found = of_the_kind(database, noun, name, tx).await?;
+    if let Some(new) = new {
+        found.retain(|r| !r.same_types(new));
+    }
+    let rows = privileges::load(database, tx).await?;
+    if found.len() + usize::from(new.is_some()) < 2 && marked(&rows, &name_key(noun, name)).is_empty() {
+        return Ok(false);
+    }
+    give_own(database, &rows, &found, tx).await?;
+    match new {
+        Some(new) => {
+            let own = key(new);
+            privileges::delete_where(database, &under(&own), tx).await?;
+            privileges::put(database, &mark(&own), tx).await?;
+        }
+        // What follows changes what counts.
+        None => settle(database, noun, name, tx).await?,
+    }
+    Ok(true)
+}
+
+/// Whether `rows` have marks of functions `name`, whether what is under them
+/// counts or not.
+pub(crate) fn are_apart(rows: &[AclRow], noun: &str, name: &str) -> bool {
+    !marked(rows, &name_key(noun, name)).is_empty()
+}
+
+/// The key of the name that `key`, a routine's, is of.
+pub(crate) fn name_of_key(key: &str) -> String {
+    name_of_own(key).unwrap_or(Cow::Borrowed(key)).into_owned()
+}
+
+/// Writes under the name what each of its functions allows, once each has
+/// rows of its own, and takes away what is kept for one that is gone.
+pub(crate) async fn settle(database: &Arc<Database>, noun: &str, name: &str, tx: Option<TxId>) -> Result<(), String> {
+    let rows = privileges::load(database, tx).await?;
+    let of_name = name_key(noun, name);
+    let marks = marked(&rows, &of_name);
+    if marks.is_empty() {
+        return Ok(());
+    }
+    let keys: Vec<String> = of_the_kind(database, noun, name, tx).await?.iter().map(key).collect();
+    let signed = |key: &String| rows.iter().any(|r| r.privilege == SIGNED && r.relation == *key);
+    if keys.is_empty() || !keys.iter().all(signed) {
+        // The name's rows are what counts, and what 1.2.10 kept beside them
+        // must not count again when they are the same once more.
+        if told_apart(&rows, &of_name).is_empty() {
+            for gone in marks.into_iter().filter(|key| overload_of(key).is_some()) {
+                privileges::delete_where(database, &under(gone), tx).await?;
+            }
+        }
+        return Ok(());
+    }
+    let own = |key: &String| rows.iter().filter(|r| r.relation == *key && !is_mark(r)).cloned().collect::<Vec<AclRow>>();
+    let sets: BTreeMap<String, Vec<AclRow>> = keys.iter().map(|key| (key.clone(), own(key))).collect();
+    let wanted: Vec<AclRow> = common(&sets).into_iter().map(|row| AclRow { relation: of_name.clone(), ..row }).collect();
+    let is = |a: &AclRow, b: &AclRow| a.grantee == b.grantee && a.privilege == b.privilege;
+    let gone = rows.iter().filter(|r| r.relation == of_name && !wanted.iter().any(|w| is(w, r)));
     // What allows goes first and what forbids goes last: cut off between two
-    // of these, the routine is held to less, not to more.
-    let (forbids, allows): (Vec<&AclRow>, Vec<&AclRow>) = gone.into_iter().partition(|row| row.privilege == privileges::NOEXECUTE);
+    // of these, the functions are held to less, not to more.
+    let (forbids, allows): (Vec<&AclRow>, Vec<&AclRow>) = gone.partition(|r| r.privilege == NOEXECUTE);
     for row in allows {
         delete(database, row, tx).await?;
     }
-    for row in wanted.iter().filter(|row| !there.contains(row)) {
+    let (first, then): (Vec<&AclRow>, Vec<&AclRow>) = wanted.iter().filter(|row| !rows.contains(row)).partition(|r| r.privilege == NOEXECUTE);
+    for row in first.into_iter().chain(then) {
         privileges::put(database, row, tx).await?;
     }
     for row in forbids {
         delete(database, row, tx).await?;
+    }
+    for gone in marks.into_iter().filter(|marked| !keys.iter().any(|key| key == marked)) {
+        privileges::delete_where(database, &under(gone), tx).await?;
     }
     Ok(())
 }
@@ -191,17 +409,99 @@ async fn delete(database: &Arc<Database>, row: &AclRow, tx: Option<TxId>) -> Res
     privileges::delete_where(database, &filter, tx).await
 }
 
-/// The numbers of arguments of the overloads of `name` that `tx` sees.
-pub async fn there(database: &Arc<Database>, kind: &str, name: &str, tx: Option<TxId>) -> Result<Vec<usize>, String> {
-    let found = super::functions::load(database, Some(name), tx).await?;
-    Ok(found.iter().filter(|r| r.kind.noun() == kind).map(|r| r.arg_types.len()).collect())
+/// [`settle`] of the name `key` is of, where it is a routine's.
+pub(crate) async fn settle_key(database: &Arc<Database>, key: &str, tx: Option<TxId>) -> Result<(), String> {
+    let of_name = name_of_own(key).unwrap_or(Cow::Borrowed(key));
+    match of_name.split_once(':') {
+        Some((noun, name)) if is_routine(&of_name) => settle(database, &noun[1..], name, tx).await,
+        _ => Ok(()),
+    }
+}
+
+/// What the rows on `routine` are under now, for some to be written there: by
+/// its types where any function of its name has its own.
+pub(crate) async fn standing(database: &Arc<Database>, routine: &Routine, tx: Option<TxId>) -> Result<String, String> {
+    let rows = privileges::load(database, tx).await?;
+    let (noun, own) = (routine.kind.noun(), key(routine));
+    let of_name = name_key(noun, &routine.name);
+    if marked(&rows, &of_name).is_empty() {
+        return Ok(of_name);
+    }
+    // One that was just made has the mark alone ([`apart`]).
+    let new = rows.iter().any(|r| r.relation == own) && rows.iter().filter(|r| r.relation == own).all(is_mark);
+    if !new {
+        apart(database, noun, &routine.name, None, tx).await?;
+    }
+    Ok(own)
+}
+
+/// Gives `to`, which `from` is renamed to, the rights it had by `rows`, where
+/// either name has functions with their own.
+pub(crate) async fn follow(database: &Arc<Database>, rows: &[AclRow], from: &Routine, to: &Routine, tx: Option<TxId>) -> Result<(), String> {
+    let (noun, of_name) = (from.kind.noun(), name_key(from.kind.noun(), &from.name));
+    let had = key_for(rows, from);
+    let apart = apart(database, noun, &to.name, Some(to), tx).await?;
+    if had == of_name && !apart {
+        return Ok(());
+    }
+    let now = if apart { key(to) } else { name_key(noun, &to.name) };
+    privileges::delete_where(database, &under(&now), tx).await?;
+    for row in rows.iter().filter(|r| r.relation == had && !is_mark(r)) {
+        privileges::put(database, &AclRow { relation: now.clone(), ..row.clone() }, tx).await?;
+    }
+    if apart {
+        privileges::put(database, &mark(&now), tx).await?;
+    }
+    without(database, rows, noun, &from.name, tx).await?;
+    settle(database, noun, &to.name, tx).await
+}
+
+/// After functions `name` went, whose rights were `rows`: those of the others
+/// stay.
+async fn without(database: &Arc<Database>, rows: &[AclRow], noun: &str, name: &str, tx: Option<TxId>) -> Result<(), String> {
+    let of_name = name_key(noun, name);
+    let left = of_the_kind(database, noun, name, tx).await?;
+    let marks = marked(rows, &of_name);
+    if left.is_empty() {
+        for own in marks {
+            privileges::delete_where(database, &under(own), tx).await?;
+        }
+        return privileges::delete_where(database, &under(&of_name), tx).await;
+    }
+    if marks.is_empty() {
+        return Ok(());
+    }
+    give_own(database, rows, &left, tx).await?;
+    settle(database, noun, name, tx).await
+}
+
+/// Takes away what is kept on `routine`, which is gone; `last` is said of the
+/// last of its kind with the name.
+pub(crate) async fn forget(database: &Arc<Database>, routine: &Routine, last: bool, tx: Option<TxId>) -> Result<(), String> {
+    let noun = routine.kind.noun();
+    if last {
+        let of_name = name_key(noun, &routine.name);
+        for own in marked(&privileges::load(database, tx).await?, &of_name) {
+            privileges::delete_where(database, &under(own), tx).await?;
+        }
+        return privileges::delete_where(database, &under(&of_name), tx).await;
+    }
+    dropped(database, noun, &routine.name, tx).await
+}
+
+/// After a function `name` was dropped: its rights go, and those of the
+/// others stay. Kept, one made later under the name had them.
+pub(crate) async fn dropped(database: &Arc<Database>, noun: &str, name: &str, tx: Option<TxId>) -> Result<(), String> {
+    let _naming = if tx.is_none() { Some(privileges::naming(database, &name_key(noun, name)).await) } else { None };
+    let rows = privileges::load(database, tx).await?;
+    without(database, &rows, noun, name, tx).await
 }
 
 /// After `routine` was written: its rights. One that is new is `maker`'s,
 /// with the default privileges `maker` gives its functions (no one's for
 /// `None`); one that was replaced keeps its own. Either is `SECURITY DEFINER`
-/// if `definer`, and else is not. Its other overloads keep theirs.
-pub async fn stored(
+/// if `definer`, and else is not. The others of its name keep theirs.
+pub(crate) async fn stored(
     database: &Arc<Database>,
     routine: &Routine,
     replaced: bool,
@@ -209,8 +509,18 @@ pub async fn stored(
     definer: Option<&str>,
     tx: Option<TxId>,
 ) -> Result<(), String> {
-    let (kind, name, args) = (routine.kind.noun(), routine.name.as_str(), routine.arg_types.len());
-    let key = name_key(kind, name);
+    let (noun, name) = (routine.kind.noun(), routine.name.as_str());
+    let _naming = if tx.is_none() { Some(privileges::naming(database, &name_key(noun, name)).await) } else { None };
+    if !replaced {
+        // What the name has is of the others, or of one that is gone.
+        let others = of_the_kind(database, noun, name, tx).await?.iter().any(|r| !r.same_types(routine));
+        if others {
+            apart(database, noun, name, Some(routine), tx).await?;
+        } else {
+            forget(database, routine, true, tx).await?;
+        }
+    }
+    let key = standing(database, routine, tx).await?;
     let row = |grantee: &str, privilege: &str, grantor: &str| AclRow {
         relation: key.clone(),
         grantee: grantee.to_string(),
@@ -218,106 +528,20 @@ pub async fn stored(
         grantor: grantor.to_string(),
         grantable: false,
     };
-    let _naming = if tx.is_none() { Some(privileges::naming(database, &key).await) } else { None };
-    let rows = privileges::load(database, tx).await?;
-    let mut sets = overloads(&rows, kind, name, &there(database, kind, name, tx).await?);
-    let mine = sets.entry(args).or_default();
-    if replaced {
-        mine.retain(|r| r.privilege != DEFINER);
-    } else {
-        // What the name has is of its other overloads, or of one that is gone.
-        mine.clear();
-        if let Some(maker) = maker {
-            mine.push(row(maker, "OWNER", maker));
-            let defaults = privileges::DefaultKind::Functions.relation(maker);
-            mine.extend(rows.iter().filter(|r| r.relation == defaults).map(|r| row(&r.grantee, &r.privilege, maker)));
+    if !replaced && let Some(maker) = maker {
+        privileges::put(database, &row(maker, "OWNER", maker), tx).await?;
+        let rows = privileges::load(database, tx).await?;
+        for given in privileges::DefaultKind::Functions.given_by(maker, &rows) {
+            privileges::put(database, &row(&given.grantee, &given.privilege, maker), tx).await?;
         }
     }
+    privileges::delete_where(database, &format!("{} AND privilege = '{DEFINER}'", under(&key)), tx).await?;
     if let Some(by) = definer {
         // Held by no role: a role's DROP or DROP OWNED would otherwise take
         // it away and change what the function does.
-        mine.push(row(NOBODY, DEFINER, by));
+        privileges::put(database, &row(NOBODY, DEFINER, by), tx).await?;
     }
-    write(database, kind, name, &sets, false, tx).await
-}
-
-/// After an overload of `name` was dropped: its rights go, and those of the
-/// others stay. Kept, a routine made later under the name had them.
-pub async fn dropped(database: &Arc<Database>, kind: &str, name: &str, tx: Option<TxId>) -> Result<(), String> {
-    let _naming = if tx.is_none() { Some(privileges::naming(database, &name_key(kind, name)).await) } else { None };
-    let rows = privileges::load(database, tx).await?;
-    let sets = overloads(&rows, kind, name, &there(database, kind, name, tx).await?);
-    write(database, kind, name, &sets, false, tx).await
-}
-
-/// Gives each overload of `name` rows of its own, for some to be changed
-/// before [`settle`]; `false` when there is one, whose are the name's. A
-/// statement that is in no block holds `privileges::naming_all` of the names
-/// from before the first of these to after the last [`settle`]: another's
-/// `settle` between the two would take the rows it is about to change away.
-pub async fn tell_apart(database: &Arc<Database>, kind: &str, name: &str, tx: Option<TxId>) -> Result<bool, String> {
-    let there = there(database, kind, name, tx).await?;
-    if there.len() < 2 {
-        return Ok(false);
-    }
-    let rows = privileges::load(database, tx).await?;
-    write(database, kind, name, &overloads(&rows, kind, name, &there), true, tx).await?;
-    Ok(true)
-}
-
-/// After the own rows of overloads of `name` were changed: the name's are
-/// their sum again. They stay as they are when an overload has no rows of its
-/// own any more ([`OVERLOAD`]): what is left is not all the name's rights.
-pub async fn settle(database: &Arc<Database>, kind: &str, name: &str, tx: Option<TxId>) -> Result<(), String> {
-    let key = name_key(kind, name);
-    let (mut sets, mut marked) = (Overloads::new(), BTreeSet::new());
-    for row in privileges::load(database, tx).await? {
-        let Some((_, args, _)) = overload_of(&row.relation).filter(|(k, _, n)| *k == kind && *n == name) else { continue };
-        let set = sets.entry(args).or_default();
-        if row.privilege == OVERLOAD {
-            marked.insert(args);
-        } else {
-            set.push(AclRow { relation: key.clone(), ..row });
-        }
-    }
-    sets.retain(|args, _| marked.contains(args));
-    if sets.is_empty() || there(database, kind, name, tx).await?.iter().any(|args| !marked.contains(args)) {
-        return Ok(());
-    }
-    write(database, kind, name, &sets, false, tx).await
-}
-
-/// The kind and the name of each routine whose overloads are told apart.
-pub fn names_told_apart(rows: &[AclRow]) -> Vec<(&'static str, String)> {
-    let mut names: Vec<(&'static str, String)> = rows
-        .iter()
-        .filter(|r| r.privilege == OVERLOAD)
-        .filter_map(|r| overload_of(&r.relation).map(|(kind, _, name)| (kind, name.to_string())))
-        .collect();
-    names.sort();
-    names.dedup();
-    names.retain(|(kind, name)| !told_apart(rows, kind, name).is_empty());
-    names
-}
-
-/// `rows` for a list by name: what an overload has of its own, which counts,
-/// under the key of its name.
-pub fn by_name(rows: &[AclRow]) -> std::borrow::Cow<'_, [AclRow]> {
-    if !rows.iter().any(|r| overload_of(&r.relation).is_some()) {
-        return std::borrow::Cow::Borrowed(rows);
-    }
-    let apart = names_told_apart(rows);
-    let keys: Vec<String> = apart.iter().map(|(kind, name)| name_key(kind, name)).collect();
-    let mut out: Vec<AclRow> =
-        rows.iter().filter(|r| overload_of(&r.relation).is_none() && !keys.contains(&r.relation)).cloned().collect();
-    for (kind, name) in apart {
-        for row in told_apart(rows, kind, &name).into_values().flatten() {
-            if !out.contains(&row) {
-                out.push(row);
-            }
-        }
-    }
-    std::borrow::Cow::Owned(out)
+    settle(database, noun, name, tx).await
 }
 
 /// What a front end that keeps its own procedures (`__rdb_routines`, which
@@ -386,6 +610,92 @@ pub(crate) fn may_change_front_ends(rows: &[AclRow], role: &str, key: &str) -> b
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn row(relation: &str, grantee: &str, privilege: &str) -> AclRow {
+        AclRow { relation: relation.into(), grantee: grantee.into(), privilege: privilege.into(), grantor: "o".into(), grantable: false }
+    }
+
+    #[test]
+    fn a_function_has_its_own_rights_or_those_of_its_name() {
+        let mut rows = vec![row("@function:f", "o", "OWNER"), row("@function:f", "public", NOEXECUTE)];
+        assert_eq!(key_of("function", "public.f(int, b varchar(3))"), "@function:f(integer,character varying)");
+        assert_eq!(kept_under(&rows, "@function:f(integer)"), "@function:f");
+        assert!(!privileges::may_execute(&rows, "u", "@function:f(integer)"));
+        rows.extend([row("@function:f(integer)", "o", "OWNER"), row("@function:f(integer)", "-", SIGNED), row("@function:f(integer)", "-", DEFINER)]);
+        rows.extend([row("@function:f(text)", "o", "OWNER"), row("@function:f(text)", "-", SIGNED), row("@function:f(text)", "public", NOEXECUTE)]);
+        assert!(privileges::may_execute(&rows, "u", "@function:f(integer)"));
+        assert!(privileges::may_execute(&rows, "u", "@function:f__rdb_of_17"));
+        assert!(!privileges::may_execute(&rows, "u", "@function:f__rdb_of_19"));
+        assert!(!privileges::may_execute(&rows, "u", "@function:f(text)"));
+        assert!(privileges::is_definer(&rows, "@function:f(integer)") && !privileges::is_definer(&rows, "@function:f(text)"));
+        assert!(privileges::is_definer(&rows, "@function:f"), "one of them is");
+        assert_eq!((listed(&rows, "@function:f"), listed(&rows, "@function:f(integer)")), (None, Some("f")));
+        assert_eq!(keys_of(&rows, "function", "f"), ["@function:f(integer)", "@function:f(text)"]);
+        assert_eq!(names_told_apart(&rows), [("function", "f".to_string())]);
+        assert_eq!(kept_under(&rows, "t(a)"), "t(a)");
+    }
+
+    #[test]
+    fn a_procedure_that_is_told_by_its_types_has_its_own_rights() {
+        let sql = "CREATE PROCEDURE p(IN a int, OUT b text) LANGUAGE sql AS 'SELECT 1'";
+        let Some(Ok(functions::RoutineStatement::Create { mut routine, .. })) = functions::parse_routine_statement(sql) else { panic!("{sql}") };
+        let own = key(&routine);
+        assert_eq!(own, "@procedure:p(integer)");
+        routine.called = "p__rdb_of_17_19".to_string();
+        assert_eq!(key(&routine), own);
+    }
+
+    /// What a release that knows the name alone writes there is for each of
+    /// its functions.
+    ///
+    /// Mutation: `told_apart` that does not compare with the name's rows.
+    #[test]
+    fn a_write_to_the_name_is_for_every_function_of_it() {
+        let own = |types: &str| format!("@function:f({types})");
+        let mut rows = vec![row("@function:f", "o", "OWNER"), row("@function:f", "public", NOEXECUTE)];
+        for types in ["integer", "text"] {
+            rows.extend([row(&own(types), "o", "OWNER"), row(&own(types), "-", SIGNED), row(&own(types), "public", NOEXECUTE)]);
+        }
+        rows.push(row("@function:f(integer)", "u", "EXECUTE"));
+        assert!(privileges::may_execute(&rows, "u", "@function:f(integer)") && !privileges::may_execute(&rows, "u", "@function:f(text)"));
+        assert_eq!(by_name(&rows).iter().filter(|r| r.relation == "@function:f").count(), 3, "each right once");
+        rows.push(row("@function:f", "w", "EXECUTE"));
+        assert_eq!(kept_under(&rows, "@function:f(integer)"), "@function:f");
+        assert!(privileges::may_execute(&rows, "w", "@function:f(text)") && !privileges::may_execute(&rows, "u", "@function:f(integer)"));
+        assert_eq!((listed(&rows, "@function:f"), listed(&rows, "@function:f(integer)")), (Some("f"), None));
+    }
+
+    /// The rows 1.2.10 left, by the number of arguments.
+    ///
+    /// Mutations: `summed` of an owner that not all have; an `own_rows` that
+    /// looks for the types alone.
+    #[test]
+    fn the_functions_1_2_10_told_apart_by_number_stay_apart() {
+        let mut rows = vec![
+            row("@function:f", "public", NOEXECUTE),
+            row("@function:f", "u", "EXECUTE"),
+            row("@function/1:f", "a", "OWNER"),
+            row("@function/1:f", "public", NOEXECUTE),
+            row("@function/1:f", "-", OVERLOAD),
+            row("@function/2:f", "b", "OWNER"),
+            row("@function/2:f", "u", "EXECUTE"),
+            row("@function/2:f", "-", OVERLOAD),
+            row("@function/2:f", "-", DEFINER),
+        ];
+        assert_eq!(kept_under(&rows, "@function:f(integer)"), "@function/1:f");
+        assert_eq!(kept_under(&rows, "@function:f(integer,text)"), "@function/2:f");
+        assert_eq!(kept_under(&rows, "@function:f()"), "@function:f");
+        let (one, two) = ("@function:f(text)", "@function:f(text,text)");
+        assert_eq!((privileges::owner_of(&rows, one), privileges::owner_of(&rows, two)), (Some("a"), Some("b")));
+        assert!(!privileges::may_execute(&rows, "u", one) && privileges::may_execute(&rows, "w", two));
+        assert!(!privileges::is_definer(&rows, one) && privileges::is_definer(&rows, two) && privileges::is_definer(&rows, "@function:f"));
+        assert_eq!(keys_of(&rows, "function", "f"), ["@function/1:f", "@function/2:f"]);
+        assert_eq!(by_name(&rows).iter().filter(|r| r.privilege == "OWNER" && r.relation == "@function:f").count(), 2);
+        // An earlier release's REVOKE.
+        rows.retain(|r| !(r.relation == "@function:f" && r.privilege == "EXECUTE"));
+        assert_eq!(kept_under(&rows, two), "@function:f");
+        assert!(!privileges::may_execute(&rows, "u", two));
+    }
 
     #[test]
     fn a_front_ends_procedure_is_its_owners_or_the_databases() {

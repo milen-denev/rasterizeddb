@@ -660,7 +660,7 @@ fn runs(page: &Page) -> Element<'_, Message> {
     container(super::framed(
         "RUNS",
         Some(heading.into()),
-        scrollable(list).height(Fill).style(theme::scroller).into(),
+        scrollable(list).spacing(8).height(Fill).style(theme::scroller).into(),
     ))
     .width(Length::Fixed(300.0))
     .into()

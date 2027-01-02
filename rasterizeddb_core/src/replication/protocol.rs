@@ -515,7 +515,18 @@ pub struct HelloAck {
     /// How far the answerer has applied from every origin it knows about. The
     /// caller uses it to decide what to resend before sending anything new.
     pub applied: Vec<VectorEntry>,
+    /// Which statements the answerer knows beside those of 1.2.9: the sum of
+    /// [`KNOWS_1_3_0`] and what later releases add. It is the answer that
+    /// says so because the caller is the one that sends statements.
+    ///
+    /// Written last, and read only when there are bytes left: 1.2.9 neither
+    /// writes it nor looks for it. (A [`Hello`] has no room for the like: what
+    /// follows its address is a database's name to 1.2.9.)
+    pub knows: u32,
 }
+
+/// The statements of 1.3.0, in [`HelloAck::knows`].
+pub const KNOWS_1_3_0: u32 = 1;
 
 impl HelloAck {
     pub fn encode(&self, out: &mut Vec<u8>) {
@@ -528,6 +539,7 @@ impl HelloAck {
             put_u64(out, entry.origin);
             put_u64(out, entry.seq);
         }
+        put_u32(out, self.knows);
     }
 
     pub fn decode(reader: &mut Reader<'_>) -> Result<HelloAck, ProtocolError> {
@@ -552,6 +564,7 @@ impl HelloAck {
             codec,
             clock,
             applied,
+            knows: if reader.remaining() >= 4 { reader.u32()? } else { 0 },
         })
     }
 }
@@ -1404,10 +1417,14 @@ mod tests {
             codec: Codec::None,
             clock: 5678,
             applied: vec![VectorEntry { origin: 3, seq: 17 }],
+            knows: KNOWS_1_3_0,
         };
         let mut buf = Vec::new();
         ack.encode(&mut buf);
         assert_eq!(HelloAck::decode(&mut Reader::new(&buf)).unwrap(), ack);
+        // 1.2.9's ends with the vector.
+        buf.truncate(buf.len() - 4);
+        assert_eq!(HelloAck::decode(&mut Reader::new(&buf)).unwrap(), HelloAck { knows: 0, ..ack });
     }
 
     #[test]

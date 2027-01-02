@@ -377,3 +377,124 @@ fn tde_envelope_seal_reader_and_open_writer_agree_with_the_others() {
         assert!(w.finish().is_err());
     }
 }
+
+/// A root with a key record and a directory for each `(database, provider)`,
+/// each key wrapped by its provider: what the open finds, but for the
+/// directories' encryption.
+fn recorded_root(root: &Path, databases: &[(&str, &str)]) {
+    for (name, uri) in databases {
+        let wrapped = kek::provider(uri).unwrap().wrap(&key(5), &context(name)).unwrap();
+        let record = Record { database: name.to_string(), provider: uri.to_string(), identifier: [9; 16], wrapped };
+        store_record(root, &record).unwrap();
+        std::fs::create_dir(root.join(name)).unwrap();
+    }
+}
+
+/// The keys tried before a hand-over: a key service that is down, one that
+/// revoked the key and a key file that is gone each say so, the others come,
+/// and nothing of the root or of this process is changed by asking.
+#[test]
+fn tde_keys_are_tried_without_opening_anything() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("root");
+    std::fs::create_dir(&root).unwrap();
+    let service = kek::test_service::start();
+    let var = format!("RDB_TDE_TEST_TOKEN_{}", service.port);
+    // SAFETY: a variable only this test reads.
+    unsafe { std::env::set_var(&var, &service.token) };
+    let http = service.uri(&var);
+    let file = kek_file(dir.path());
+    let file_uri = format!("file:{}", file.display());
+    recorded_root(&root, &[("alpha", http.as_str()), ("beta", file_uri.as_str()), ("gamma", http.as_str()), ("delta", file_uri.as_str())]);
+    let within = std::time::Duration::from_secs(20);
+    let failing = |trials: &[KeyTrial]| -> Vec<String> {
+        trials.iter().filter(|t| t.result.is_err()).map(|t| t.database.clone()).collect()
+    };
+    let open: Vec<String> = ["alpha", "beta"].iter().map(|n| n.to_string()).collect();
+
+    let trials = try_keys(&root, within);
+    assert_eq!(trials.iter().map(|t| t.database.as_str()).collect::<Vec<_>>(), ["alpha", "beta", "delta", "gamma"]);
+    assert_eq!(failing(&trials), Vec::<String>::new(), "{trials:?}");
+    assert_eq!(replacement_refused(&trials, &open), None);
+
+    // Down before the hand-over: it is refused, and says for which.
+    service.down.store(true, std::sync::atomic::Ordering::SeqCst);
+    let trials = try_keys(&root, within);
+    assert_eq!(failing(&trials), ["alpha", "gamma"]);
+    let why = replacement_refused(&trials, &open).expect("a hand-over over a key that cannot be had");
+    assert!(why.contains("\"alpha\"") && why.contains("unavailable") && !why.contains("\"gamma\""), "{why}");
+    // Only databases closed already are lost: nothing to refuse for.
+    assert_eq!(replacement_refused(&trials, &open[1..]), None);
+    service.down.store(false, std::sync::atomic::Ordering::SeqCst);
+
+    service.revoked.store(true, std::sync::atomic::Ordering::SeqCst);
+    std::fs::remove_file(&file).unwrap();
+    assert_eq!(failing(&try_keys(&root, within)), ["alpha", "beta", "delta", "gamma"]);
+
+    // One this server has open and the trial does not know is not let go.
+    assert!(replacement_refused(&trials, &["other".to_string()]).is_some());
+
+    // Nothing was registered, closed or removed.
+    for name in ["alpha", "beta", "gamma", "delta"] {
+        assert!(unlocked(&root, name).is_none() && locked_reason(&root, name).is_none(), "{name}");
+        assert!(is_customer_controlled(&root, name), "{name}");
+    }
+    // A root without such databases asks nobody.
+    assert!(try_keys(dir.path(), within).is_empty());
+}
+
+/// Ten services that never answer cost the time given, not ten timeouts.
+#[test]
+fn tde_a_key_service_that_does_not_answer_costs_its_time_once() {
+    let dir = tempfile::tempdir().unwrap();
+    // Connections are taken by the listener's queue and never answered.
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = silent.local_addr().unwrap().port();
+    let var = format!("RDB_TDE_TEST_TOKEN_{port}");
+    // SAFETY: a variable only this test reads.
+    unsafe { std::env::set_var(&var, "token") };
+    let uri = format!("kms+http://127.0.0.1:{port}/v1/keys?key=customer-1&token-env={var}&timeout=5");
+    for n in 0..10 {
+        let name = format!("db{n}");
+        let record = Record { database: name.clone(), provider: uri.clone(), identifier: [9; 16], wrapped: vec![1; 60] };
+        store_record(dir.path(), &record).unwrap();
+        std::fs::create_dir(dir.path().join(&name)).unwrap();
+    }
+    let started = std::time::Instant::now();
+    let trials = try_keys(dir.path(), std::time::Duration::from_millis(300));
+    assert!(started.elapsed() < std::time::Duration::from_secs(4), "{:?}", started.elapsed());
+    assert_eq!(trials.len(), 10);
+    assert!(trials.iter().all(|t| t.result.as_ref().is_err_and(|e| e.contains("did not answer"))), "{trials:?}");
+}
+
+/// The open asks for several keys at once and closes each database it cannot
+/// have, with that database's own reason. (Without a filesystem that encrypts,
+/// every directory reads as not encrypted under its key, which closes them
+/// the same way.)
+#[test]
+fn tde_every_database_closed_at_the_start_has_its_reason() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("root");
+    std::fs::create_dir(&root).unwrap();
+    let file = kek_file(dir.path());
+    let uri = format!("file:{}", file.display());
+    let names: Vec<String> = (0..12).map(|n| format!("db{n:02}")).collect();
+    let databases: Vec<(&str, &str)> = names.iter().map(|n| (n.as_str(), uri.as_str())).collect();
+    recorded_root(&root, &databases);
+    for name in &names {
+        // Not empty, so none of them is encrypted now.
+        std::fs::write(root.join(name).join("file"), b"x").unwrap();
+    }
+    std::fs::write(record_path(&root, "db05"), "not a record").unwrap();
+    // One whose directory is gone: its record goes.
+    std::fs::remove_dir_all(root.join("db07")).unwrap();
+    prepare_root(&root).unwrap();
+    for name in &names {
+        let why = locked_reason(&root, name);
+        match name.as_str() {
+            "db05" => assert!(why.as_ref().is_some_and(|w| w.contains("not a key record")), "{why:?}"),
+            "db07" => assert!(why.is_none() && !is_customer_controlled(&root, name), "{why:?}"),
+            _ => assert!(why.as_ref().is_some_and(|w| w.contains("encrypt")), "{name}: {why:?}"),
+        }
+    }
+}

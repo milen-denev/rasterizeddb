@@ -51,6 +51,39 @@ pub struct RowPointerWithOffset {
     pub pointer: RowPointer,
 }
 
+/// The rows a write is to change ([`ConcurrentProcessor::process_row_pointers`]),
+/// in the order of the table, on the statement's account until dropped.
+pub struct MatchedPointers {
+    /// Batch by batch, each let go once its rows are written.
+    pub chunks: Vec<Vec<RowPointerWithOffset>>,
+    pub(crate) held: crate::core::cancel::Holds,
+}
+
+impl MatchedPointers {
+    pub fn len(&self) -> usize {
+        self.chunks.iter().map(Vec::len).sum()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &RowPointerWithOffset> {
+        self.chunks.iter().flatten()
+    }
+}
+
+/// Gives a batch's rows to the statement that waits for them.
+async fn hand_over(
+    mut found: Vec<RowPointerWithOffset>,
+    to: &kanal::AsyncSender<Vec<RowPointerWithOffset>>,
+    bytes: &AtomicU64,
+) {
+    if found.is_empty() {
+        return;
+    }
+    found.shrink_to_fit();
+    let held = found.len() * std::mem::size_of::<RowPointerWithOffset>();
+    bytes.fetch_add(held as u64, std::sync::atomic::Ordering::Relaxed);
+    let _ = to.send(found).await;
+}
+
 /// One resolved `ORDER BY` key.
 pub struct SortKey {
     /// The column being ordered by.
@@ -342,6 +375,33 @@ fn apply_row_order(rows: &mut [Row], order: &mut [u32]) {
     }
 }
 
+/// About what `rows` hold, by a few of them, evenly spaced.
+fn held_by_rows(rows: &[Row]) -> usize {
+    const LOOKED_AT: usize = 16;
+    if rows.is_empty() {
+        return 0;
+    }
+    let step = rows.len().div_ceil(LOOKED_AT);
+    let looked: usize = rows.iter().rev().step_by(step).map(Row::approx_bytes).sum();
+    let at = rows.len().div_ceil(step);
+    (looked as u64 * rows.len() as u64 / at as u64) as usize
+}
+
+/// About what a scan worker's accumulators hold, for the statement's memory
+/// charge: rows by the size of some of them (or the first pair's), bytes and
+/// pointers by their capacity.
+fn held_by_worker(rows: &[Row], bytes: &Vec<u8>, pairs: &[(Row, RowPointer)], pointers: &Vec<RowPointer>) -> u64 {
+    let rows_held = held_by_rows(rows);
+    let pairs_held = pairs
+        .first()
+        .map_or(0, |(r, _)| (r.approx_bytes() + std::mem::size_of::<RowPointer>()) * pairs.len());
+    (rows_held + pairs_held + bytes.capacity() + pointers.capacity() * std::mem::size_of::<RowPointer>()) as u64
+}
+
+/// What one comparison of two rows adds to the count of a sort's turns
+/// (`cancel::must_turn`).
+const A_COMPARISON: usize = 32;
+
 /// A stable sort of `rows` that moves each row at most once.
 ///
 /// A `Row` is ~1.5 KB, and `sort_by` on a `Vec<Row>` moves rows O(n log n)
@@ -350,17 +410,6 @@ fn apply_row_order(rows: &mut [Row], order: &mut [u32]) {
 /// following its cycles moves each row at most once and needs 4 bytes of
 /// scratch per row. Stable on the indices is stable on the rows, so the order —
 /// ties included — is exactly what `rows.sort_by(compare)` produces.
-/// About what a scan worker's accumulators hold, for the statement's memory
-/// charge: rows by the size of the last one (or the first pair's), bytes and
-/// pointers by their capacity.
-fn held_by_worker(rows: &[Row], bytes: &Vec<u8>, pairs: &[(Row, RowPointer)], pointers: &Vec<RowPointer>) -> u64 {
-    let rows_held = rows.last().map_or(0, |r| r.approx_bytes() * rows.len());
-    let pairs_held = pairs
-        .first()
-        .map_or(0, |(r, _)| (r.approx_bytes() + std::mem::size_of::<RowPointer>()) * pairs.len());
-    (rows_held + pairs_held + bytes.capacity() + pointers.capacity() * std::mem::size_of::<RowPointer>()) as u64
-}
-
 fn sort_rows_indirect(
     rows: &mut [Row],
     mut compare: impl FnMut(&Row, &Row) -> std::cmp::Ordering,
@@ -370,7 +419,10 @@ fn sort_rows_indirect(
         return;
     }
     let mut order: Vec<u32> = (0..rows.len() as u32).collect();
-    order.sort_by(|&i, &j| compare(&rows[i as usize], &rows[j as usize]));
+    order.sort_by(|&i, &j| {
+        crate::core::cancel::must_turn(A_COMPARISON);
+        compare(&rows[i as usize], &rows[j as usize])
+    });
     // `order[k]` is the index of the row that belongs at `k`. Each cycle is
     // walked once; a slot is marked done by pointing it at itself.
     for start in 0..order.len() {
@@ -409,10 +461,14 @@ fn select_rows_indirect(
     }
     let mut order: Vec<u32> = (0..rows.len() as u32).collect();
     order.select_nth_unstable_by(k - 1, |&i, &j| {
+        crate::core::cancel::must_turn(A_COMPARISON);
         compare(&rows[i as usize], &rows[j as usize])
     });
     order.truncate(k);
-    order.sort_by(|&i, &j| compare(&rows[i as usize], &rows[j as usize]));
+    order.sort_by(|&i, &j| {
+        crate::core::cancel::must_turn(A_COMPARISON);
+        compare(&rows[i as usize], &rows[j as usize])
+    });
     let mut kept: Vec<Row> = Vec::with_capacity(k);
     for &i in &order {
         kept.push(std::mem::take(&mut rows[i as usize]));
@@ -632,7 +688,86 @@ pub struct ConcurrentProcessor;
 struct ScanWorkers {
     spawned: Vec<tokio::task::JoinHandle<()>>,
     inline: Option<std::result::Result<(), String>>,
+    /// Their part of the runtime's workers, given back once they are joined.
+    _share: Option<WorkerShare>,
 }
+
+/// Workers that scans run on now, counted where customers share the server.
+static SCANNING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Runtime workers one scan runs on, counted in [`SCANNING`] until dropped.
+struct WorkerShare(usize, &'static std::sync::atomic::AtomicUsize);
+
+impl WorkerShare {
+    /// At most `wanted` of `workers` for a new scan. Where customers share
+    /// the server all scans together leave a quarter of them free, so that a
+    /// login or another's point read does not wait for a batch to end; a scan
+    /// that finds none left still gets one.
+    fn of(wanted: usize, workers: usize) -> Option<Self> {
+        crate::core::policy_hooks::installed().then(|| Self::take(&SCANNING, wanted, workers))
+    }
+
+    fn take(running: &'static std::sync::atomic::AtomicUsize, wanted: usize, workers: usize) -> Self {
+        let most = (workers - workers.div_ceil(4).min(workers)).max(1);
+        let mut given = 1;
+        let _ = running.try_update(std::sync::atomic::Ordering::AcqRel, std::sync::atomic::Ordering::Acquire, |now| {
+            given = wanted.min(most.saturating_sub(now)).max(1);
+            Some(now + given)
+        });
+        WorkerShare(given, running)
+    }
+}
+
+impl Drop for WorkerShare {
+    fn drop(&mut self) {
+        self.1.fetch_sub(self.0, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+/// How a spawned worker ended. One that unwound with the statement's error
+/// says that error, not that a task panicked.
+fn worker_outcome(joined: std::result::Result<(), tokio::task::JoinError>) -> std::result::Result<(), String> {
+    match joined {
+        Ok(()) => Ok(()),
+        Err(e) if e.is_panic() => Err(panic_message(&*e.into_panic())),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// One turn of a scan worker's loop over rows (`cancel::turn`), `break`ing out
+/// of it when the statement is to end. The failure is recorded before the stop
+/// flag, which alone reads as a scan that finished. Rows whose expressions
+/// are costly make a batch last seconds, so the worker is also given back
+/// inside of one.
+macro_rules! row_turn {
+    ($failure:expr, $stop:expr) => {
+        if unlikely(crate::core::cancel::turn(crate::core::cancel::A_ROW).is_err()) {
+            $failure.record(crate::core::cancel::tripped().map_or(EvalError::UserCanceled, |why| why.eval_error()));
+            $stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            break;
+        }
+        if unlikely(crate::core::cancel::owes_way()) && latency_guards_on() {
+            crate::core::cancel::give_way().await;
+        }
+    };
+}
+
+/// What a scan worker holds, charged ([`held_by_worker`]), `break`ing out of
+/// the loop with the reason when there is no room for it.
+macro_rules! room_turn {
+    ($room:expr, $held:expr, $failure:expr, $stop:expr) => {
+        if let Some(room) = $room.as_mut() {
+            if unlikely(room.hold($held).is_err()) {
+                $failure.record(crate::core::cancel::tripped().map_or(EvalError::OutOfMemory, |why| why.eval_error()));
+                $stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                break;
+            }
+        }
+    };
+}
+
+/// Read between two looks at what a worker holds, inside of a batch.
+const LOOK_AT_HELD: usize = 1 << 20;
 
 impl ScanWorkers {
     /// Every worker's outcome, a panic as its message.
@@ -640,7 +775,7 @@ impl ScanWorkers {
         let mut out: Vec<std::result::Result<(), String>> = join_all(self.spawned)
             .await
             .into_iter()
-            .map(|r| r.map_err(|e| e.to_string()))
+            .map(worker_outcome)
             .collect();
         out.extend(self.inline);
         out
@@ -722,6 +857,10 @@ impl ConcurrentProcessor {
 
         for r in join_results {
             if let Err(join_err) = r {
+                // The statement's own error, which its worker unwound with.
+                if !join_err.starts_with("task ") {
+                    return Err(std::io::Error::other(join_err));
+                }
                 error!("Query worker terminated abnormally: {}", join_err);
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::Other,
@@ -829,8 +968,16 @@ impl ConcurrentProcessor {
             .as_ref()
             .map(|top| Self::top_n_key_fetch(schema_arc, top));
         let mut collected_pairs: Vec<(Row, RowPointer)> = Vec::new();
+        let mut held = crate::core::large_memory::Growth::in_engine();
+        let mut read_since = 0usize;
 
         for pointer in entry.pointers.iter() {
+            // With no room the hit is given up, and the scan says why.
+            read_since += pointer.length as usize;
+            if unlikely(read_since >= LOOK_AT_HELD) {
+                read_since = 0;
+                held.hold(held_by_worker(&collected_rows, &Vec::new(), &collected_pairs, &Vec::new())).ok()?;
+            }
             // A cached entry holds the pointers matching the *predicate*, not
             // the ones a particular snapshot could see — that is what lets one
             // entry serve every snapshot. So visibility is applied here, per
@@ -975,8 +1122,11 @@ impl ConcurrentProcessor {
         let mut out: Vec<u8> = Vec::with_capacity(entry.pointers.len().saturating_mul(64));
         let mut row = Row::default();
         let mut emitted: u64 = 0;
+        let mut held = crate::core::large_memory::Growth::in_engine();
 
         for pointer in entry.pointers.iter() {
+            // With no room the hit is given up, and the scan says why.
+            held.reach(out.capacity() as u64).ok()?;
             if let Some(limit_val) = limit {
                 if emitted >= limit_val {
                     break;
@@ -1247,6 +1397,8 @@ impl ConcurrentProcessor {
         // What becomes of each emitted row in bytes mode (`row::shaped`):
         // with one, every row a worker writes is written shaped.
         shape: Option<std::sync::Arc<crate::core::row::shaped::RowShape>>,
+        // Where the bytes go as the scan runs, once there are enough of them.
+        stream: Option<StdArc<crate::core::row::row_stream::RowStream>>,
         // Bytes mode, when the rows go to an `ORDER BY distance LIMIT k`
         // sort (`vector::NearestKeep`): a worker takes back a row it knows
         // is not among the `k` nearest.
@@ -1295,7 +1447,15 @@ impl ConcurrentProcessor {
             crate::batch_size().max(1)
         };
         let batches = expected.div_ceil(per_batch as u64).max(1);
-        let n_workers = threads.min(batches as usize).max(1);
+        // Rows that stand in an order are read by one worker, whose rows come
+        // in it (`cte::keeps_order`); a count has no order to keep.
+        let n_workers = if iterator.in_order() && count_only.is_none() {
+            1
+        } else {
+            threads.min(batches as usize).max(1)
+        };
+        let share = if n_workers > 1 { WorkerShare::of(n_workers, threads) } else { None };
+        let n_workers = share.as_ref().map_or(n_workers, |s| s.0);
 
         // Bounded MPMC channel for batch dispatch. Capacity = n_workers gives
         // natural backpressure: the iterator stops reading ahead when every
@@ -1356,6 +1516,7 @@ impl ConcurrentProcessor {
             let bytes_mode = tx_bytes_clone.is_some();
             let direct_rows = direct_rows_on();
             let shape_ref = shape.clone();
+            let stream_ref = stream.clone().filter(|_| bytes_mode);
             let nearest_ref = nearest.clone();
             let tx_rp_clone = tx_rp.as_ref().map(|s| s.clone());
             let schema_ref = Arc::clone(&schema_arc);
@@ -1438,9 +1599,13 @@ impl ConcurrentProcessor {
                 // trimmed yet — see `keep_for_top_n`.
                 let mut top_sort: Option<PreparedSort> = None;
                 let mut top_bounded = false;
-                // What this worker has charged to the statement's memory
-                // account so far: the high-water mark of what it holds.
-                let mut charged_held: u64 = 0;
+                // How much of `acc_bytes` the stream has been told of.
+                let mut told_stream = 0usize;
+                // The room for what this worker holds, charged to the
+                // statement until the worker is done, and what it read since
+                // it last asked.
+                let mut held_room = cancel_ref.as_ref().map(|c| crate::core::large_memory::Growth::of(c));
+                let mut read_since = 0usize;
 
                 // How this scan's rows are written from the file's bytes,
                 // made for the fetch a row is first written with.
@@ -1478,6 +1643,13 @@ impl ConcurrentProcessor {
                         for pointer in pointers.iter() {
                             if unlikely(stop_ref.load(std::sync::atomic::Ordering::Relaxed)) {
                                 break;
+                            }
+                            row_turn!(eval_error_ref, stop_ref);
+                            read_since += pointer.length as usize;
+                            if unlikely(read_since >= LOOK_AT_HELD) {
+                                read_since = 0;
+                                let held = held_by_worker(&acc_rows, &acc_bytes, &acc_pairs, &acc_ptrs);
+                                room_turn!(held_room, held, eval_error_ref, stop_ref);
                             }
                             // Only slot vacancy gates the scan. Visibility is
                             // applied later, at the point a row is *emitted*,
@@ -1681,6 +1853,13 @@ impl ConcurrentProcessor {
                         for (batch_index, pointer) in unprocessed.iter().enumerate() {
                             if unlikely(stop_ref.load(std::sync::atomic::Ordering::Relaxed)) {
                                 break;
+                            }
+                            row_turn!(eval_error_ref, stop_ref);
+                            read_since += pointer.length as usize;
+                            if unlikely(read_since >= LOOK_AT_HELD) {
+                                read_since = 0;
+                                let held = held_by_worker(&acc_rows, &acc_bytes, &acc_pairs, &acc_ptrs);
+                                room_turn!(held_room, held, eval_error_ref, stop_ref);
                             }
                             // See the note in the unfiltered branch: the
                             // predicate still has to be evaluated for a row this
@@ -2042,17 +2221,35 @@ impl ConcurrentProcessor {
 
                     // What this worker now holds, charged to the statement
                     // (`statement_memory`, and the memory guard's choice):
-                    // the rows by one sampled row's size, once per batch.
-                    if let Some(cancel) = cancel_ref.as_ref() {
-                        let held = held_by_worker(&acc_rows, &acc_bytes, &acc_pairs, &acc_ptrs);
-                        if held > charged_held {
-                            cancel.charge(held - charged_held);
-                            charged_held = held;
-                        }
-                    }
+                    // the rows by some sampled rows' size, once per batch.
+                    let held = held_by_worker(&acc_rows, &acc_bytes, &acc_pairs, &acc_ptrs);
+                    room_turn!(held_room, held, eval_error_ref, stop_ref);
 
                     let elapsed_ns = batch_read_start.elapsed().as_nanos() as u64;
                     reading_time_ref.fetch_add(elapsed_ns, std::sync::atomic::Ordering::Relaxed);
+
+                    // Rows the client can have now (`row::row_stream`).
+                    if let Some(stream) = stream_ref.as_ref() {
+                        use crate::core::row::row_stream::{CHUNK, Offered};
+                        let enough = stream.gathered((acc_bytes.len() - told_stream) as u64);
+                        told_stream = acc_bytes.len();
+                        if enough && acc_bytes.len() >= CHUNK {
+                            match stream.offer(std::mem::take(&mut acc_bytes)).await {
+                                Offered::Sent => told_stream = 0,
+                                Offered::Kept(rows) => {
+                                    acc_bytes = rows;
+                                    if stream.has_failed() {
+                                        stop_ref.store(true, std::sync::atomic::Ordering::Relaxed);
+                                        break;
+                                    }
+                                }
+                                Offered::Gone => {
+                                    stop_ref.store(true, std::sync::atomic::Ordering::Relaxed);
+                                    break;
+                                }
+                            }
+                        }
+                    }
 
                     // A batch is thousands of rows of work with no point at
                     // which tokio could run anything else: the channel hands
@@ -2253,7 +2450,7 @@ impl ConcurrentProcessor {
             None => (dispatch.await, None),
         };
 
-        (ScanWorkers { spawned: worker_handles, inline: inline_outcome }, pointer_read_error)
+        (ScanWorkers { spawned: worker_handles, inline: inline_outcome, _share: share }, pointer_read_error)
     }
 
     // Old per-batch spawning loop removed; kept signature-compatible.
@@ -2780,6 +2977,7 @@ impl ConcurrentProcessor {
             None,
             None,
             None,
+            None,
         )
         .await;
 
@@ -2907,6 +3105,7 @@ impl ConcurrentProcessor {
             None,
             None,
             Some(sink.clone()),
+            None,
             None,
             None,
         )
@@ -3096,6 +3295,7 @@ impl ConcurrentProcessor {
             None,
             None,
             None,
+            None,
         )
         .await;
 
@@ -3112,6 +3312,8 @@ impl ConcurrentProcessor {
         Self::check_worker_outcome(join_results, &eval_error)?;
 
         let mut all_rows = Self::drain_rows(rx);
+        let mut held = crate::core::large_memory::Growth::in_engine();
+        held.hold(held_by_rows(&all_rows) as u64).map_err(std::io::Error::other)?;
 
         // The cap is applied inside, as part of the ordering: `ORDER BY … LIMIT k`
         // is a selection problem, not a sort-then-discard one.
@@ -3192,6 +3394,13 @@ impl ConcurrentProcessor {
         // Nothing a scan before this one wrote counts as shaped.
         if let Some(shape) = crate::core::row::shaped::armed(requested_row_fetch.columns_fetching_data.len()) {
             shape.scan_starts();
+        }
+        // The rows before one that fails are wanted (`row::late_error`), and
+        // the cache holds what it has in no order.
+        let ends_at_an_error = order_by.is_none() && crate::core::row::late_error::scans();
+        let generation = generation.filter(|_| !ends_at_an_error);
+        if ends_at_an_error {
+            iterator.set_in_order(true);
         }
         // ORDER BY requires materialized Row structs to sort by column value;
         // fall back to the row-mode path and serialize at the end.
@@ -3303,6 +3512,11 @@ impl ConcurrentProcessor {
             && shared_tuple.0.columns_fetching_data.len()
                 > shared_tuple.1.columns_fetching_data.len();
 
+        // Only rows that are the client's as they leave a worker, all of
+        // them: a limit's are counted once the scan is over.
+        let stream = crate::core::row::row_stream::armed(shape.is_some())
+            .filter(|stream| limit.is_none() && (shape.is_some() || !overfetched || stream.finishes()));
+
         log::info!(
             "Preperation for bytes-mode query completed in {:.2?}",
             prep_stopwatch.elapsed()
@@ -3338,6 +3552,7 @@ impl ConcurrentProcessor {
             None,
             None,
             shape.clone(),
+            stream,
             crate::core::vector::nearest_for(where_query),
         )
         .await;
@@ -3349,7 +3564,12 @@ impl ConcurrentProcessor {
         if let Some(e) = pointer_read_error {
             return Err(e.into());
         }
-        Self::check_worker_outcome(join_results, &eval_error)?;
+        if let Err(e) = Self::check_worker_outcome(join_results, &eval_error) {
+            // One worker read in order: what it gathered is every row before.
+            if !(ends_at_an_error && crate::core::row::late_error::keep(&e.to_string())) {
+                return Err(e);
+            }
+        }
 
         // Drain bytes chunks; pick the largest as the base to avoid copying it.
         let mut chunks: Vec<Vec<u8>> = Vec::new();
@@ -3371,6 +3591,9 @@ impl ConcurrentProcessor {
             }
             let mut base = chunks.swap_remove(largest_idx);
             let total: usize = base.len() + chunks.iter().map(|c| c.len()).sum::<usize>();
+            // The others' chunks are held while they are copied.
+            let mut held = crate::core::large_memory::Growth::in_engine();
+            held.hold((2 * total - base.len()) as u64).map_err(std::io::Error::other)?;
             base.reserve(total - base.len());
             for c in chunks {
                 base.extend_from_slice(&c);
@@ -3428,7 +3651,7 @@ impl ConcurrentProcessor {
         // Which row versions this statement may see. `Visibility::All` is the
         // unversioned rule and admits every untombstoned row.
         visibility: Visibility,
-    ) -> std::io::Result<Vec<RowPointerWithOffset>> {
+    ) -> std::io::Result<MatchedPointers> {
         let prep_stopwatch = std::time::Instant::now();
 
         log::info!(
@@ -3436,7 +3659,10 @@ impl ConcurrentProcessor {
             where_query
         );
 
-        let (tx, rx) = kanal::unbounded_async::<RowPointerWithOffset>();
+        let (tx, rx) = kanal::unbounded_async::<Vec<RowPointerWithOffset>>();
+        // What the workers have found and the statement was not charged for yet.
+        let found_bytes = Arc::new(AtomicU64::new(0));
+        let mut held = crate::core::cancel::Holds::new();
 
         let limit_counter = Arc::new(AtomicU64::new(0));
         let stop_processing = Arc::new(AtomicBool::new(false));
@@ -3449,7 +3675,10 @@ impl ConcurrentProcessor {
             Arc::new(parking_lot::Mutex::new(None));
 
         let shared_tuple: Arc<RowFetch> = Arc::new(query_row_fetch);
-        let sem: StdArc<Semaphore> = StdArc::new(Semaphore::new(crate::max_permits_threads()));
+        // A scan of one batch is one task whatever it may take.
+        let threads = crate::max_permits_threads().max(1);
+        let share = if iterator.expected_records() > crate::batch_size() as u64 { WorkerShare::of(threads, threads) } else { None };
+        let sem: StdArc<Semaphore> = StdArc::new(Semaphore::new(share.as_ref().map_or(threads, |s| s.0)));
 
         let table_schema = table_schema
             .iter()
@@ -3540,8 +3769,8 @@ impl ConcurrentProcessor {
             // As in the row-mode dispatcher above: the error is recorded before
             // the stop flag, so a cancelled scan fails rather than returning a
             // prefix of its rows as a complete answer.
-            if let Some(reason) = crate::core::cancel::tripped() {
-                eval_error.record(reason.eval_error());
+            if let Err(e) = held.more(found_bytes.swap(0, std::sync::atomic::Ordering::Relaxed)) {
+                eval_error.record(e);
                 stop_processing.store(true, std::sync::atomic::Ordering::Relaxed);
                 break;
             }
@@ -3555,6 +3784,7 @@ impl ConcurrentProcessor {
 
             let tuple_clone = Arc::clone(&shared_tuple);
             let tx_clone = tx.clone();
+            let found_bytes_ref = Arc::clone(&found_bytes);
             let schema_ref = Arc::clone(&schema_arc);
             let tokens_ref = Arc::clone(&tokens_arc);
             let prefilter_ref = prefilter.as_ref().map(Arc::clone);
@@ -3578,6 +3808,10 @@ impl ConcurrentProcessor {
             let batch_handle = task::spawn(Box::pin(crate::core::statement_clock::inherit(async move {
                 // Owned permit acquired in the outer loop; held until task completion.
                 let _batch_permit = batch_permit;
+
+                // The batch's rows, handed over as one: a statement of a
+                // million rows held each twice while they were gathered.
+                let mut found: Vec<RowPointerWithOffset> = Vec::new();
 
                 // Fast-path for empty WHERE: accept all non-deleted pointers.
                 if no_filter {
@@ -3625,11 +3859,10 @@ impl ConcurrentProcessor {
                             }
                         }
 
-                        if tx_clone.send(pwo).await.is_err() {
-                            break;
-                        }
+                        found.push(pwo);
                     }
 
+                    hand_over(found, &tx_clone, &found_bytes_ref).await;
                     return;
                 }
 
@@ -3674,6 +3907,7 @@ impl ConcurrentProcessor {
                     if stop_ref.load(std::sync::atomic::Ordering::Relaxed) {
                         break;
                     }
+                    row_turn!(eval_error_ref, stop_ref);
 
                     // The visibility test runs *before* any fetch, and
                     // that ordering is load-bearing rather than
@@ -3802,12 +4036,11 @@ impl ConcurrentProcessor {
                             }
                         }
 
-                        if tx_clone.send(pwo).await.is_err() {
-                            break;
-                        }
+                        found.push(pwo);
                     }
                 }
 
+                hand_over(found, &tx_clone, &found_bytes_ref).await;
                 let elapsed_ns = batch_read_start.elapsed().as_nanos() as u64;
                 reading_time_total_clone
                     .fetch_add(elapsed_ns, std::sync::atomic::Ordering::Relaxed);
@@ -3819,8 +4052,9 @@ impl ConcurrentProcessor {
         let join_results: Vec<std::result::Result<(), String>> = join_all(batch_handles)
             .await
             .into_iter()
-            .map(|r| r.map_err(|e| e.to_string()))
+            .map(worker_outcome)
             .collect();
+        drop(share);
         drop(tx);
 
         Self::check_worker_outcome(join_results, &eval_error)?;
@@ -3836,11 +4070,17 @@ impl ConcurrentProcessor {
             ));
         }
 
-        let mut matches = Vec::with_capacity(50);
+        let mut chunks = Vec::new();
         if !rx.is_empty() {
-            rx.drain_into(&mut matches).unwrap();
+            rx.drain_into(&mut chunks).unwrap();
         }
         drop(rx);
+        // As they stand in the table, whichever worker was done first.
+        chunks.sort_unstable_by_key(|c: &Vec<RowPointerWithOffset>| c.first().map(|p| p.pointer_record_pos));
+        let mut matches = MatchedPointers { chunks, held };
+        if found_bytes.load(std::sync::atomic::Ordering::Relaxed) > 0 {
+            matches.held.more(found_bytes.swap(0, std::sync::atomic::Ordering::Relaxed))?;
+        }
 
         let total_reading_ns = reading_time_total.load(std::sync::atomic::Ordering::Relaxed);
         log::info!(
@@ -3898,6 +4138,7 @@ pub(crate) fn compare_bytes_as_type(
         // An array element by element, as PostgreSQL orders one
         // (`value_codec::array_order`).
         DbType::ARRAY | DbType::ARRAYOF(_) => crate::core::value_codec::array_order(a, b),
+        DbType::RECORD => crate::core::rql::records::order(a, b),
         DbType::STRING
         // Its canonical text: equal vectors are equal bytes.
         | DbType::TSVECTOR
@@ -4006,8 +4247,10 @@ pub(crate) fn compare_bytes_as_type(
         | DbType::POLYGON
         | DbType::CIRCLE => a.cmp(b),
         // A range as PostgreSQL's `range_cmp` (`pg_types::range_sort_key`):
-        // the empty one first, and `[1,2)` before `(1,2)`. Bytes that are no
-        // range sort before all, by their bytes, and equal none.
+        // the empty one first, and `[1,2)` before `(1,2)`, which were equal
+        // while the bounds alone were compared, so a DELETE of the one took
+        // the other. Bytes that are no range sort before all, by their bytes,
+        // and equal none.
         DbType::INT4RANGE
         | DbType::INT8RANGE
         | DbType::NUMRANGE
@@ -4245,6 +4488,52 @@ mod small_scan_rule_tests {
         for long in [YIELD_MIN_BATCH, SPARSE_MIN_BATCH, crate::batch_size(), 65_536] {
             assert!(long_enough_to_yield(long), "{long} rows");
         }
+    }
+
+    /// Scans together leave a quarter of the workers to others, and one that
+    /// finds none left runs on one.
+    #[test]
+    fn scans_leave_workers_to_others() {
+        static RUNNING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let first = WorkerShare::take(&RUNNING, 16, 16);
+        assert_eq!(first.0, 12);
+        let second = WorkerShare::take(&RUNNING, 16, 16);
+        assert_eq!(second.0, 1);
+        drop(first);
+        assert_eq!(WorkerShare::take(&RUNNING, 4, 16).0, 4);
+        drop(second);
+        assert_eq!(RUNNING.load(std::sync::atomic::Ordering::Relaxed), 0);
+        for (workers, given) in [(1, 1), (2, 1), (4, 3)] {
+            assert_eq!(WorkerShare::take(&RUNNING, 16, workers).0, given, "{workers} workers");
+        }
+    }
+
+    /// A worker that unwound with the statement's error fails the scan with
+    /// that error, not with one about a panicked task.
+    #[tokio::test]
+    async fn a_workers_unwind_is_the_statements_error() {
+        let worker = tokio::spawn(async {
+            if SCANNING.load(std::sync::atomic::Ordering::Relaxed) != usize::MAX {
+                crate::core::stack_limit::unwind_with("57014: ended".to_string());
+            }
+        });
+        let ended = worker_outcome(worker.await);
+        let said = ConcurrentProcessor::check_worker_outcome(vec![ended], &ScanFailure::default()).unwrap_err();
+        assert_eq!(said.to_string(), "57014: ended");
+    }
+
+    /// The comparisons of a sort hear the statement.
+    #[test]
+    fn a_sort_of_rows_ends_with_its_statement() {
+        let past = StdArc::new(crate::core::cancel::StatementCancel::new(Some(std::time::Instant::now())));
+        let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            crate::core::cancel::on_thread(Some(past), || {
+                let scrambled = |n: u64| n.wrapping_mul(6364136223846793005) >> 20;
+                let mut rows: Vec<Row> = (0..20_000).map(|n| Row { position: scrambled(n), ..Default::default() }).collect();
+                sort_rows_indirect(&mut rows, |a, b| a.position.cmp(&b.position));
+            })
+        }));
+        assert!(ended.is_err_and(|e| crate::core::stack_limit::said(&*e).is_some()));
     }
 
     /// The prefilter is left out below `PREFILTER_MIN_ROWS` expected rows and
@@ -5126,6 +5415,16 @@ mod integer_key_sort_tests {
         let sort = PreparedSort::new(&keys, sc.as_slice(), rows.first());
         rows.sort_by(|a, b| sort.compare(a, b));
         rows.iter().map(|r| r.position).collect()
+    }
+
+    /// Rows are charged by the size of some of them, spread over all.
+    #[test]
+    fn held_rows_are_judged_by_some_of_them() {
+        assert_eq!(super::held_by_rows(&[]), 0);
+        let some = rows(1000, 3);
+        let exact: usize = some.iter().map(Row::approx_bytes).sum();
+        let judged = super::held_by_rows(&some);
+        assert!(judged > exact / 2 && judged < exact * 2, "{judged} for {exact}");
     }
 
     #[test]

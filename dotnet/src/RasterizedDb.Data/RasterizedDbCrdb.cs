@@ -8,8 +8,14 @@ namespace RasterizedDb.Data;
 /// <summary>How <see cref="RasterizedDbAdmin.ExportCrdbAsync"/> writes a <c>.crdb</c> file.</summary>
 public sealed class RasterizedDbCrdbExport
 {
-    /// <summary>Delete the rows from the table once the file is safely on disk.</summary>
+    /// <summary>
+    /// Delete the rows from the table once the file is safely on disk. The file may then be the only copy
+    /// of them, so a drain does not replace a file already at the path: it fails and deletes nothing.
+    /// </summary>
     public bool Drain { get; set; }
+
+    /// <summary>Let a <see cref="Drain"/> replace a file already at the path. Any other export always does.</summary>
+    public bool Replace { get; set; }
 
     /// <summary>Bytes of the caller's own kept in the file's header (at most 1 MiB).</summary>
     public ReadOnlyMemory<byte> Meta { get; set; }
@@ -256,9 +262,13 @@ public readonly partial struct RasterizedDbAdmin
         }
     }
 
+    private static IOException CrdbFileThere(string path) => new(
+        $"{path}: there is a file already, and a drain does not replace one: it may be the only copy of its rows (nothing was deleted; allow it with Replace)");
+
     /// <summary>
     /// Writes every row of <paramref name="table"/> to a <c>.crdb</c> file at <paramref name="path"/>,
-    /// replacing a file already there.
+    /// replacing a file already there unless it drains the table
+    /// (<see cref="RasterizedDbCrdbExport.Replace"/> allows that too).
     /// </summary>
     /// <remarks>
     /// Runs in one transaction on this connection, which must not be in one. The file is written beside
@@ -275,6 +285,12 @@ public readonly partial struct RasterizedDbAdmin
         CancellationToken cancellationToken = default)
     {
         options ??= new RasterizedDbCrdbExport();
+        var onlyCopy = options.Drain && !options.Replace;
+        if (onlyCopy && Path.Exists(path))
+        {
+            throw CrdbFileThere(path);
+        }
+
         var pieces = CrdbPieces();
         var sql = new StringBuilder("EXPORT CRDB FROM ").Append(Ident(table)).Append(" INTO ").Append(pieces);
         if (options.Drain)
@@ -341,7 +357,15 @@ public readonly partial struct RasterizedDbAdmin
             }
 
             var fileId = RasterizedDbCrdbFile.Info(part).FileId;
-            File.Move(part, path, overwrite: true);
+            try
+            {
+                File.Move(part, path, overwrite: !onlyCopy);
+            }
+            catch (IOException) when (onlyCopy && Path.Exists(path))
+            {
+                throw CrdbFileThere(path);
+            }
+
             await Run($"DROP TABLE {pieces}", cancellationToken).ConfigureAwait(false);
             await CrdbEnd(transaction, commit: true, cancellationToken).ConfigureAwait(false);
             return new RasterizedDbCrdbExported(rows, bytes, fileId, said);

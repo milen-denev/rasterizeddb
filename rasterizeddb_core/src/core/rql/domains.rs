@@ -15,15 +15,14 @@
 //! which answers the value or fails. A
 //! violated check reports PostgreSQL's 23514, `value for domain posint
 //! violates check constraint "posint_check"`; a NULL cast to a `NOT NULL`
-//! domain its 23502, `domain d does not allow null values`.
+//! domain its 23502, `domain d does not allow null values`. A value that is
+//! another each time it is read (`random()::posint`) is read once: its checks
+//! are given as text ([`ONCE`]), and read over the value the call has.
 //!
 //! `ALTER DOMAIN` ([`DomainAlter`]) is answered by pgwire
 //! (`type_statements::alter_domain`) over the domain's row and its columns'
 //! constraints; a column that declared `NOT NULL` itself carries an
 //! [`OWN_NOT_NULL`] marker so the domain's `DROP NOT NULL` leaves it.
-//!
-//! Not done (docs/postgres-compatibility.md): `pg_type` lists no domain; a
-//! domain column's `NOT NULL` reports the column's 23502 message.
 
 use std::sync::atomic::Ordering;
 
@@ -51,6 +50,21 @@ pub fn own_not_null_marker(domain: &str, column: &str) -> String {
     format!("{CONSTRAINT_PREFIX}{domain}__{column}__{OWN_NOT_NULL}")
 }
 
+/// In front of a check's name in the call that answers a cast: what follows
+/// it is the check as text over `VALUE`.
+pub(crate) const ONCE: &str = "__rdb_check:";
+
+/// The name of the check that `name`, `text` of such a call is, when `value`
+/// breaks it.
+pub(crate) fn broken_by<'n>(name: &'n str, text: &str, value: &crate::core::rql::expr::Value) -> Result<Option<&'n str>, String> {
+    use crate::core::rql::expr;
+    let Some(name) = name.strip_prefix(ONCE) else { return Ok(None) };
+    let literal = crate::core::rql::table_functions::literal_of(value)?;
+    let check = expr::parse_cond(&value_as(text, &format!("({literal})")), &[])?;
+    let holds = expr::eval_cond_3vl(&check, &crate::core::row::row::Row::default(), &[])?;
+    Ok((holds == Some(false)).then_some(name))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Domain {
     pub name: String,
@@ -59,9 +73,44 @@ pub struct Domain {
     pub default: Option<String>,
     /// `(name, expression over VALUE)`.
     pub checks: Vec<(String, String)>,
+    /// The names of those added `NOT VALID` and not validated since: a value
+    /// written is held to one, the rows stored before it were not.
+    pub not_valid: Vec<String>,
 }
 
 impl Domain {
+    /// An enum type as [`checked`] holds a value to it: a domain over `text`
+    /// whose one check, by its name an enum's, has the labels for its
+    /// expression, a line each as `__rdb_types` keeps them. Read once, not
+    /// put in for each label.
+    pub(crate) fn of_enum(def: &crate::core::rql::user_types::EnumType) -> Domain {
+        Domain {
+            name: def.name.clone(),
+            base: "text".to_string(),
+            not_null: false,
+            default: None,
+            checks: vec![(crate::core::rql::user_types::CONSTRAINT_PREFIX.to_string(), def.labels.join("\n"))],
+            not_valid: Vec::new(),
+        }
+    }
+
+    /// What it is over, when that is a type's name alone (`mood`, or an
+    /// array of it). None for a type of the engine's own, which it means
+    /// whatever domain has its name ([`is_in_public`]).
+    pub(crate) fn base_name(&self) -> Option<String> {
+        let (name, rest) = name_at(&self.base)?;
+        let written = &self.base[..self.base.len() - rest.len()];
+        if !is_in_public(written) && crate::core::rql::user_types::is_engines_type(&name) {
+            return None;
+        }
+        (rest.trim().is_empty() || rest.trim() == "[]").then_some(name)
+    }
+
+    /// Whether a check of its own reads the value beside the value itself.
+    pub(crate) fn reads_again(&self) -> bool {
+        self.checks.iter().any(|(name, _)| !name.starts_with(crate::core::rql::user_types::CONSTRAINT_PREFIX))
+    }
+
     /// The definition as stored: what follows `AS`.
     pub fn definition(&self) -> String {
         let mut out = self.base.clone();
@@ -73,6 +122,9 @@ impl Domain {
         }
         for (name, expr) in &self.checks {
             out.push_str(&format!(" CONSTRAINT {} CHECK ({expr})", crate::core::rql::views::quote_ident(name)));
+            if self.not_valid.contains(name) {
+                out.push_str(" NOT VALID");
+            }
         }
         out
     }
@@ -143,10 +195,10 @@ pub enum DomainAlter {
     DropNotNull,
     /// `ADD [CONSTRAINT name] CHECK (expr)`; the name PostgreSQL would give
     /// when none is written is chosen against the domain's.
-    AddCheck { name: Option<String>, expr: String },
+    AddCheck { name: Option<String>, expr: String, not_valid: bool },
     DropConstraint { name: String, if_exists: bool },
     RenameConstraint { from: String, to: String },
-    /// Every constraint here is validated when added: naming one is enough.
+    /// The rows stored are read, for one added `NOT VALID`.
     ValidateConstraint(String),
     RenameTo(String),
     /// `OWNER TO`, `SET SCHEMA public`: nothing to change here.
@@ -178,7 +230,7 @@ fn after_word<'a>(text: &'a str, word: &str) -> &'a str {
 }
 
 /// A name at the front of `text` (`d`, `"D"`, `public.d`), folded, and the rest.
-fn name_at(text: &str) -> Option<(String, &str)> {
+pub(crate) fn name_at(text: &str) -> Option<(String, &str)> {
     let t = text.trim_start();
     let bytes = t.as_bytes();
     let mut end = if bytes.first() == Some(&b'"') {
@@ -306,14 +358,12 @@ fn parse_alter(rest: &str) -> Result<DomainAlter, Refusal> {
         }
         let close = matching_close(after, 0).ok_or_else(|| syntax(after))?;
         let expr = after[1..close].trim().to_string();
-        let tail = after[close + 1..].trim();
-        if starts_word(tail, "NOT") && starts_word(after_word(tail, "NOT"), "VALID") {
-            return Err(refusal(
-                "0A000",
-                "ALTER DOMAIN … ADD CONSTRAINT … NOT VALID is not supported: the rows already stored are checked as the constraint is added",
-            ));
+        let mut tail = after[close + 1..].trim();
+        let not_valid = starts_word(tail, "NOT") && starts_word(after_word(tail, "NOT"), "VALID");
+        if not_valid {
+            tail = after_word(after_word(tail, "NOT"), "VALID");
         }
-        return end(tail, DomainAlter::AddCheck { name, expr });
+        return end(tail, DomainAlter::AddCheck { name, expr, not_valid });
     }
     if starts_word(rest, "VALIDATE") && starts_word(after_word(rest, "VALIDATE"), "CONSTRAINT") {
         let (name, r) = name_then(after_word(after_word(rest, "VALIDATE"), "CONSTRAINT"))?;
@@ -389,6 +439,9 @@ fn parse_create(rest: &str) -> Result<DomainStatement, Refusal> {
     // (Read here, not where a stored one is: that one keeps its meaning.)
     if domain.base.starts_with('(') || !crate::core::rql::lock_set::queries_in(&domain.base).is_empty() {
         return Err(refusal("42601", "syntax error at or near \"(\""));
+    }
+    if !domain.not_valid.is_empty() {
+        return Err(refusal("0A000", "CHECK constraints cannot be marked NOT VALID"));
     }
     one_type(&domain.base)?;
     if let Some(default) = &domain.default {
@@ -556,7 +609,7 @@ pub fn parse_definition(name: &str, text: &str) -> Result<Domain, Refusal> {
     if base.is_empty() {
         return Err(refusal("42601", "syntax error in CREATE DOMAIN: no base type"));
     }
-    let mut domain = Domain { name: name.to_string(), base, not_null: false, default: None, checks: Vec::new() };
+    let mut domain = Domain { name: name.to_string(), base, not_null: false, default: None, checks: Vec::new(), not_valid: Vec::new() };
     let mut rest = &text[base_end..];
     let mut pending_name: Option<String> = None;
     let mut auto = 0usize;
@@ -598,8 +651,12 @@ pub fn parse_definition(name: &str, text: &str) -> Result<Domain, Refusal> {
                 auto += 1;
                 n
             });
-            domain.checks.push((check_name, expr));
             rest = &after[close + 1..];
+            if starts_word(rest, "NOT") && starts_word(after_word(rest, "NOT"), "VALID") {
+                rest = after_word(after_word(rest, "NOT"), "VALID");
+                domain.not_valid.push(check_name.clone());
+            }
+            domain.checks.push((check_name, expr));
         } else {
             return Err(refusal(
                 "42601",
@@ -613,13 +670,20 @@ pub fn parse_definition(name: &str, text: &str) -> Result<Domain, Refusal> {
 // ---------------------------------------------------------------------------
 // Storage
 
+/// The registry, read once per process; a read that failed is made again.
 pub async fn ensure_loaded(database: &Arc<Database>) {
+    ensure_loaded_in(database, None).await
+}
+
+/// [`ensure_loaded`] for a statement of `tx`, read as that sees the catalogue:
+/// a statement of its own would wait for ever for a catalogue `tx` has just
+/// made. A name that is rolled back is looked up and not found.
+pub(crate) async fn ensure_loaded_in(database: &Arc<Database>, tx: Option<TxId>) {
     if database.domains.loaded.load(Ordering::Acquire) {
         return;
     }
-    if database.has_table(DOMAIN_TABLE)
-        && let Ok(all) = load(database, None, None).await
-    {
+    if database.has_table(DOMAIN_TABLE) {
+        let Ok(all) = load(database, None, tx).await else { return };
         for d in all {
             database.domains.note(&d.name);
         }
@@ -627,8 +691,100 @@ pub async fn ensure_loaded(database: &Arc<Database>) {
     database.domains.loaded.store(true, Ordering::Release);
 }
 
-/// The domains `tx` sees whose names are in `names`, or all of them.
+/// Adds the names `tx` sees, some of which another node's changes wrote
+/// (`applied_names`).
+pub(crate) async fn add_names(database: &Arc<Database>, tx: Option<TxId>) -> Result<(), String> {
+    // (As stored: one over another that is not noted yet is read alone.)
+    for d in load_own(database, None, tx).await? {
+        database.domains.note(&d.name);
+    }
+    Ok(())
+}
+
+/// How many domains may stand over one another.
+const MOST_OVER: usize = 32;
+
+/// The domains `tx` sees whose names are in `names`, or all of them. One over
+/// another domain is what the two are together: the base type of the inner
+/// one, its checks first and its `NOT NULL`.
 pub async fn load(database: &Arc<Database>, names: Option<&[String]>, tx: Option<TxId>) -> Result<Vec<Domain>, String> {
+    let mut found = load_own(database, names, tx).await?;
+    for domain in &mut found {
+        for _ in 0..MOST_OVER {
+            let Some(base) = domain.base_name().filter(|base| *base != domain.name && database.domains.contains(base)) else { break };
+            let Some(inner) = load_own(database, Some(&[base]), tx).await?.pop() else { break };
+            *domain = over(domain, inner);
+        }
+    }
+    Ok(found)
+}
+
+/// `domain`, whose base type is the domain `inner`, as a domain over what
+/// `inner` is over.
+fn over(domain: &Domain, inner: Domain) -> Domain {
+    Domain {
+        name: domain.name.clone(),
+        base: inner.base,
+        not_null: domain.not_null || inner.not_null,
+        default: domain.default.clone(),
+        checks: inner.checks.into_iter().chain(domain.checks.iter().cloned()).collect(),
+        not_valid: inner.not_valid.into_iter().chain(domain.not_valid.iter().cloned()).collect(),
+    }
+}
+
+/// Of `every`, as [`load_own`] gives them, those over one of `names`, over
+/// such a one and so on, each with what it is over.
+pub(crate) fn standing_over(every: &[Domain], names: &[String]) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    loop {
+        let known = |name: &String| names.contains(name) || out.iter().any(|(domain, _)| domain == name);
+        let next: Vec<(String, String)> = every
+            .iter()
+            .filter(|d| !known(&d.name))
+            .filter_map(|d| Some((d.name.clone(), d.base_name().filter(|base| known(base))?)))
+            .collect();
+        if next.is_empty() {
+            return out;
+        }
+        out.extend(next);
+    }
+}
+
+/// Whether the domain `name` of `every`, or one it is over, is `NOT NULL`,
+/// `but` that one left out.
+pub(crate) fn asks_not_null(every: &[Domain], name: &str, but: &str) -> bool {
+    let mut at = Some(name.to_string());
+    for _ in 0..MOST_OVER {
+        let Some(domain) = at.and_then(|name| every.iter().find(|d| d.name == name)) else { return false };
+        if domain.not_null && domain.name != but {
+            return true;
+        }
+        at = domain.base_name();
+    }
+    false
+}
+
+/// Whether a domain the domain `name` of `every` is over, or one of `outer`,
+/// has a check called `check`. A column's constraint is named by its domain
+/// and the check, so two of one name would be one.
+pub(crate) fn has_check_beside(every: &[Domain], name: &str, outer: &[(String, String)], check: &str) -> bool {
+    let has = |d: &Domain| d.checks.iter().any(|(c, _)| c == check);
+    if outer.iter().any(|(o, _)| every.iter().any(|d| d.name == *o && has(d))) {
+        return true;
+    }
+    let mut at = every.iter().find(|d| d.name == name).and_then(Domain::base_name);
+    for _ in 0..MOST_OVER {
+        let Some(domain) = at.and_then(|name| every.iter().find(|d| d.name == name)) else { return false };
+        if has(domain) {
+            return true;
+        }
+        at = domain.base_name();
+    }
+    false
+}
+
+/// [`load`], each as it was declared.
+pub(crate) async fn load_own(database: &Arc<Database>, names: Option<&[String]>, tx: Option<TxId>) -> Result<Vec<Domain>, String> {
     if !database.has_table(DOMAIN_TABLE) {
         return Ok(Vec::new());
     }
@@ -662,7 +818,7 @@ pub async fn load(database: &Arc<Database>, names: Option<&[String]>, tx: Option
 pub async fn store(database: &Arc<Database>, domain: &Domain, tx: Option<TxId>) -> Result<(), String> {
     use crate::auth::quote;
     if !database.has_table(DOMAIN_TABLE) {
-        crate::core::rql::user_types::run(database, DOMAIN_TABLE_DDL, None).await?;
+        crate::core::rql::user_types::there_now(database, DOMAIN_TABLE, crate::core::rql::user_types::run(database, DOMAIN_TABLE_DDL, None).await)?;
     }
     let sql = format!(
         "INSERT INTO {DOMAIN_TABLE} (name, definition) VALUES ({}, {})",
@@ -680,6 +836,51 @@ pub async fn remove(database: &Arc<Database>, name: &str, tx: Option<TxId>) -> R
         .map(|_| ())
 }
 
+/// The domain and the column that the check `name` over `expression` stands
+/// for, in a table of `fields`. Either name may hold the `__` that stands
+/// between them: the longest column that fits, and that the check reads, is
+/// the one. Cut at the first `__`, the check of a column `a__b` was taken for
+/// one of the column `a`, which `DROP DOMAIN … CASCADE` then dropped.
+pub(crate) fn constraint_parts(
+    name: &str,
+    expression: &str,
+    fields: &[crate::core::row::schema::SchemaField],
+) -> Option<(String, String)> {
+    let rest = name.strip_prefix(CONSTRAINT_PREFIX)?;
+    let found = fields
+        .iter()
+        .filter(|f| !f.is_deleted)
+        .filter_map(|f| Some((column_at(rest, expression, &f.name)?, f.name.as_str())))
+        .max_by_key(|(_, column)| column.len());
+    if let Some((at, column)) = found {
+        return Some((rest[..at].to_string(), column.to_string()));
+    }
+    let (domain, rest) = rest.split_once("__")?;
+    Some((domain.to_string(), rest.split("__").next().unwrap_or(rest).to_string()))
+}
+
+/// Where `__` and `column` stand in `rest`, a check's name after its prefix,
+/// when the check may be that column's.
+pub(crate) fn column_at(rest: &str, expression: &str, column: &str) -> Option<usize> {
+    let mark = format!("__{}", column.to_ascii_lowercase());
+    let rest = rest.to_ascii_lowercase();
+    let own = rest.strip_suffix(OWN_NOT_NULL).and_then(|r| r.strip_suffix("__"));
+    let marker = expression.trim_matches(|c: char| c == '(' || c == ')' || c.is_whitespace()).eq_ignore_ascii_case("true");
+    let at = if own.is_some() || marker {
+        // Nothing follows the column.
+        let whole = own.unwrap_or(&rest);
+        whole.len().checked_sub(mark.len()).filter(|_| whole.ends_with(&mark))?
+    } else {
+        let quoted = expression.contains(&crate::core::rql::views::quote_ident(column));
+        let read = |word: &str| word.eq_ignore_ascii_case(column);
+        if !quoted && !expression.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(read) {
+            return None;
+        }
+        rest.find(&format!("{mark}__"))?
+    };
+    (at > 0).then_some(at)
+}
+
 /// Every domain column: (table, column, domain), from the constraints.
 pub fn domain_columns(database: &Database) -> Vec<(String, String, String)> {
     let mut out: Vec<(String, String, String)> = Vec::new();
@@ -689,11 +890,9 @@ pub fn domain_columns(database: &Database) -> Vec<(String, String, String)> {
             if check.is_deleted {
                 continue;
             }
-            let Some(rest) = check.name.strip_prefix(CONSTRAINT_PREFIX) else { continue };
-            let Some((domain, rest)) = rest.split_once("__") else { continue };
-            let column = rest.split("__").next().unwrap_or(rest).to_string();
-            if !out.iter().any(|(t, c, d)| *t == table && *c == column && d == domain) {
-                out.push((table.clone(), column, domain.to_string()));
+            let Some((domain, column)) = constraint_parts(&check.name, &check.expression, &view.schema().fields) else { continue };
+            if !out.iter().any(|(t, c, d)| *t == table && *c == column && *d == domain) {
+                out.push((table.clone(), column, domain));
             }
         }
     }
@@ -703,20 +902,78 @@ pub fn domain_columns(database: &Database) -> Vec<(String, String, String)> {
 /// A violated domain check as PostgreSQL reports it: 23514, naming the
 /// domain and its constraint.
 pub fn violation(message: &str) -> Option<String> {
-    let at = message.find(&format!("violates check constraint \"{CONSTRAINT_PREFIX}"))?;
-    let name_at = at + "violates check constraint \"".len() + CONSTRAINT_PREFIX.len();
-    let rest = &message[name_at..];
-    let name = &rest[..rest.find('"')?];
+    let name = crate::core::rql::user_types::broken_check(message, CONSTRAINT_PREFIX)?;
     let (domain, rest) = name.split_once("__")?;
     let (_, check) = rest.split_once("__")?;
     Some(format!(
         "value for domain {} violates check constraint \"{check}\"",
-        crate::core::rql::user_types::display_name(domain)
+        crate::core::rql::user_types::told_name(domain)
     ))
+}
+
+/// [`violation`], where the table that `message` names says which column the
+/// check is of: cut at the first `__`, the check of a column `a__b` was
+/// reported as `b__pos_check`.
+pub(crate) fn violation_in(database: &Database, message: &str) -> Option<String> {
+    let name = crate::core::rql::user_types::broken_check(message, CONSTRAINT_PREFIX)?;
+    let (_, rest) = message.split_once("relation \"")?;
+    let (table, _) = rest.split_once('"')?;
+    let view = database.schema_view(table)?;
+    let is_named = |check: &str| check.strip_prefix(CONSTRAINT_PREFIX).is_some_and(|own| own == name);
+    let check = view.schema().checks.iter().find(|c| !c.is_deleted && is_named(&c.name))?;
+    let (domain, column) = constraint_parts(&check.name, &check.expression, &view.schema().fields)?;
+    let own = name.get(domain.len() + 2 + column.len()..)?.strip_prefix("__")?;
+    Some(format!("value for domain {} violates check constraint \"{own}\"", crate::core::rql::user_types::told_name(&domain)))
+}
+
+/// The column a not-null violation names, and its table: `null value in
+/// column "a" of relation "t" violates …`, `column "a" of relation "t"
+/// contains null values`.
+fn null_in(message: &str) -> Option<(&str, &str)> {
+    let rest = message.strip_prefix("null value in ").unwrap_or(message).strip_prefix("column \"")?;
+    let (column, rest) = rest.split_once("\" of relation \"")?;
+    let (table, what) = rest.rsplit_once('"')?;
+    matches!(what, " violates not-null constraint" | " contains null values").then_some((column, table))
+}
+
+/// A NULL a column refused, `message`, as PostgreSQL reports it when the
+/// column is of a domain that is `NOT NULL`: the value is refused as no value
+/// of the domain, before the column is asked. `sql` is the statement, which
+/// says the domain of a column it was adding. `None` for any other message,
+/// and for a column whose own `NOT NULL` it is.
+pub(crate) async fn null_violation(database: &Arc<Database>, message: &str, sql: &str, tx: Option<TxId>) -> Option<String> {
+    let (column, table) = null_in(message)?;
+    if !database.has_table(DOMAIN_TABLE) {
+        return None;
+    }
+    let declared = database.schema_view(table).and_then(|view| {
+        // (A domain with no check is kept by a marker that ends in the column.)
+        view.schema().checks.iter().filter(|c| !c.is_deleted).find_map(|check| {
+            let (domain, own) = constraint_parts(&check.name, &check.expression, &view.schema().fields)?;
+            (own == column).then_some(domain)
+        })
+    });
+    let domain = declared.or_else(|| {
+        let found = crate::core::rql::user_types::column_definitions(sql)?;
+        found.definitions.iter().find_map(|&(start, end)| {
+            let (name, type_start) = crate::core::rql::user_types::column_name_and_type(sql, start, end)?;
+            (name == column).then(|| name_at(&sql[type_start..end])).flatten().map(|(ty, _)| ty)
+        })
+    })?;
+    let defined = load(database, Some(std::slice::from_ref(&domain)), tx).await.ok()?;
+    defined
+        .iter()
+        .any(|d| d.name == domain && d.not_null)
+        .then(|| format!("domain {} does not allow null values", crate::core::rql::user_types::told_name(&domain)))
 }
 
 // ---------------------------------------------------------------------------
 // Rewriting statements
+
+/// Whether a type's name is `written` with the schema `public`.
+fn is_in_public(written: &str) -> bool {
+    written.trim_start().split_once('.').is_some_and(|(schema, _)| fold(schema.trim()) == "public")
+}
 
 /// A domain's name at `sql[at..]`, with where it ends.
 fn domain_at<'d>(sql: &str, at: usize, defs: &'d [Domain]) -> Option<(&'d Domain, usize)> {
@@ -725,8 +982,7 @@ fn domain_at<'d>(sql: &str, at: usize, defs: &'d [Domain]) -> Option<(&'d Domain
     if sql.as_bytes().get(end).is_some_and(|b| is_identifier_byte(*b) || *b == b'.' || *b == b'(' || *b == b'[') {
         return None;
     }
-    let in_public = sql[at..end].trim_start().split_once('.').is_some_and(|(schema, _)| fold(schema.trim()) == "public");
-    if !in_public && crate::core::rql::user_types::is_engines_type(&name) {
+    if !is_in_public(&sql[at..end]) && crate::core::rql::user_types::is_engines_type(&name) {
         return None;
     }
     defs.iter().find(|d| d.name == name).map(|d| (d, end))
@@ -747,39 +1003,6 @@ pub async fn rewrite(database: &Arc<Database>, sql: &str, tx: Option<TxId>) -> R
     rewrite_with(sql, &defs)
 }
 
-/// The queries the domains a declaration names bring into it, by domain:
-/// those of its base type and its checks, and of its default where the
-/// column has none of its own.
-pub(crate) async fn queries_brought(database: &Arc<Database>, sql: &str, tx: Option<TxId>) -> Result<Vec<(String, Vec<String>)>, Refusal> {
-    ensure_loaded(database).await;
-    let mentioned = database.domains.mentioned_in(sql);
-    if mentioned.is_empty() {
-        return Ok(Vec::new());
-    }
-    let defs = load(database, Some(&mentioned), tx).await.map_err(|e| refusal("XX000", e))?;
-    Ok(defs.iter().filter_map(|d| Some((d.name.clone(), brought_by(d, sql)?))).collect())
-}
-
-/// [`queries_brought`] by `domain`; `None` when it brings none.
-fn brought_by(domain: &Domain, sql: &str) -> Option<Vec<String>> {
-    // As each stands in a declaration: a check is written in parentheses.
-    let queries = |part: &str| crate::core::rql::lock_set::queries_in(&format!("({part})"));
-    let mut out = queries(&domain.base);
-    out.extend(domain.checks.iter().flat_map(|(_, expr)| queries(expr)));
-    let of_default = domain.default.as_deref().map(|d| (d, queries(d))).filter(|(_, found)| !found.is_empty());
-    if out.is_empty() && of_default.is_none() {
-        return None;
-    }
-    // (One that cannot be written out is refused where it is.)
-    let text = rewrite_with(sql, std::slice::from_ref(domain)).ok()??;
-    if let Some((default, found)) = of_default
-        && text.matches(default).count() > sql.matches(default).count()
-    {
-        out.extend(found);
-    }
-    (!out.is_empty()).then_some(out)
-}
-
 /// [`rewrite`] over the domains `defs`.
 pub fn rewrite_with(sql: &str, defs: &[Domain]) -> Result<Option<String>, Refusal> {
     if parse_domain_statement(sql).is_some() {
@@ -792,7 +1015,7 @@ pub fn rewrite_with(sql: &str, defs: &[Domain]) -> Result<Option<String>, Refusa
             if let Some((d, _)) = domain_at(sql, *at, defs) {
                 return Err(refusal(
                     "0A000",
-                    format!("changing a column's type to the domain {} is not supported; add a new column of it instead", d.name),
+                    format!("a statement of no session cannot change a column's type to the domain {}", d.name),
                 ));
             }
         }
@@ -930,14 +1153,6 @@ fn checked_cast(
         (head.len() - 4, close + 1, sql[open + 1..cast_at].trim())
     };
     let _ = type_at;
-    // The operand is read once per check: one whose value changes between
-    // readings would be checked as one value and answer another.
-    if crate::core::rql::replicated_values::calls_volatile(operand) {
-        return Err(refusal(
-            "0A000",
-            format!("a cast of a volatile expression to the domain {} is not supported yet", d.name),
-        ));
-    }
     // A `::` operand is a primary expression (`::` binds tightest), written
     // bare so `$1::int` still types its parameter; a CAST's may be any
     // expression, and is parenthesised.
@@ -946,27 +1161,67 @@ fn checked_cast(
     } else {
         format!("(({operand})::{})", d.base)
     };
-    let mut call = format!(
-        "__rdb_domain_value({value}, {}, {}",
-        crate::core::value_codec::quote_sql(&crate::core::rql::user_types::display_name(&d.name)),
-        if d.not_null { "TRUE" } else { "FALSE" }
-    );
-    for (name, expr) in &d.checks {
-        // As a CASE: a condition is no function argument here. A NULL check
-        // passes, as a CHECK constraint's does: `NOT NULL` is NULL, the ELSE.
-        call.push_str(&format!(
-            ", {}, CASE WHEN NOT ({}) THEN 0 ELSE 1 END",
-            crate::core::value_codec::quote_sql(name),
-            value_as(expr, &value)
-        ));
-    }
-    call.push(')');
+    let mut call = check_call(&value, d);
     // A whole select item is named for its type, as PostgreSQL names a cast
     // (`posint`), not for the call that checks it.
     if crate::core::sql_scan::whole_select_item(sql, start, end) {
         call.push_str(&format!(" AS {}", crate::core::rql::user_types::display_name(&d.name)));
     }
     Ok(Some((start, end, call)))
+}
+
+/// `value`, an expression of `d`'s base type, held to what `d` asks of it:
+/// as it is when that is nothing.
+pub(crate) fn checked(value: &str, d: &Domain) -> Result<String, Refusal> {
+    if d.checks.is_empty() && !d.not_null {
+        return Ok(value.to_string());
+    }
+    // Each check holds the value once for every `VALUE`, and a domain over a
+    // domain what that one made of it.
+    let uses = |expr: &str| expr.to_ascii_lowercase().matches("value").count();
+    let copies = 1 + d.checks.iter().map(|(_, expr)| uses(expr)).sum::<usize>();
+    let most = crate::core::stack_limit::most_text(d.checks.iter().map(|(_, expr)| expr.len()).sum());
+    crate::core::stack_limit::fits_text(most.max(value.len().saturating_mul(2)), value.len().saturating_mul(copies))?;
+    Ok(check_call(value, d))
+}
+
+/// The call that answers `value` or fails: see the module's comment.
+fn check_call(value: &str, d: &Domain) -> String {
+    // Put in for each check, it would be checked as one value and answer
+    // another.
+    let once = d.reads_again() && crate::core::rql::replicated_values::calls_volatile(value);
+    let mut call = format!(
+        "__rdb_domain_value({value}, {}, {}",
+        crate::core::value_codec::quote_sql(&crate::core::rql::user_types::told_name(&d.name)),
+        if d.not_null { "TRUE" } else { "FALSE" }
+    );
+    for (name, expr) in &d.checks {
+        if name.starts_with(crate::core::rql::user_types::CONSTRAINT_PREFIX) {
+            call.push_str(&format!(
+                ", {}, {}",
+                crate::core::value_codec::quote_sql(name),
+                crate::core::value_codec::quote_sql(expr)
+            ));
+            continue;
+        }
+        if once {
+            call.push_str(&format!(
+                ", {}, {}",
+                crate::core::value_codec::quote_sql(&format!("{ONCE}{name}")),
+                crate::core::value_codec::quote_sql(expr)
+            ));
+            continue;
+        }
+        // As a CASE: a condition is no function argument here. A NULL check
+        // passes, as a CHECK constraint's does: `NOT NULL` is NULL, the ELSE.
+        call.push_str(&format!(
+            ", {}, CASE WHEN NOT ({}) THEN 0 ELSE 1 END",
+            crate::core::value_codec::quote_sql(name),
+            value_as(expr, value)
+        ));
+    }
+    call.push(')');
+    call
 }
 
 /// Where the operand of the `::` at `at` begins: a literal, a quoted or
@@ -1085,7 +1340,7 @@ mod tests {
     fn domain_statements_parse() {
         assert_eq!(
             posint(),
-            Domain { name: "posint".into(), base: "int".into(), not_null: false, default: None, checks: vec![("posint_check".into(), "VALUE > 0".into())] }
+            Domain { name: "posint".into(), base: "int".into(), not_null: false, default: None, checks: vec![("posint_check".into(), "VALUE > 0".into())], not_valid: vec![] }
         );
         let d = match parse_domain_statement("CREATE DOMAIN \"Code\" AS varchar(10) DEFAULT 'x' NOT NULL CONSTRAINT short CHECK (length(VALUE) < 5) CHECK (VALUE <> '')")
             .unwrap()
@@ -1109,14 +1364,7 @@ mod tests {
     }
 
     #[test]
-    fn a_domain_brings_the_queries_of_its_definition() {
-        let d = parse_definition("d", "text DEFAULT (SELECT v FROM t) CHECK (VALUE IN (SELECT w FROM u))").unwrap();
-        let brought = |sql: &str| brought_by(&d, sql).unwrap_or_default();
-        assert_eq!(brought("CREATE TABLE n (id int, c d)"), ["SELECT w FROM u", "SELECT v FROM t"]);
-        assert_eq!(brought("ALTER TABLE n ADD COLUMN c d DEFAULT 'x'"), ["SELECT w FROM u"]);
-        assert_eq!(brought("CREATE TABLE n (id int, c text DEFAULT 'x'::d)"), ["SELECT w FROM u"]);
-        assert!(brought("CREATE TABLE d (id int)").is_empty());
-        assert_eq!(brought_by(&posint(), "CREATE TABLE n (c posint)"), None);
+    fn a_domains_base_type_is_a_type() {
         for sql in ["CREATE DOMAIN d AS (int)", "CREATE DOMAIN d AS (SELECT v FROM t)", "CREATE DOMAIN d varchar((SELECT 1))"] {
             assert_eq!(parse_domain_statement(sql).unwrap().unwrap_err().0, "42601", "{sql}");
         }
@@ -1138,9 +1386,16 @@ mod tests {
         assert_eq!(alter("alter domain posint drop not null"), d(DomainAlter::DropNotNull));
         assert_eq!(
             alter("ALTER DOMAIN posint ADD CONSTRAINT \"Small\" CHECK (VALUE < (10))"),
-            d(DomainAlter::AddCheck { name: Some("Small".into()), expr: "VALUE < (10)".into() })
+            d(DomainAlter::AddCheck { name: Some("Small".into()), expr: "VALUE < (10)".into(), not_valid: false })
         );
-        assert_eq!(alter("ALTER DOMAIN posint ADD CHECK (VALUE <> 3)"), d(DomainAlter::AddCheck { name: None, expr: "VALUE <> 3".into() }));
+        assert_eq!(
+            alter("ALTER DOMAIN posint ADD CHECK (VALUE <> 3)"),
+            d(DomainAlter::AddCheck { name: None, expr: "VALUE <> 3".into(), not_valid: false })
+        );
+        assert_eq!(
+            alter("ALTER DOMAIN posint ADD CHECK (VALUE < 9) NOT VALID"),
+            d(DomainAlter::AddCheck { name: None, expr: "VALUE < 9".into(), not_valid: true })
+        );
         assert_eq!(
             alter("ALTER DOMAIN posint DROP CONSTRAINT IF EXISTS small CASCADE"),
             d(DomainAlter::DropConstraint { name: "small".into(), if_exists: true })
@@ -1155,7 +1410,6 @@ mod tests {
         assert_eq!(alter("ALTER DOMAIN public.posint OWNER TO postgres"), d(DomainAlter::Nothing));
         assert_eq!(alter("ALTER DOMAIN posint SET SCHEMA public"), d(DomainAlter::Nothing));
         assert_eq!(alter("ALTER DOMAIN posint SET SCHEMA other"), Err("0A000"));
-        assert_eq!(alter("ALTER DOMAIN posint ADD CHECK (VALUE < 9) NOT VALID"), Err("0A000"));
         assert_eq!(alter("ALTER DOMAIN posint FROBNICATE"), Err("42601"));
         assert_eq!(alter("ALTER DOMAIN posint SET NOT NULL extra"), Err("42601"));
         // The name an unnamed check takes: the first free one.
@@ -1269,7 +1523,7 @@ mod tests {
 
     #[test]
     fn a_domain_column_is_its_base_type_with_its_constraints() {
-        let d = vec![posint(), Domain { name: "nn".into(), base: "text".into(), not_null: true, default: Some("'?'".into()), checks: vec![] }];
+        let d = vec![posint(), Domain { name: "nn".into(), base: "text".into(), not_null: true, default: Some("'?'".into()), checks: vec![], not_valid: vec![] }];
         assert_eq!(
             rewrite_with("CREATE TABLE t (id int, x posint, y nn, z nn DEFAULT 'z')", &d).unwrap().as_deref(),
             Some(
@@ -1278,7 +1532,7 @@ mod tests {
                  z text NOT NULL CONSTRAINT \"__domain_nn__z\" CHECK (TRUE) DEFAULT 'z')"
             )
         );
-        let d5 = vec![Domain { name: "five".into(), base: "int".into(), not_null: false, default: Some("5".into()), checks: vec![] }];
+        let d5 = vec![Domain { name: "five".into(), base: "int".into(), not_null: false, default: Some("5".into()), checks: vec![], not_valid: vec![] }];
         assert_eq!(
             rewrite_with("CREATE TABLE t (x five PRIMARY KEY, y int)", &d5).unwrap().as_deref(),
             Some("CREATE TABLE t (x int CONSTRAINT \"__domain_five__x\" CHECK (TRUE) PRIMARY KEY DEFAULT 5, y int)")
@@ -1308,7 +1562,16 @@ mod tests {
         // `-5::posint` is `-(5::posint)`, as PostgreSQL binds it.
         assert_eq!(rewrite_with("SELECT -5::posint", &d).unwrap(), Some(format!("SELECT -{}", checked("5"))));
         assert_eq!(rewrite_with("SELECT 5::posint + 1", &d).unwrap(), Some(format!("SELECT {} + 1", checked("5"))));
-        assert_eq!(rewrite_with("SELECT random()::posint", &d).unwrap_err().0, "0A000");
+        // One that changes is read once.
+        assert_eq!(
+            rewrite_with("SELECT random()::posint + 1", &d).unwrap().as_deref(),
+            Some("SELECT __rdb_domain_value((random()::int), 'posint', FALSE, '__rdb_check:posint_check', 'VALUE > 0') + 1")
+        );
+        let number = |n: i32| crate::core::rql::expr::Value::Data { bytes: n.to_le_bytes().to_vec(), db_type: crate::core::db_type::DbType::I32 };
+        assert_eq!(broken_by("__rdb_check:c", "VALUE > 0 AND VALUE < 9", &number(-4)), Ok(Some("c")));
+        assert_eq!(broken_by("__rdb_check:c", "VALUE > 0 AND VALUE < 9", &number(4)), Ok(None));
+        assert_eq!(broken_by("__rdb_check:c", "VALUE > 0", &crate::core::rql::expr::Value::Null), Ok(None));
+        assert_eq!(broken_by("c", "VALUE > 0", &number(-4)), Ok(None));
         // Nothing to check: the base type alone.
         let d5 = vec![match parse_domain_statement("CREATE DOMAIN five AS int DEFAULT 5").unwrap().unwrap() {
             DomainStatement::Create(d) => d,

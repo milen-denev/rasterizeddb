@@ -26,6 +26,9 @@ const MOST_KEPT: usize = 4 << 20;
 /// What is taken to be usable below the first check where the platform does
 /// not say how large the stack is.
 const UNKNOWN: usize = 1 << 20;
+/// The most one statement run inside another is given above the part kept
+/// free ([`low_for_a_statement`]). A trigger's body takes some 170 KB.
+const MOST_A_STATEMENT: usize = 1 << 20;
 
 thread_local! {
     /// The address below which this thread's stack is "low"; `usize::MAX`
@@ -55,23 +58,23 @@ pub fn low() -> bool {
 #[cold]
 #[inline(never)]
 fn measure(at: usize) -> usize {
-    let (floor, kept) = match bounds() {
-        Some((lowest, size)) if size > 0 && at > lowest && at - lowest <= size => {
-            let kept = (size / 8).min(MOST_KEPT);
-            (lowest + kept, kept)
-        }
-        _ => (at.saturating_sub(UNKNOWN), UNKNOWN / 2),
+    let (floor, size) = match bounds() {
+        Some((lowest, size)) if size > 0 && at > lowest && at - lowest <= size => (lowest + (size / 8).min(MOST_KEPT), size),
+        _ => (at.saturating_sub(UNKNOWN), UNKNOWN),
     };
     FLOOR.with(|f| f.set(floor));
+    // The larger of what one statement may take and half of what is kept.
     // (Frames are some ten times as large in a build without optimization.)
-    let statement = if cfg!(debug_assertions) { kept } else { kept / 2 };
-    FLOOR_OF_STATEMENTS.with(|f| f.set(floor + statement));
+    let kept = (size / 8).min(MOST_KEPT);
+    let a_statement = if cfg!(debug_assertions) { kept } else { (size / 8).min(MOST_A_STATEMENT).max(kept / 2) };
+    FLOOR_OF_STATEMENTS.with(|f| f.set(floor + a_statement));
     floor
 }
 
 /// [`low`] for a statement about to run inside another one, as a trigger's
 /// does: it stops while there is still room for what one statement uses, so
-/// that the end is this answer and not an unwind out of the middle of it.
+/// that the end is this answer and not an unwind out of the middle of it:
+/// many walkers inside a statement can only unwind ([`must`]).
 /// A level of these takes some 60 to 100 KB of stack.
 #[inline]
 pub fn low_for_a_statement() -> bool {
@@ -203,8 +206,16 @@ pub fn most_text(original: usize) -> usize {
 #[inline]
 pub fn must_fit_text(most: usize, bytes: usize) {
     if bytes > most {
-        unwind_with("54000: the statement is too long once its shorthands are written out".to_string());
+        unwind_with(format!("54000: {TOO_LONG}"));
     }
+}
+
+const TOO_LONG: &str = "the statement is too long once its shorthands are written out";
+
+/// [`must_fit_text`] for a rewrite that can fail.
+#[inline]
+pub(crate) fn fits_text(most: usize, bytes: usize) -> Result<(), (&'static str, String)> {
+    if bytes > most { Err(("54000", TOO_LONG.to_string())) } else { Ok(()) }
 }
 
 /// What a level of a tree costs the walks over it that ask nothing: above
@@ -227,6 +238,32 @@ pub fn must_spare(levels: usize) {
     }
 }
 
+thread_local! {
+    /// How many statements the one being parsed on this thread is inside.
+    static BLOCKS: Cell<u32> = const { Cell::new(0) };
+}
+
+/// One statement of a program inside another (a block, a branch, a loop's
+/// body), left when dropped.
+pub(crate) struct Inside(());
+
+/// For the parser of a program's statements, at each: at most `most` of them
+/// one inside the other. What runs them takes far more stack a level than
+/// what parses them, and lets go of them again.
+pub(crate) fn inside(most: u32) -> Result<Inside, String> {
+    if BLOCKS.get() >= most || low() {
+        return Err(exceeded());
+    }
+    BLOCKS.set(BLOCKS.get() + 1);
+    Ok(Inside(()))
+}
+
+impl Drop for Inside {
+    fn drop(&mut self) {
+        BLOCKS.set(BLOCKS.get() - 1);
+    }
+}
+
 /// The error a caught panic carries, when it is [`must`]'s or
 /// [`unwind_with`]'s; `None` for a real one.
 pub fn said(payload: &(dyn std::any::Any + Send)) -> Option<&str> {
@@ -240,7 +277,7 @@ pub(crate) fn error_of(payload: &(dyn std::any::Any + Send)) -> String {
         Some(message) => message.to_string(),
         None => {
             log::error!("a statement panicked; it is answered as failed");
-            "internal error: the statement panicked and was rolled back".to_string()
+            crate::core::rql::executor::panic_answer(payload).to_string()
         }
     }
 }
@@ -249,6 +286,14 @@ pub(crate) fn error_of(payload: &(dyn std::any::Any + Send)) -> String {
 /// up on `Err`.
 pub(crate) fn caught<T, F: std::future::Future<Output = Result<T, String>>>(work: F) -> Caught<F> {
     Caught(work)
+}
+
+/// [`caught`] for a computation that waits for nothing: one made between a
+/// storage transaction's begin and its end, which must be given up on every
+/// way out.
+#[inline]
+pub(crate) fn caught_now<T>(work: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).unwrap_or_else(|payload| Err(error_of(&*payload)))
 }
 
 /// [`caught`] for a work that says its error in another way.
@@ -604,6 +649,25 @@ mod tests {
         };
         assert!(on(1 << 20, 100));
         assert!(!on(1 << 20, 1 << 20));
+    }
+
+    /// Where another statement is refused, what the last one runs still has
+    /// room.
+    #[test]
+    fn another_statement_is_refused_before_the_stack_is_low() {
+        fn nest(level: usize) -> (usize, bool) {
+            if low_for_a_statement() {
+                return (level, low());
+            }
+            let kept = std::hint::black_box([level as u8; 512]);
+            let below = nest(level + 1);
+            std::hint::black_box(&kept);
+            below
+        }
+        for size in [2 << 20, 32 << 20] {
+            let (levels, was_low) = std::thread::Builder::new().stack_size(size).spawn(|| nest(0)).unwrap().join().unwrap();
+            assert!(levels > 50 && !was_low, "{size}: {levels} {was_low}");
+        }
     }
 
     #[test]

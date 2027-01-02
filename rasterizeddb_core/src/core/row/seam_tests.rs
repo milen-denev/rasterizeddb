@@ -38,10 +38,16 @@ const SCHEMA_ONLY: &[&str] = &[
     "cleared_below_for_tests",
     "scope_cache_to_database",
     "enable_versioning",
+    "transactions",
     "visibility_for",
     // The statement snapshot over `visibility_for`, and the cache counters:
     // all on `Table`, none on its data.
     "read_visibility_for",
+    "shared_visibility_for",
+    // What a block that emptied the table reads it by, asked of the
+    // transactions; and the caches' own counter.
+    "renewed",
+    "invalidate_query_caches",
     // The snapshot a write's statement read under (`statement_snapshot::
     // kept`): on `Table`, none on its data.
     "statement_visibility",
@@ -49,22 +55,34 @@ const SCHEMA_ONLY: &[&str] = &[
     "cache_generation",
     // Whether its scans use the query cache: read off the schema's name.
     "caches_queries",
-    "is_statement_relation",
     "write_generation",
     "visibility_now_for",
+    // Where a write looks, by the count of compactions, a field every table
+    // has.
+    "slots_from",
+    "first_slot_within",
     "version_horizon",
     "forget_horizon",
     "register_unique_key",
     "dead_stamps",
     "in_place_column_updates",
     "is_shell",
+    // Read off the schema, and an atomic of the `Table` itself.
+    "is_statement_relation",
+    "last_writer",
+    "writer_mark",
     // The columnar result cache's mark and a load's notice of a write:
     // atomics and caches on `Table`, none on its data.
     "unchanged_mark",
     "mark_unchanged",
     "note_columnar_write",
-    // The database a change stream knows the table by: its cache scope.
+    // The database a change stream or a Raft group knows the table by: its
+    // cache scope. And its columns as the stream is told of them: its schema.
     "stream_database",
+    "shard_database",
+    "stream_layout",
+    // What an UPDATE assigns a row it is given, held to the schema's limits.
+    "assign_to",
     // A loaded row's text lengths, held to the schema's limits.
     "hold_loaded",
     // Whether a clause fixes a key by equality: read from the clause and
@@ -109,6 +127,7 @@ const CALLED_ON_SHELL: &[&str] = &[
     "ledger_rows",
     "ledger_versions",
     "compact",
+    "compact_permitted",
     "vacuum_stats",
     "reclaimable_bytes",
     "vacuum_enabled",
@@ -116,6 +135,11 @@ const CALLED_ON_SHELL: &[&str] = &[
     "locate_row_by_id",
     "reading",
     "delete_waiting_rows",
+    "slots_from_here",
+    "stamp_replaced",
+    "delete_row_like",
+    "delete_rows_alike",
+    "sooner_one_by_one",
     "filters_ready",
     "wait_indexes_ready",
     "wait_filters_ready",
@@ -129,7 +153,9 @@ const CALLED_ON_SHELL: &[&str] = &[
     "insert_row",
     "insert_row_in_txn",
     "insert_conflict_in_txn",
+    "key_held_twice",
     "insert_version",
+    "insert_version_of_group",
     "query_row",
     "count_rows_in_txn",
     "count_rows_with_visibility",
@@ -147,6 +173,7 @@ const CALLED_ON_SHELL: &[&str] = &[
     "delete_rows",
     "delete_rows_in_txn",
     "delete_rows_as_of",
+    "delete_row_like",
     "update_rows",
     "update_rows_in_txn",
     "update_rows_with_expressions",
@@ -497,9 +524,12 @@ async fn a_shell_refuses_every_data_method() {
     expect("reserve_insert_id", unit(shell.reserve_insert_id().await));
     expect("neutralize_aborted_now", unit(shell.neutralize_aborted_now().await));
     expect("vacuum_now", unit(shell.vacuum_now().await));
-    expect("ledger_rows", unit(shell.ledger_rows().await));
+    expect("ledger_rows", unit(shell.ledger_rows("", &shell.visibility_now_for(FROZEN_TX)).await));
     expect("ledger_versions", unit(shell.ledger_versions(0).await));
     expect("compact", unit(shell.compact().await));
+    let permit = crate::core::vacuum::CompactionPermit::wait().await.expect("the permit");
+    expect("compact_permitted", unit(shell.compact_permitted(&permit).await));
+    drop(permit);
     expect("vacuum_stats", unit(shell.vacuum_stats()));
     expect("reclaimable_bytes", unit(shell.reclaimable_bytes()));
     expect("vacuum_enabled", unit(shell.vacuum_enabled()));
@@ -508,7 +538,21 @@ async fn a_shell_refuses_every_data_method() {
     #[cfg(feature = "columnar")]
     {
         expect("reading", unit(shell.reading()));
-        expect("delete_waiting_rows", unit(shell.delete_waiting_rows(1, vis()).await));
+        expect("delete_waiting_rows", unit(shell.delete_waiting_rows(1, vis(), None, None).await));
+        expect("stamp_replaced", unit(shell.stamp_replaced(1, &vis(), &vis()).await));
+        expect("slots_from_here", unit(shell.slots_from_here().await));
+    }
+    #[cfg(feature = "sharding_raft")]
+    {
+        let like = crate::core::row::identifying_key::RowAsWritten::of(&shell.schema, |_| Some(&[])).unwrap();
+        expect("delete_row_like", unit(shell.delete_row_like("", &like, FROZEN_TX, None).await));
+        let mut alike = crate::core::shard::alike::Alike::of(&shell.schema, &[]).unwrap();
+        expect("delete_rows_alike", unit(shell.delete_rows_alike(&mut alike, FROZEN_TX).await));
+        expect("sooner_one_by_one", unit(shell.sooner_one_by_one(1, "").await));
+    }
+    #[cfg(not(feature = "sharding_raft"))]
+    for name in ["delete_row_like", "delete_rows_alike", "sooner_one_by_one"] {
+        expect(name, unit(shell.data()));
     }
     expect("filters_ready", unit(shell.filters_ready()));
     expect("wait_indexes_ready", unit(shell.wait_indexes_ready(std::time::Duration::from_millis(1)).await));
@@ -525,7 +569,10 @@ async fn a_shell_refuses_every_data_method() {
     expect("insert_row", unit(shell.insert_row(row(1)).await));
     expect("insert_row_in_txn", unit(shell.insert_row_in_txn(row(1), FROZEN_TX).await));
     expect("insert_conflict_in_txn", unit(shell.insert_conflict_in_txn(row(1), FROZEN_TX).await));
+    expect("key_held_twice", unit(shell.key_held_twice("", &[], FROZEN_TX).await));
     expect("insert_version", unit(shell.insert_version(row(1), FROZEN_TX, crate::core::mvcc::transaction::NO_TX).await));
+    #[cfg(feature = "columnar")]
+    expect("insert_version_of_group", unit(shell.insert_version_of_group(row(1), FROZEN_TX, crate::core::mvcc::transaction::NO_TX).await));
     expect(
         "query_row",
         unit(shell.query_row("", &fields, fetch(&shell), fetch(&shell), None, None).await),
@@ -620,6 +667,11 @@ async fn a_shell_refuses_every_data_method() {
         "delete_rows_as_of",
         unit(shell.delete_rows_as_of("id = 1", fetch(&shell), None, FROZEN_TX, Some(vis()), None).await),
     );
+    #[cfg(feature = "sharding_raft")]
+    {
+        let like = crate::core::row::identifying_key::RowAsWritten::of(&shell.schema, |_| Some(&[0u8][..])).unwrap();
+        expect("delete_row_like", unit(shell.delete_row_like("id = 1", &like, FROZEN_TX, Some(vis())).await));
+    }
     let set = || {
         let mut s = SmallVec::new();
         s.push(payload(b"w", 1, DbType::STRING));

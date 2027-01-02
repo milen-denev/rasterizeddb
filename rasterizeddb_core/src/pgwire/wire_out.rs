@@ -364,10 +364,11 @@ pub(super) fn encode_cell_text(
             let Ok(raw) = <[u8; 8]>::try_from(bytes) else {
                 return false;
             };
-            vc::format_timestamp_us_into(i64::from_le_bytes(raw), out);
             // A `timestamp` (without time zone) has no offset to show.
             if *db_type == DbType::DATETIME {
-                out.extend_from_slice(b"+00");
+                vc::show_timestamptz_into(i64::from_le_bytes(raw), out);
+            } else {
+                vc::format_timestamp_us_into(i64::from_le_bytes(raw), out);
             }
             true
         }
@@ -521,10 +522,7 @@ pub(super) fn encode_cell_binary(
                 return false;
             };
             let us = i64::from_le_bytes(raw);
-            out.extend_from_slice(
-                &us.wrapping_sub(crate::core::value_codec::PG_EPOCH_OFFSET_US)
-                    .to_be_bytes(),
-            );
+            out.extend_from_slice(&crate::core::value_codec::timestamp_wire_us(us).to_be_bytes());
             true
         }
         DbType::JSONB => {

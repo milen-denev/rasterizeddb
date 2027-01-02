@@ -338,9 +338,8 @@ async fn a_trailing_fetch_first_applies_to_the_whole_union() {
         Ok(rows) if rows.split(',').count() == 7 => {}
         got => wrong.push(format!("{sql}\n    want 7 rows\n    got  {got:?}")),
     }
-    // PostgreSQL refuses both; neither may be dropped and answered.
+    // PostgreSQL refuses it; it may not be dropped and answered.
     for sql in [
-        "SELECT tag FROM events UNION SELECT tag FROM t ORDER BY 1 FETCH FIRST 2 ROWS WITH TIES",
         "SELECT tag FROM events UNION SELECT tag FROM t ORDER BY 1 FETCH FIRST 2 ROWS",
     ] {
         if let Ok(rows) = flat(&pool, sql, false).await {

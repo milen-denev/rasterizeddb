@@ -113,7 +113,7 @@ async fn session_rows(
     let was_client = std::mem::replace(&mut state.client_text, client_text);
     let was_capturing = std::mem::replace(&mut state.native_capture, false);
     let kept_result = state.native_result.take();
-    let ran = internal_run(Box::pin(execute_single_statement(database, state, &mut sink, sql, &[], true))).await;
+    let ran = internal_run(Box::pin(execute_inner_statement(database, state, &mut sink, sql, &[], true))).await;
     state.native_capture = was_capturing;
     state.native_result = kept_result;
     state.view_internal = was_internal;

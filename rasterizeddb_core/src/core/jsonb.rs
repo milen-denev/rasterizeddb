@@ -1265,6 +1265,8 @@ pub fn key_exists(doc: &[u8], key: &str) -> Option<bool> {
         TAG_OBJ => Some(get_key(doc, key).is_some()),
         TAG_ARR => {
             let a = Composite::of(doc, ARR_ENTRY)?;
+            // Asked for each key of a list.
+            crate::core::cancel::must_turn(a.count * 8);
             for at in 0..a.count {
                 let element = a.element(doc, at)?;
                 if element.first() == Some(&TAG_STR)
@@ -1326,6 +1328,7 @@ impl Composite {
 /// containers.
 fn nested_contains(outer: &[u8], inner: &[u8]) -> Option<bool> {
     crate::core::stack_limit::must();
+    crate::core::cancel::must_turn(64);
     let (o, i) = (*outer.first()?, *inner.first()?);
     match (o, i) {
         (TAG_OBJ, TAG_OBJ) => object_contains(outer, inner),
@@ -1402,6 +1405,8 @@ fn array_contains(outer: &[u8], inner: &[u8]) -> Option<bool> {
 /// Whether an array holds an element equal to `scalar`. Only the scalar
 /// elements are candidates: `[[2]]` does not hold `2`.
 fn array_has_scalar(a: &Composite, outer: &[u8], scalar: &[u8]) -> Option<bool> {
+    // Asked for each scalar of the other side.
+    crate::core::cancel::must_turn(a.count * 8);
     for at in 0..a.count {
         let have = a.element(outer, at)?;
         if !is_container(*have.first()?) && scalar_eq(have, scalar)? {
@@ -2187,6 +2192,98 @@ fn set_at(doc: &[u8], path: &[String], at: usize, value: &[u8], create: bool) ->
     }
 }
 
+/// `doc['a'][3] = value`, PostgreSQL's assignment to a subscript: as
+/// [`set_path`], except that what the path has and the document has not is
+/// made (an array for a step that is a number, its missing elements `null`),
+/// a negative index before the start is refused, and so is a step into a
+/// scalar.
+pub fn assign_path(doc: &[u8], path: &[String], value: &[u8]) -> Result<Vec<u8>, String> {
+    if path.is_empty() {
+        return Ok(value.to_vec());
+    }
+    assign_at(doc, path, 0, value)
+}
+
+/// The most elements an assignment past an array's end may add before it.
+const MOST_ADDED: usize = 1 << 22;
+
+fn nulls_added(count: usize) -> Result<usize, String> {
+    if count > MOST_ADDED {
+        return Err(format!("number of jsonb array elements exceeds the maximum allowed ({MOST_ADDED})"));
+    }
+    Ok(count)
+}
+
+fn assign_at(doc: &[u8], path: &[String], at: usize, value: &[u8]) -> Result<Vec<u8>, String> {
+    crate::core::stack_limit::check()?;
+    use std::borrow::Cow;
+    let step = &path[at];
+    let inside = |member: &[u8]| if at + 1 == path.len() { Ok(value.to_vec()) } else { assign_at(member, path, at + 1, value) };
+    match doc.first() {
+        Some(&TAG_OBJ) => {
+            let o = Composite::of(doc, OBJ_ENTRY).ok_or(UNREADABLE)?;
+            let mut entries: Vec<(&[u8], Cow<'_, [u8]>)> = Vec::with_capacity(o.count + 1);
+            let mut found = false;
+            for i in 0..o.count {
+                let (key, member) = o.entry(doc, i).ok_or(UNREADABLE)?;
+                if key == step.as_bytes() {
+                    found = true;
+                    entries.push((key, Cow::Owned(inside(member)?)));
+                } else {
+                    entries.push((key, Cow::Borrowed(member)));
+                }
+            }
+            if !found {
+                let place = entries.partition_point(|(k, _)| *k < step.as_bytes());
+                entries.insert(place, (step.as_bytes(), Cow::Owned(made(path, at + 1, value)?)));
+            }
+            Ok(build_object(&entries))
+        }
+        Some(&TAG_ARR) => {
+            let a = Composite::of(doc, ARR_ENTRY).ok_or(UNREADABLE)?;
+            let index: i32 = step
+                .trim_start()
+                .parse()
+                .map_err(|_| format!("path element at position {} is not an integer: \"{}\"", at + 1, step))?;
+            let mut items: Vec<Cow<'_, [u8]>> =
+                (0..a.count).map(|i| a.element(doc, i).map(Cow::Borrowed).ok_or(UNREADABLE)).collect::<Result<_, _>>()?;
+            let position = if index < 0 { i64::from(index) + items.len() as i64 } else { i64::from(index) };
+            if position < 0 {
+                return Err(format!("path element at position {} is out of range: {}", at + 1, index));
+            }
+            let position = position as usize;
+            if position < items.len() {
+                items[position] = Cow::Owned(inside(&items[position])?);
+            } else {
+                nulls_added(position - items.len())?;
+                let null: &[u8] = &[TAG_NULL];
+                items.resize(position, Cow::Borrowed(null));
+                items.push(Cow::Owned(made(path, at + 1, value)?));
+            }
+            Ok(build_array(&items))
+        }
+        _ => Err("cannot replace existing key".to_string()),
+    }
+}
+
+/// `value` in the objects and arrays that `path` names from `from` on.
+fn made(path: &[String], from: usize, value: &[u8]) -> Result<Vec<u8>, String> {
+    use std::borrow::Cow;
+    let mut out = value.to_vec();
+    for step in path[from..].iter().rev() {
+        out = match step.trim_start().parse::<i32>() {
+            Ok(index) => {
+                let null: &[u8] = &[TAG_NULL];
+                let mut items: Vec<Cow<'_, [u8]>> = vec![Cow::Borrowed(null); nulls_added(index.max(0) as usize)?];
+                items.push(Cow::Owned(out));
+                build_array(&items)
+            }
+            Err(_) => build_object(&[(step.as_bytes(), Cow::Owned(out))]),
+        };
+    }
+    Ok(out)
+}
+
 /// `jsonb_insert(doc, path, value, insert_after)`, PostgreSQL's: `value`
 /// added where `path` ends. In an array it goes before the element the last
 /// step names (after it when `insert_after`); an index past either end
@@ -2889,6 +2986,27 @@ pub fn looks_encoded(bytes: &[u8]) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn only_parens_around_the_whole_are_stripped() {
+        for (text, inside) in [
+            ("a", "a"),
+            (" (a) ", "a"),
+            ("( ( (a -> (1)) ) )", "a -> (1)"),
+            ("((a)->(b))", "(a)->(b)"),
+            ("(a)->(b)", "(a)->(b)"),
+            ("((a) )", "a"),
+            ("()", ""),
+            ("(())", ""),
+            ("((a)", "((a)"),
+            ("(a))", "(a))"),
+            ("((é) x)", "(é) x"),
+        ] {
+            assert_eq!(strip_outer_parens(text), inside, "{text}");
+        }
+        let deep = format!("{}a{}", "(".repeat(100_000), ")".repeat(100_000));
+        assert_eq!(strip_outer_parens(&deep), "a");
+    }
 
     fn round_trip(text: &str) {
         let value: Value = serde_json::from_str(text).expect("the test document parses");
@@ -3712,33 +3830,50 @@ pub fn upgrade_legacy_index_key(key: &str) -> Option<String> {
 }
 
 fn strip_outer_parens(text: &str) -> &str {
-    let mut current = text.trim();
-    loop {
-        if !current.starts_with('(') || !current.ends_with(')') {
-            return current;
-        }
-        // Only strip when the opening paren is the one the closing paren
-        // matches — `(a)->(b)` must not lose its middle.
-        let mut depth = 0usize;
-        let mut matched_at_end = false;
-        for (index, byte) in current.bytes().enumerate() {
-            match byte {
-                b'(' => depth += 1,
-                b')' => {
-                    depth -= 1;
+    let text = text.trim();
+    if !text.starts_with('(') || !text.ends_with(')') {
+        return text;
+    }
+    // Where each of the parens the text opens with closes, in one pass:
+    // `((((a))))` read once a layer took the square of its depth.
+    let mut inside = text;
+    let mut layers = 0usize;
+    while let Some(rest) = inside.strip_prefix('(') {
+        inside = rest.trim_start();
+        layers += 1;
+    }
+    let from = text.len() - inside.len();
+    let mut closes = vec![usize::MAX; layers];
+    let (mut depth, mut unclosed) = (layers, layers);
+    for (index, byte) in inside.bytes().enumerate() {
+        match byte {
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth < unclosed {
+                    unclosed = depth;
+                    closes[depth] = from + index;
                     if depth == 0 {
-                        matched_at_end = index == current.len() - 1;
                         break;
                     }
                 }
-                _ => {}
             }
+            _ => {}
         }
-        if !matched_at_end {
-            return current;
-        }
-        current = current[1..current.len() - 1].trim();
     }
+    // Only strip when the opening paren is the one the closing paren
+    // matches — `(a)->(b)` must not lose its middle.
+    let mut current = text;
+    let mut start = 0usize;
+    for close in closes {
+        if close != start + current.len() - 1 {
+            break;
+        }
+        let inner = current[1..current.len() - 1].trim_start();
+        start += current.len() - 1 - inner.len();
+        current = inner.trim_end();
+    }
+    current
 }
 
 /// A path whose column carries a relation qualifier, `t.doc->>'k'`: the

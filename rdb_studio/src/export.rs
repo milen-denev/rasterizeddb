@@ -16,10 +16,16 @@ pub enum Format {
     Markdown,
     /// `INSERT` statements that would recreate the rows.
     Inserts,
+    /// Tab-separated, which a spreadsheet pastes into its cells.
+    Tsv,
 }
 
+/// The table INSERTs name when the rows came from no one table.
+pub const NO_TABLE: &str = "table_name";
+
 impl Format {
-    pub const ALL: [Format; 4] = [Format::Csv, Format::Json, Format::Markdown, Format::Inserts];
+    pub const ALL: [Format; 5] =
+        [Format::Csv, Format::Tsv, Format::Json, Format::Markdown, Format::Inserts];
 
     /// The extension a file of this kind takes.
     pub fn extension(&self) -> &'static str {
@@ -28,6 +34,7 @@ impl Format {
             Format::Json => "json",
             Format::Markdown => "md",
             Format::Inserts => "sql",
+            Format::Tsv => "tsv",
         }
     }
 
@@ -37,6 +44,7 @@ impl Format {
             Format::Json => "JSON",
             Format::Markdown => "MD",
             Format::Inserts => "INSERTS",
+            Format::Tsv => "TSV",
         }
     }
 }
@@ -51,6 +59,7 @@ pub fn render(grid: &Grid, format: Format, table: &str) -> String {
         Format::Json => to_json(grid),
         Format::Markdown => to_markdown(grid),
         Format::Inserts => to_inserts(grid, table),
+        Format::Tsv => to_tsv(grid),
     }
 }
 
@@ -74,6 +83,26 @@ pub fn to_csv(grid: &Grid) -> String {
             })
             .collect();
         out.push_str(&line.join(","));
+        out.push('\n');
+    }
+    out
+}
+
+/// Tab-separated values as spreadsheets paste them: a field holding a tab, a
+/// line break or a quote is quoted, and NULL is an empty cell.
+pub fn to_tsv(grid: &Grid) -> String {
+    let field = |value: &str| {
+        if value.contains(['\t', '\n', '\r', '"']) {
+            format!("\"{}\"", value.replace('"', "\"\""))
+        } else {
+            value.to_string()
+        }
+    };
+    let mut out = grid.columns.iter().map(|c| field(c)).collect::<Vec<_>>().join("\t");
+    out.push('\n');
+    for row in &grid.rows {
+        let line: Vec<String> = row.iter().map(|v| v.as_deref().map(field).unwrap_or_default()).collect();
+        out.push_str(&line.join("\t"));
         out.push('\n');
     }
     out

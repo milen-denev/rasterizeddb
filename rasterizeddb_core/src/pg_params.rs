@@ -30,6 +30,9 @@ pub const OID_INT2: i32 = 21;
 pub const OID_INT4: i32 = 23;
 pub const OID_TEXT: i32 = 25;
 pub const OID_OID: i32 = 26;
+pub const OID_XID: i32 = 28;
+pub const OID_CID: i32 = 29;
+pub const OID_XID8: i32 = 5069;
 pub const OID_FLOAT4: i32 = 700;
 pub const OID_FLOAT8: i32 = 701;
 pub const OID_BPCHAR: i32 = 1042;
@@ -83,7 +86,7 @@ pub fn oid_to_db_type(oid: i32) -> Option<DbType> {
         OID_BOOL => DbType::BOOL,
         OID_INT2 => DbType::I16,
         OID_INT4 | OID_OID => DbType::I32,
-        OID_INT8 => DbType::I64,
+        OID_INT8 | OID_XID | OID_CID | OID_XID8 => DbType::I64,
         OID_FLOAT4 => DbType::F32,
         OID_FLOAT8 => DbType::F64,
         OID_TEXT | OID_VARCHAR | OID_BPCHAR | OID_NAME | OID_BYTEA => DbType::STRING,
@@ -103,7 +106,17 @@ pub fn oid_to_db_type(oid: i32) -> Option<DbType> {
 /// bodies, and comments are left alone, so a statement that merely *mentions*
 /// `$1` in text is not corrupted.
 pub fn inline_params(sql: &str, params: &[BoundParam]) -> Result<String, String> {
-    inline_params_where(sql, params, false, true)
+    inline_params_where(sql, params, false, true, None)
+}
+
+/// Whether what is given to the function of a name tells which one is called.
+pub(crate) type Told<'a> = &'a dyn Fn(&str) -> bool;
+
+/// [`inline_params`], for a statement that may call a function told by the
+/// types it is given, `told` of its name: a value given to one is written with
+/// its type, or `f($1::text)` would call another `f`.
+pub(crate) fn inline_params_told(sql: &str, params: &[BoundParam], told: Option<Told<'_>>) -> Result<String, String> {
+    inline_params_where(sql, params, false, true, told)
 }
 
 /// The text a `Describe` of the *statement* reads, with its parameters'
@@ -119,7 +132,7 @@ pub fn inline_params(sql: &str, params: &[BoundParam]) -> Result<String, String>
 /// inlined as a value of its type (`statement_stand_in`), the way Bind
 /// inlines one. `None` when a parameter's type has no stand-in: then
 /// [`statement_select_items_text`].
-pub fn statement_describe_text(sql: &str, oids: &[i32]) -> Option<String> {
+pub(crate) fn statement_describe_text(sql: &str, oids: &[i32], told: Option<Told<'_>>) -> Option<String> {
     if oids.is_empty() {
         return None;
     }
@@ -127,7 +140,7 @@ pub fn statement_describe_text(sql: &str, oids: &[i32]) -> Option<String> {
         .iter()
         .map(|&oid| statement_stand_in(oid).map(|v| BoundParam { value: Some(v.as_bytes().to_vec()), format: 0, oid }))
         .collect::<Option<_>>()?;
-    let out = inline_params_where(sql, &values, false, true).ok()?;
+    let out = inline_params_where(sql, &values, false, true, told).ok()?;
     (out != sql).then_some(out)
 }
 
@@ -140,28 +153,54 @@ pub fn statement_select_items_text(sql: &str, oids: &[i32]) -> Option<String> {
         return None;
     }
     let nulls: Vec<BoundParam> = oids.iter().map(|&oid| BoundParam { value: None, format: 0, oid }).collect();
-    let out = inline_params_where(sql, &nulls, true, true).ok()?;
+    let out = inline_params_where(sql, &nulls, true, true, None).ok()?;
     (out != sql).then_some(out)
 }
 
 /// A value of `oid`'s type, in text format, that inlines as any value of the
 /// type does: a small number (one, so a division by it describes), a short
-/// string, a date. `None` for a type whose values inline in more than one
-/// shape (JSON, arrays, byte strings).
+/// string, a date, an empty array or document. `None` for a type not bound
+/// here.
 fn statement_stand_in(oid: i32) -> Option<&'static str> {
     Some(match oid {
-        OID_INT2 | OID_INT4 | OID_INT8 | OID_OID | OID_NUMERIC | OID_FLOAT4 | OID_FLOAT8 => "1",
+        OID_INT2 | OID_INT4 | OID_INT8 | OID_OID | OID_XID | OID_CID | OID_XID8 | OID_NUMERIC | OID_FLOAT4 | OID_FLOAT8 => "1",
         OID_BOOL => "t",
         0 | OID_TEXT | OID_VARCHAR | OID_BPCHAR | OID_NAME | OID_CHAR => "1",
         OID_DATE => "2000-01-01",
         OID_TIMESTAMP => "2000-01-01 00:00:00",
         OID_TIMESTAMPTZ => "2000-01-01 00:00:00+00",
         OID_UUID => "00000000-0000-0000-0000-000000000000",
+        OID_TIME => "00:00:00",
+        OID_TIMETZ => "00:00:00+00",
+        OID_INTERVAL => "00:00:00",
+        OID_JSON | OID_JSONB => "{}",
+        OID_BYTEA => "\\x00",
+        OID_INET => "10.0.0.1",
+        OID_CIDR => "10.0.0.0/8",
+        OID_MACADDR => "00:00:00:00:00:00",
+        OID_MACADDR8 => "00:00:00:00:00:00:00:00",
+        OID_VARBIT => "1",
+        OID_POINT => "(0,0)",
+        OID_LSEG => "[(0,0),(1,1)]",
+        OID_PATH => "((0,0),(1,1))",
+        OID_BOX => "(1,1),(0,0)",
+        OID_POLYGON => "((0,0),(1,1))",
+        OID_LINE => "{1,2,3}",
+        OID_CIRCLE => "<(0,0),1>",
+        OID_INT4RANGE | OID_INT8RANGE | OID_NUMRANGE | OID_TSRANGE | OID_TSTZRANGE | OID_DATERANGE => "empty",
+        OID_TSVECTOR => "a",
+        _ if array_element_oid(oid).is_some() => "{}",
         _ => return None,
     })
 }
 
-fn inline_params_where(sql: &str, params: &[BoundParam], select_items_only: bool, type_select_items: bool) -> Result<String, String> {
+fn inline_params_where(
+    sql: &str,
+    params: &[BoundParam],
+    select_items_only: bool,
+    type_select_items: bool,
+    told: Option<Told<'_>>,
+) -> Result<String, String> {
     let bytes = sql.as_bytes();
     if params.is_empty() || memchr::memchr(b'$', bytes).is_none() {
         return Ok(sql.to_string());
@@ -177,6 +216,7 @@ fn inline_params_where(sql: &str, params: &[BoundParam], select_items_only: bool
     let mut copied = 0usize;
     let mut i = 0usize;
     let mut places = Places::of(sql);
+    let mut around = Surroundings::of(sql);
 
     while i < bytes.len() {
         match bytes[i..].iter().position(|&b| SQL_SPECIAL[b as usize]) {
@@ -192,7 +232,7 @@ fn inline_params_where(sql: &str, params: &[BoundParam], select_items_only: bool
             b'"' => i = quoted_end(bytes, i, b'"'),
             // Line comment, up to (not including) the newline.
             b'-' if bytes.get(i + 1) == Some(&b'-') => {
-                i = memchr::memchr(b'\n', &bytes[i..]).map_or(bytes.len(), |p| i + p);
+                i = crate::core::sql_scan::line_comment_end(bytes, i);
             }
             // Block comment, which Postgres allows to nest.
             b'/' if bytes.get(i + 1) == Some(&b'*') => i = block_comment_end(bytes, i),
@@ -317,6 +357,7 @@ fn inline_params_where(sql: &str, params: &[BoundParam], select_items_only: bool
                     } else if k > name_start
                         && !matches!(bytes.get(k), Some(b'(') | Some(b'['))
                         && is_builtin_type_name(&sql[name_start..k])
+                        && !(param.value.is_some() && names_an_object(&sql[name_start..k]))
                     {
                         consumed_cast = Some(&sql[name_start..k]);
                         i = k;
@@ -327,10 +368,8 @@ fn inline_params_where(sql: &str, params: &[BoundParam], select_items_only: bool
                 // was `7 / 2`, a division of integers, and answered (or
                 // stored) 3. Where the engine reads a constant, a `LIMIT` or
                 // `percentile_cont`'s fraction, it is the bare number.
-                if is_float_literal(&out[value_at..], consumed_cast)
-                    && places.takes_a_constant(placeholder_at, i)
-                    && let Some(number) = float_constant(&out[value_at..])
-                {
+                let constant = is_float_literal(&out[value_at..], consumed_cast) && around.takes_a_constant(placeholder_at, i);
+                if constant && let Some(number) = float_constant(&out[value_at..]) {
                     out.truncate(value_at);
                     out.push_str(&number);
                 } else if let Some(ty) = consumed_cast.and_then(float_type)
@@ -357,9 +396,9 @@ fn inline_params_where(sql: &str, params: &[BoundParam], select_items_only: bool
                 if numeric
                     && is_whole_number(&out[value_at..])
                     && !sql[i..].trim_start().starts_with("::")
-                    && places.has_a_division()
-                    && places.feeds_an_expression(placeholder_at, i)
-                    && !places.takes_a_constant(placeholder_at, i)
+                    && around.has_a_division()
+                    && around.feeds_an_expression(placeholder_at, i)
+                    && !around.takes_a_constant(placeholder_at, i)
                 {
                     if out[value_at..].starts_with('-') {
                         out.insert(value_at, '(');
@@ -404,7 +443,7 @@ fn inline_params_where(sql: &str, params: &[BoundParam], select_items_only: bool
                 if bytea
                     && out[value_at..].starts_with('\'')
                     && !sql[i..].trim_start().starts_with("::")
-                    && (places.call_around(placeholder_at).is_some()
+                    && (around.call_around(placeholder_at).is_some()
                         || sql[..placeholder_at].trim_end().ends_with("||")
                         || sql[i..].trim_start().starts_with("||"))
                 {
@@ -433,7 +472,7 @@ fn inline_params_where(sql: &str, params: &[BoundParam], select_items_only: bool
                     && !sql[i..].trim_start().starts_with("::")
                     && compared_in_a_where(&out[..value_at])
                     && crate::core::value_codec::parse_timestamp_us(&crate::core::value_codec::unquote_sql(&out[value_at..]))
-                        .is_some_and(|us| us.rem_euclid(86_400_000_000) != 0)
+                        .is_some_and(|us| crate::core::session_zone::current().to_local(us).rem_euclid(86_400_000_000) != 0)
                 {
                     out.push_str("::");
                     out.push_str(stamp);
@@ -456,7 +495,9 @@ fn inline_params_where(sql: &str, params: &[BoundParam], select_items_only: bool
                 if let Some(truth) = truth
                     && boolean
                     && !sql[i..].trim_start().starts_with("::")
-                    && after_a_compared_condition(&out[..value_at])
+                    && (after_a_compared_condition(&out[..value_at])
+                        || ((consumed_cast.is_some() || params[n - 1].oid == OID_BOOL)
+                            && is_condition(&sql[..placeholder_at], &sql[i..])))
                 {
                     out.truncate(value_at);
                     out.push_str(truth);
@@ -470,28 +511,28 @@ fn inline_params_where(sql: &str, params: &[BoundParam], select_items_only: bool
                 // PostgreSQL answers text. A statement `Describe` reads the
                 // same typing (`statement_describe_text`), so what the
                 // client is told is what it receives.
-                if type_select_items && !sql[i..].trim_start().starts_with("::") && select_item(&out[..value_at], &sql[i..]) {
+                let cast_follows = sql[i..].trim_start().starts_with("::");
+                if type_select_items && !cast_follows && select_item(&out[..value_at], &sql[i..]) {
                     let ty = match consumed_cast {
+                        Some(cast) if places.insert => select_item_cast(cast).filter(|t| *t != "text" && *t != "varchar"),
                         Some(cast) => select_item_cast(cast),
-                        None => select_item_oid_type(params[n - 1].oid),
+                        None => {
+                            let oid = params[n - 1].oid;
+                            select_item_oid_type(oid).or_else(|| made_column_type(oid).filter(|_| places.makes_table(sql)))
+                        }
                     };
                     let literal = &out[value_at..];
                     if ty == Some("boolean") && matches!(literal, "1" | "0") {
                         let word = if literal == "1" { "true" } else { "false" };
                         out.truncate(value_at);
                         out.push_str(word);
-                        if consumed_cast.is_none() && !next_is_alias(&sql[i..]) {
+                        if consumed_cast.is_some() {
+                            out.push_str("::boolean");
+                        } else if !next_is_alias(&sql[i..]) {
                             out.push_str(" AS \"?column?\"");
                         }
                     } else if let Some(ty) = ty {
-                        if !literal.contains("::") {
-                            if literal.starts_with('-') {
-                                out.insert(value_at, '(');
-                                out.push(')');
-                            }
-                            out.push_str("::");
-                            out.push_str(ty);
-                        }
+                        push_cast(&mut out, value_at, ty);
                         // Named as PostgreSQL names a bare placeholder, not
                         // after the cast (`int8`).
                         if consumed_cast.is_none() && !next_is_alias(&sql[i..]) {
@@ -509,6 +550,37 @@ fn inline_params_where(sql: &str, params: &[BoundParam], select_items_only: bool
                 } else if select_items_only {
                     out.truncate(value_at);
                     out.push_str(&sql[placeholder_at..i]);
+                } else if type_select_items && !cast_follows && !constant {
+                    // An operand (a call's argument, a `CASE` branch, a value
+                    // of a `VALUES` row, a side of `+`) keeps its type too:
+                    // the expression's type, and what `+` or `->` means, is
+                    // read from it.
+                    let ty = match consumed_cast {
+                        Some(cast) => select_item_cast(cast),
+                        None => select_item_oid_type(params[n - 1].oid),
+                    };
+                    let told_by_it = ty.is_some() && told.is_some_and(|told| call_around(&sql[..placeholder_at]).is_some_and(told));
+                    if let Some(ty) = ty.filter(|t| told_by_it || !matches!(*t, "text" | "varchar" | "oid")) {
+                        if told_by_it || places.keeps_type(&sql[..placeholder_at], &sql[i..], &out[value_at..], ty) {
+                            if ty == "boolean" && matches!(&out[value_at..], "1" | "0") {
+                                let word = if &out[value_at..] == "1" { "true" } else { "false" };
+                                out.truncate(value_at);
+                                out.push_str(word);
+                            }
+                            push_cast(&mut out, value_at, ty);
+                        } else if consumed_cast.is_none()
+                            && crate::core::statement_clock::front_end()
+                            && let Some(number) = float_as_its_number(&out[value_at..])
+                        {
+                            // MySQL and SQL Server read a float beside a text
+                            // or a date column, and store every digit of one
+                            // in a decimal: PostgreSQL refuses the first and
+                            // keeps fifteen.
+                            let number = number.to_string();
+                            out.truncate(value_at);
+                            out.push_str(&number);
+                        }
+                    }
                 }
                 copied = i;
             }
@@ -548,10 +620,485 @@ fn select_item(before: &str, after: &str) -> bool {
     trimmed.last() == Some(&b',') && in_select_list(&trimmed[..trimmed.len() - 1])
 }
 
+/// Casts the literal at the end of `out`, from `value_at`, to `ty`, unless it
+/// has its type written already.
+fn push_cast(out: &mut String, value_at: usize, ty: &str) {
+    if ["::real", "::float8", "::numeric", "::bigint"].iter().any(|t| out[value_at..].ends_with(t)) {
+        return;
+    }
+    if ["'::text", "'::bytea", "'::timestamp", "'::timestamptz"].iter().any(|t| out[value_at..].ends_with(t)) {
+        return;
+    }
+    if out[value_at..].starts_with('-') {
+        out.insert(value_at, '(');
+        out.push(')');
+    }
+    out.push_str("::");
+    out.push_str(ty);
+}
+
+/// The number of a float as [`push_param_literal`] writes one
+/// (`'2.5'::float8`), where the bare number is the same value to a column of
+/// any type. Not a fraction typed `real`, whose digits are another double's,
+/// nor one too long to be read as a decimal.
+pub(crate) fn float_as_its_number(literal: &str) -> Option<&str> {
+    let (quoted, real) = match literal.strip_suffix("::float8") {
+        Some(quoted) => (quoted, false),
+        None => (literal.strip_suffix("::real")?, true),
+    };
+    let number = quoted.strip_prefix('\'')?.strip_suffix('\'')?;
+    let digits = number.strip_prefix('-').unwrap_or(number);
+    let plain = digits.starts_with(|c: char| c.is_ascii_digit()) && digits.bytes().all(|b| b.is_ascii_digit() || b == b'.');
+    (plain && digits.len() <= 38 && !(real && digits.contains('.'))).then_some(number)
+}
+
+/// What the text before a bound value makes of it ([`Places::scan`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Place {
+    /// In a select list, a `RETURNING` or a `HAVING`.
+    Listed,
+    /// In a `GROUP BY`, `ORDER BY` or `PARTITION BY`, whose expressions are
+    /// matched with the select list's by their text.
+    Sorted,
+    /// In a row of a query's `VALUES`.
+    Row,
+    /// In a condition, an assignment, or a row an `INSERT` writes, which the
+    /// columns written type.
+    Other,
+    /// In a `LIMIT` or an `OFFSET`, which take a plain constant.
+    Count,
+}
+
+/// Where the bound values of one statement stand, for
+/// [`Places::keeps_type`].
+struct Places {
+    /// The statement is an `INSERT`.
+    insert: bool,
+    /// The start of the last row read, and what it is: the rows after it in
+    /// one `VALUES` are read back to it, not to the first.
+    row: Option<(usize, Place)>,
+    /// The statement makes a table of a query, once asked.
+    makes: Option<bool>,
+}
+
+impl Places {
+    fn of(sql: &str) -> Places {
+        let head = crate::core::sql_scan::after_leading_comments(sql).as_bytes();
+        Places { insert: head.len() > 6 && head[..6].eq_ignore_ascii_case(b"INSERT"), row: None, makes: None }
+    }
+
+    /// Whether the statement makes a table of its query's columns
+    /// (`CREATE TABLE … AS`, `SELECT … INTO`).
+    fn makes_table(&mut self, sql: &str) -> bool {
+        *self.makes.get_or_insert_with(|| {
+            let head = crate::core::sql_scan::after_leading_comments(sql).as_bytes();
+            let is = |w: &str| head.len() > w.len() && head[..w.len()].eq_ignore_ascii_case(w.as_bytes());
+            is("CREATE") || ((is("SELECT") || is("WITH")) && crate::core::rql::join::find_keyword(sql, "INTO", 0).is_some())
+        })
+    }
+
+    /// Whether `literal`, a value of type `ty` standing between `before` and
+    /// `after`, is written with its type (`5::bigint`, `'…'::date`).
+    ///
+    /// Not one a comparison, an `IN` list, an assignment or an `INSERT`'s row
+    /// takes: the column there supplies the type, and the bare literal is
+    /// what a key lookup reads. A number that arithmetic takes there keeps
+    /// its type all the same: bare, `b = $1 * 100000` over a bigint 5000000
+    /// overflowed as an integer. The constant is folded before a key is
+    /// looked up.
+    fn keeps_type(&mut self, before: &str, after: &str, literal: &str, ty: &str) -> bool {
+        let before = before.trim_end();
+        let after = after.trim_start();
+        let left = operator_run(before.bytes().rev());
+        let right = operator_run(after.bytes());
+        let arithmetic = left == Beside::Operator || right == Beside::Operator;
+        let number = matches!(ty, "bigint" | "int" | "smallint" | "numeric" | "boolean" | "real" | "float8");
+        if !arithmetic {
+            if left == Beside::Comparison || right == Beside::Comparison {
+                // Two constants compared are of no column's type: as text
+                // `9 days` is after `10 days`.
+                return !number
+                    && ((right == Beside::Comparison && before_a_constant(after))
+                        || (left == Beside::Comparison && after_a_parameter(before)));
+            }
+            let word_after = |w: &str| {
+                after.len() >= w.len()
+                    && after.as_bytes()[..w.len()].eq_ignore_ascii_case(w.as_bytes())
+                    && after.as_bytes().get(w.len()).is_none_or(|b| !is_identifier_byte(*b))
+            };
+            // (A window frame's bound is a constant.)
+            if ["PRECEDING", "FOLLOWING", "IS", "IN", "BETWEEN", "LIKE", "ILIKE", "NOT"].into_iter().any(word_after) {
+                return false;
+            }
+            let b = before.as_bytes();
+            if b.is_empty()
+                || ["BETWEEN", "LIKE", "ILIKE", "LIMIT", "OFFSET", "ANY", "WHERE", "WHEN", "SET", "ON"].into_iter().any(|w| ends_with_word(b, w))
+            {
+                return false;
+            }
+        }
+        // A whole number of this size is an integer as it stands.
+        if ty == "int" && literal.parse::<i32>().is_ok() {
+            return false;
+        }
+        // An element's number, which takes no cast there.
+        if number && (before.ends_with("->") || before.ends_with("->>")) {
+            return false;
+        }
+        let (place, called) = self.scan(before.as_bytes(), number);
+        match place {
+            Place::Listed => true,
+            // Alone there a number is a column's position, but for a float.
+            Place::Sorted => !number || arithmetic || called || matches!(ty, "real" | "float8"),
+            Place::Row => true,
+            // A boolean is written as a number there.
+            Place::Other if !number || ty == "boolean" => called || (arithmetic && !number),
+            Place::Other => match ty {
+                // (One that is written as its type says needs no cast, which
+                // would take the condition from the scan's own arithmetic.)
+                "numeric" if literal.contains('.') => false,
+                "bigint" if literal.parse::<i64>().is_ok_and(|n| i32::try_from(n).is_err()) => false,
+                "bigint" | "numeric" => (arithmetic || (called && within_arithmetic(before, after))) && !added_to_its_column(before, after),
+                // (A NULL's type is read by arithmetic alone.)
+                "real" | "float8" => arithmetic || (called && (literal != "NULL" || within_arithmetic(before, after))),
+                _ => false,
+            },
+            Place::Count => !number && (arithmetic || called),
+        }
+    }
+
+    /// Reads back from the end of `before` to the word that opens the clause
+    /// the value is in, through the calls, parentheses and `CASE`s around it.
+    /// The second answer is whether one of them is a call or a `CASE` branch.
+    /// Only the last 8 kB are read.
+    fn scan(&mut self, before: &[u8], number: bool) -> (Place, bool) {
+        const WINDOW: usize = 8 * 1024;
+        let floor = before.len().saturating_sub(WINDOW);
+        let mut called = false;
+        let mut depth = 0usize;
+        // `CASE`s ended before the value, and those it is a branch of.
+        let mut cases = 0usize;
+        // A `FROM` was read: the clause's, or that of `extract(x FROM …)`.
+        let mut from = false;
+        let mut row: Option<usize> = None;
+        let mut i = before.len();
+        while i > floor {
+            i -= 1;
+            let b = before[i];
+            match b {
+                b'\'' | b'"' => {
+                    while i > floor {
+                        i -= 1;
+                        if before[i] == b {
+                            break;
+                        }
+                    }
+                }
+                b')' | b']' => depth += 1,
+                b'(' | b'[' if depth > 0 => {
+                    depth -= 1;
+                    if depth == 0
+                        && let Some((at, place)) = self.row
+                        && at == i
+                        && row.is_some()
+                    {
+                        self.row = row.map(|r| (r, place));
+                        return (place, called);
+                    }
+                }
+                b'(' | b'[' => {
+                    let end = before[..i].iter().rposition(|c| !c.is_ascii_whitespace()).map_or(0, |p| p + 1);
+                    let start = before[floor.min(end)..end].iter().rposition(|c| !is_identifier_byte(*c)).map_or(floor.min(end), |p| floor.min(end) + p + 1);
+                    let word = &before[start..end];
+                    let is = |w: &str| word.eq_ignore_ascii_case(w.as_bytes());
+                    if b == b'[' && !is("ARRAY") {
+                        return (Place::Other, called);
+                    }
+                    if from && !["EXTRACT", "SUBSTRING", "TRIM", "OVERLAY"].into_iter().any(is) {
+                        return (Place::Other, called);
+                    }
+                    from = false;
+                    cases = 0;
+                    if word.is_empty() {
+                        // A row after another one, or parentheses.
+                        if before[..end].last() == Some(&b',') && row.is_none() {
+                            if let Some((at, place)) = self.row
+                                && at == i
+                            {
+                                return (place, called);
+                            }
+                            row = Some(i);
+                        }
+                        continue;
+                    }
+                    if is("VALUES") {
+                        let place = if writes_rows(&before[..start]) { Place::Other } else { Place::Row };
+                        self.row = Some((row.unwrap_or(i), place));
+                        return (place, called);
+                    }
+                    if is("LIMIT") || is("OFFSET") {
+                        return (Place::Count, called);
+                    }
+                    if ["IN", "ANY", "ALL", "SOME", "CAST", "OVER", "FILTER", "FROM", "JOIN", "LATERAL", "WHERE", "ON"]
+                        .into_iter()
+                        .any(is)
+                    {
+                        if let Some(r) = row {
+                            self.row = Some((r, Place::Other));
+                        }
+                        // A window's `ORDER BY` is read before its `OVER (`.
+                        return (Place::Other, called);
+                    }
+                    // Read as the word it is by the next turn.
+                    if ["SELECT", "DISTINCT", "BY", "HAVING", "RETURNING", "THEN", "ELSE", "WHEN", "AND", "OR", "NOT"].into_iter().any(is) {
+                        continue;
+                    }
+                    // These take a plain constant.
+                    if number && ["LAG", "LEAD", "NTILE", "NTH_VALUE", "PERCENTILE_CONT", "PERCENTILE_DISC"].into_iter().any(is) {
+                        return (Place::Other, called);
+                    }
+                    called = true;
+                    i = start;
+                }
+                b';' if depth == 0 => return (Place::Other, called),
+                _ if depth == 0 && b.is_ascii_alphabetic() && before.get(i + 1).is_none_or(|n| !is_identifier_byte(*n)) => {
+                    let end = i + 1;
+                    while i > floor && is_identifier_byte(before[i - 1]) {
+                        i -= 1;
+                    }
+                    let word = &before[i..end];
+                    let is = |w: &str| word.eq_ignore_ascii_case(w.as_bytes());
+                    if is("END") {
+                        cases += 1;
+                    } else if is("CASE") {
+                        cases = cases.saturating_sub(1);
+                    } else if cases > 0 {
+                        continue;
+                    } else if is("SELECT") || is("RETURNING") || is("HAVING") || is("BY") {
+                        let place = if from {
+                            Place::Other
+                        } else if is("BY") {
+                            Place::Sorted
+                        } else {
+                            Place::Listed
+                        };
+                        return (place, called);
+                    } else if from {
+                        continue;
+                    } else if is("THEN") || is("ELSE") {
+                        called = true;
+                        cases = 1;
+                    } else if is("FROM") {
+                        from = true;
+                    } else if is("VALUES") {
+                        let place = if writes_rows(&before[..i]) { Place::Other } else { Place::Row };
+                        if let Some(r) = row {
+                            self.row = Some((r, place));
+                        }
+                        return (place, called);
+                    } else if is("LIMIT") || is("OFFSET") {
+                        return (Place::Count, called);
+                    } else if ["WHEN", "WHERE", "ON", "SET", "INTO", "USING", "JOIN", "UPDATE", "DELETE"].into_iter().any(is) {
+                        return (Place::Other, called);
+                    }
+                }
+                _ => {}
+            }
+        }
+        (Place::Other, called)
+    }
+}
+
+/// Whether a call, a `CASE` or parentheses around a value between `before` and
+/// `after` are an operand of arithmetic: `coalesce($1, 0) * 2`, `2 * abs($1)`.
+/// Only 8 kB to each side are read.
+fn within_arithmetic(before: &str, after: &str) -> bool {
+    const WINDOW: usize = 8 * 1024;
+    let bytes = after.as_bytes();
+    let (mut i, mut depth) = (0usize, 0usize);
+    while i < bytes.len().min(WINDOW) {
+        match bytes[i] {
+            b'\'' | b'"' => {
+                i = quoted_end(bytes, i, bytes[i]).max(i + 1);
+                continue;
+            }
+            b'(' => depth += 1,
+            b')' if depth > 0 => depth -= 1,
+            b')' => {
+                let rest = bytes[i + 1..].trim_ascii_start();
+                if operator_run(rest.iter().copied()) == Beside::Operator {
+                    return true;
+                }
+            }
+            b'e' | b'E' if depth == 0 && ends_with_word(&bytes[..bytes.len().min(i + 3)], "END") => {
+                let rest = &bytes[i + 3..];
+                if rest.first().is_none_or(|b| !is_identifier_byte(*b)) && operator_run(rest.trim_ascii_start().iter().copied()) == Beside::Operator {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let bytes = before.as_bytes();
+    let floor = bytes.len().saturating_sub(WINDOW);
+    let (mut i, mut depth) = (bytes.len(), 0usize);
+    while i > floor {
+        i -= 1;
+        match bytes[i] {
+            q @ (b'\'' | b'"') => {
+                while i > floor {
+                    i -= 1;
+                    if bytes[i] == q {
+                        break;
+                    }
+                }
+            }
+            b')' => depth += 1,
+            b'(' if depth > 0 => depth -= 1,
+            b'(' => {
+                let mut head = bytes[..i].trim_ascii_end();
+                while head.last().is_some_and(|b| is_identifier_byte(*b)) {
+                    head = &head[..head.len() - 1];
+                }
+                if operator_run(head.trim_ascii_end().iter().rev().copied()) == Beside::Operator {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Whether the value is all that is added to (or taken from, or multiplies)
+/// a column that the assignment writes, `SET n = n + $1`: the result is of
+/// the column's type whatever the number's, and the bare form is the one the
+/// write path knows.
+fn added_to_its_column(before: &str, after: &str) -> bool {
+    let after = after.trim_start();
+    let ends = after.is_empty()
+        || after.starts_with([',', ';'])
+        || ["WHERE", "FROM", "RETURNING"]
+            .into_iter()
+            .any(|w| after.len() >= w.len() && after.as_bytes()[..w.len()].eq_ignore_ascii_case(w.as_bytes()) && after.as_bytes().get(w.len()).is_none_or(|b| !is_identifier_byte(*b)));
+    let Some(left) = before.trim_end().strip_suffix(['+', '-', '*']).filter(|_| ends) else { return false };
+    let name = |text: &str| text.len() - text.bytes().rev().take_while(|b| is_identifier_byte(*b) || *b == b'"').count();
+    let left = left.trim_end();
+    let (rest, read) = left.split_at(name(left));
+    let Some(rest) = rest.trim_end().strip_suffix('=').filter(|_| !read.is_empty()) else { return false };
+    let rest = rest.trim_end();
+    let (rest, written) = rest.split_at(name(rest));
+    let rest = rest.trim_end();
+    written.eq_ignore_ascii_case(read) && (rest.ends_with(',') || ends_with_word(rest.as_bytes(), "SET"))
+}
+
+/// Whether the rows of a `VALUES` written after `before` are an `INSERT`'s
+/// (or a `MERGE`'s), and not a query.
+fn writes_rows(before: &[u8]) -> bool {
+    let before = before.trim_ascii_end();
+    if before.ends_with(b")") {
+        // Its columns, or the end of a `WITH`.
+        return before.windows(6).any(|w| w.eq_ignore_ascii_case(b"INSERT"));
+    }
+    !(before.is_empty()
+        || before.ends_with(b"(")
+        || before.ends_with(b"*/")
+        || ["UNION", "INTERSECT", "EXCEPT", "ALL", "DISTINCT", "FOR", "AS"].into_iter().any(|w| ends_with_word(before, w)))
+}
+
+/// Whether the comparison operator that begins `after` has a constant's text
+/// or a parameter on its other side.
+fn before_a_constant(after: &str) -> bool {
+    let other = after.trim_start_matches(is_operator_char).trim_start();
+    other.starts_with('\'') || other.starts_with('$')
+}
+
+/// Whether the comparison operator that ends `before` has a parameter, cast
+/// or not, as the whole of its other side.
+fn after_a_parameter(before: &str) -> bool {
+    let word = |s: &str| s.len() - s.bytes().rev().take_while(|b| is_identifier_byte(*b)).count();
+    let mut left = before.trim_end_matches(is_operator_char).trim_end();
+    let name = word(left);
+    if let Some(cast) = left[..name].strip_suffix("::") {
+        left = cast.trim_end();
+    }
+    let at = word(left);
+    let digits = &left[at..];
+    !digits.is_empty()
+        && digits.bytes().all(|b| b.is_ascii_digit())
+        && left[..at]
+            .strip_suffix('$')
+            .is_some_and(|rest| operator_run(rest.trim_end().bytes().rev()) == Beside::Nothing)
+}
+
+fn is_operator_char(c: char) -> bool {
+    matches!(c, '=' | '<' | '>' | '!' | '~' | '+' | '-' | '*' | '/' | '%' | '^' | '|' | '&' | '#' | '@' | '?')
+}
+
+/// What a value stands directly beside.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Beside {
+    Nothing,
+    /// `=`, `<`, `>` and the like, and the operators a condition matches with
+    /// (`@>`, `&&`, `~`), which read the value as their other side's type.
+    Comparison,
+    /// Arithmetic, `||` and the JSON readers.
+    Operator,
+}
+
+/// Whether a run of operator characters opens (or, read back, closes) a
+/// comment.
+fn is_comment(run: &[u8]) -> bool {
+    run.starts_with(b"--") || run.starts_with(b"/*")
+}
+
+/// The operator the bytes begin with, read towards or away from the value.
+fn operator_run(bytes: impl Iterator<Item = u8>) -> Beside {
+    let mut run = [0u8; 4];
+    let mut n = 0usize;
+    for b in bytes {
+        if !is_operator_char(char::from(b)) {
+            break;
+        }
+        if n == run.len() {
+            return if is_comment(&run) { Beside::Nothing } else { Beside::Comparison };
+        }
+        run[n] = b;
+        n += 1;
+    }
+    match &run[..n] {
+        b"" => Beside::Nothing,
+        run if is_comment(run) => Beside::Nothing,
+        b"+" | b"-" | b"*" | b"/" | b"%" | b"^" | b"||" | b"->" | b">-" | b"->>" | b">>-" | b"#>" | b">#" | b"#>>" | b">>#" | b"#-" | b"-#" => {
+            Beside::Operator
+        }
+        // A sign after an operator: `= -$1`, `+ -$1`.
+        [b'-', ..] if n > 1 => Beside::Operator,
+        _ => Beside::Comparison,
+    }
+}
+
 /// Whether `after` (what follows a select item's value) starts with `AS`.
 fn next_is_alias(after: &str) -> bool {
     let a = after.trim_start().as_bytes();
     a.len() >= 2 && a[..2].eq_ignore_ascii_case(b"AS") && a.get(2).is_none_or(|b| !is_identifier_byte(*b))
+}
+
+/// Whether a value between `before` and `after` is a condition by itself:
+/// `CASE WHEN $1 THEN`, `WHERE $1 AND …`, `NOT $1`.
+fn is_condition(before: &str, after: &str) -> bool {
+    let b = before.trim_end().trim_end_matches('(').trim_end().as_bytes();
+    let after = after.trim_start().trim_start_matches(')').trim_start();
+    let next = |w: &str| {
+        after.len() >= w.len()
+            && after.as_bytes()[..w.len()].eq_ignore_ascii_case(w.as_bytes())
+            && after.as_bytes().get(w.len()).is_none_or(|b| !is_identifier_byte(*b))
+    };
+    ["WHEN", "WHERE", "AND", "OR", "NOT", "HAVING"].into_iter().any(|w| ends_with_word(b, w))
+        && (after.is_empty()
+            || after.starts_with(';')
+            || ["THEN", "AND", "OR", "GROUP", "ORDER", "LIMIT", "OFFSET", "RETURNING"].into_iter().any(next))
 }
 
 /// Whether `bytes` ends in the word `w`, standing alone.
@@ -626,6 +1173,47 @@ fn select_item_cast(cast: &str) -> Option<&'static str> {
         "timestamptz" | "timestamp with time zone" => "timestamptz",
         "uuid" => "uuid",
         "boolean" | "bool" => "boolean",
+        // `SELECT $1::interval` bound to `1 hour` sent that text, not 01:00:00.
+        "interval" => "interval",
+        "text" => "text",
+        "varchar" | "character varying" => "varchar",
+        "oid" => "oid",
+        "bytea" => "bytea",
+        "time" | "time without time zone" => "time",
+        "timetz" | "time with time zone" => "timetz",
+        "json" => "json",
+        "jsonb" => "jsonb",
+        "inet" => "inet",
+        "cidr" => "cidr",
+        "macaddr" => "macaddr",
+        "macaddr8" => "macaddr8",
+        "varbit" | "bit varying" => "varbit",
+        "point" => "point",
+        "line" => "line",
+        "lseg" => "lseg",
+        "box" => "box",
+        "path" => "path",
+        "polygon" => "polygon",
+        "circle" => "circle",
+        "int4range" => "int4range",
+        "int8range" => "int8range",
+        "numrange" => "numrange",
+        "tsrange" => "tsrange",
+        "tstzrange" => "tstzrange",
+        "daterange" => "daterange",
+        "tsvector" => "tsvector",
+        _ => return None,
+    })
+}
+
+/// The types [`select_item_oid_type`] leaves to the value, which a table made
+/// of the item must be told: `CREATE TABLE t AS SELECT $1` with a parameter
+/// declared `varchar` made a `text` column, with an `oid` an integer.
+fn made_column_type(oid: i32) -> Option<&'static str> {
+    Some(match oid {
+        OID_VARCHAR => "varchar",
+        OID_OID => "oid",
+        OID_NAME => "name",
         _ => return None,
     })
 }
@@ -644,6 +1232,60 @@ fn select_item_oid_type(oid: i32) -> Option<&'static str> {
         OID_TIMESTAMPTZ => "timestamptz",
         OID_UUID => "uuid",
         OID_BOOL => "boolean",
+        OID_INTERVAL => "interval",
+        OID_BYTEA => "bytea",
+        OID_TIME => "time",
+        OID_TIMETZ => "timetz",
+        OID_JSON => "json",
+        OID_JSONB => "jsonb",
+        OID_INET => "inet",
+        OID_CIDR => "cidr",
+        OID_MACADDR => "macaddr",
+        OID_MACADDR8 => "macaddr8",
+        OID_VARBIT => "varbit",
+        OID_POINT => "point",
+        OID_LINE => "line",
+        OID_LSEG => "lseg",
+        OID_BOX => "box",
+        OID_PATH => "path",
+        OID_POLYGON => "polygon",
+        OID_CIRCLE => "circle",
+        OID_INT4RANGE => "int4range",
+        OID_INT8RANGE => "int8range",
+        OID_NUMRANGE => "numrange",
+        OID_TSRANGE => "tsrange",
+        OID_TSTZRANGE => "tstzrange",
+        OID_DATERANGE => "daterange",
+        OID_TSVECTOR => "tsvector",
+        // Bare, a declared `int4[]` was text to all but a comparison:
+        // `array_length($1, 1)` answered NULL, `to_json($1)` one string.
+        1000 => "bool[]",
+        1005 => "smallint[]",
+        1007 => "int[]",
+        1016 => "bigint[]",
+        1009 => "text[]",
+        1015 => "varchar[]",
+        1014 => "bpchar[]",
+        1003 => "name[]",
+        1021 => "real[]",
+        1022 => "float8[]",
+        1231 => "numeric[]",
+        1115 => "timestamp[]",
+        1185 => "timestamptz[]",
+        1182 => "date[]",
+        1183 => "time[]",
+        1270 => "timetz[]",
+        1187 => "interval[]",
+        2951 => "uuid[]",
+        1001 => "bytea[]",
+        1028 => "oid[]",
+        199 => "json[]",
+        3807 => "jsonb[]",
+        1041 => "inet[]",
+        651 => "cidr[]",
+        1040 => "macaddr[]",
+        775 => "macaddr8[]",
+        1563 => "varbit[]",
         _ => return None,
     })
 }
@@ -935,10 +1577,10 @@ fn dollar_quote_end(bytes: &[u8], start: usize) -> Option<usize> {
     Some(bytes.len())
 }
 
-/// Where each placeholder of a statement stands. The text before one is read
+/// What is open around each placeholder of a statement. The text before one is read
 /// on from the placeholder before it: read from the start for each, a long
 /// `INSERT` took time by the square of its rows.
-struct Places<'a> {
+struct Surroundings<'a> {
     sql: &'a str,
     /// Up to where the text is read.
     read: usize,
@@ -948,16 +1590,16 @@ struct Places<'a> {
     division: Option<bool>,
 }
 
-impl<'a> Places<'a> {
+impl<'a> Surroundings<'a> {
     fn of(sql: &'a str) -> Self {
-        Places { sql, read: 0, open: Vec::new(), division: None }
+        Surroundings { sql, read: 0, open: Vec::new(), division: None }
     }
 
     /// Index just past the quoted text or the comment starting at `i`.
     fn past_unread(bytes: &[u8], i: usize) -> Option<usize> {
         match bytes[i] {
             b'-' if bytes.get(i + 1) == Some(&b'-') => {
-                Some(memchr::memchr(b'\n', &bytes[i..]).map_or(bytes.len(), |p| i + p))
+                Some(crate::core::sql_scan::line_comment_end(bytes, i))
             }
             b'/' if bytes.get(i + 1) == Some(&b'*') => Some(block_comment_end(bytes, i)),
             _ => crate::core::sql_scan::skip_quoted(bytes, i),
@@ -1105,6 +1747,35 @@ fn float_constant(literal: &str) -> Option<String> {
     is_numeric_literal(&text).then_some(text)
 }
 
+/// The function whose argument follows `before`, read back from its end: a
+/// statement of many rows is not read whole for each of its values.
+pub(crate) fn call_around(before: &str) -> Option<&str> {
+    let (mut closed, mut quote) = (0usize, None);
+    for (at, b) in before.bytes().enumerate().rev() {
+        match b {
+            _ if quote.is_some() => quote = quote.filter(|q| *q != b),
+            b'\'' | b'"' => quote = Some(b),
+            b')' => closed += 1,
+            b'(' if closed > 0 => closed -= 1,
+            b'(' => return called_at(before, at),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The name before the parenthesis at `at`, unless it is a keyword's.
+fn called_at(before: &str, at: usize) -> Option<&str> {
+    let bytes = before.as_bytes();
+    let start = bytes[..at].iter().rposition(|b| !(b.is_ascii_alphanumeric() || *b == b'_')).map_or(0, |p| p + 1);
+    let name = &before[start..at];
+    let called = !name.is_empty()
+        && !["VALUES", "IN", "ANY", "ALL", "SOME", "AND", "OR", "NOT", "ON", "WHERE", "AS", "SELECT", "WHEN", "THEN", "ELSE", "ROW", "CAST"]
+            .iter()
+            .any(|k| name.eq_ignore_ascii_case(k));
+    called.then_some(name)
+}
+
 /// The engine's name for a floating-point type, `None` for any other.
 fn float_type(cast: &str) -> Option<&'static str> {
     let is = |n: &&str| cast.eq_ignore_ascii_case(n);
@@ -1141,10 +1812,17 @@ pub fn param_to_literal(p: &BoundParam) -> Result<String, String> {
 /// [`param_to_literal`], appended to `out` — the form `inline_params` uses, so
 /// the common text and string parameters are quoted straight into the
 /// statement rather than into a `String` of their own first.
-/// One bound value as `inline_params` writes it into the statement text.
+/// One bound value as `inline_params` writes it into the statement text where
+/// a column gives the type: what a learned statement is run with. A MySQL or
+/// SQL Server client's float is the bare number there.
 pub fn param_literal(p: &BoundParam) -> Result<String, String> {
     let mut out = String::new();
     push_param_literal(&mut out, p)?;
+    if crate::core::statement_clock::front_end()
+        && let Some(number) = float_as_its_number(&out)
+    {
+        return Ok(number.to_string());
+    }
     Ok(out)
 }
 
@@ -1171,6 +1849,12 @@ const BUILTIN_TYPE_NAMES: &[&str] = &[
 /// Whether `name` (any case) is a built-in type ([`BUILTIN_TYPE_NAMES`]).
 fn is_builtin_type_name(name: &str) -> bool {
     BUILTIN_TYPE_NAMES.binary_search(&name.to_ascii_lowercase().as_str()).is_ok()
+}
+
+/// Whether a cast to the type `name` looks up what its value names. The value
+/// alone, `attrelid = 't'` for `attrelid = $1::regclass`, is no oid.
+fn names_an_object(name: &str) -> bool {
+    ["regclass", "regtype", "regproc", "regprocedure", "regnamespace", "regrole"].iter().any(|ty| name.eq_ignore_ascii_case(ty))
 }
 
 fn push_param_literal(out: &mut String, p: &BoundParam) -> Result<(), String> {
@@ -1211,10 +1895,12 @@ pub(crate) fn text_param_literal(oid: i32, text: &str) -> String {
 /// [`text_param_literal`], appended to `out`.
 fn push_text_param_literal(out: &mut String, oid: i32, text: &str) {
     match oid {
-        OID_BOOL => {
-            let t = matches!(text, "t" | "true" | "TRUE" | "1" | "y" | "yes" | "on");
-            out.push_str(if t { "1" } else { "0" });
-        }
+        OID_BOOL => match crate::core::value_codec::parse_bool(text) {
+            Some(value) => out.push_str(if value { "1" } else { "0" }),
+            // No boolean: its reader refuses it. It was false, silently, and
+            // so was `True`.
+            None => push_quoted_literal(out, text),
+        },
         // A float parameter is a float, as PostgreSQL types it: `'1.5'::float8`
         // (`::real` for a float4). Inlined as a bare number it was read as
         // the column's own type, so `t = $1` with $1 a float8 compared text
@@ -1225,7 +1911,7 @@ fn push_text_param_literal(out: &mut String, oid: i32, text: &str) {
             push_quoted_literal(out, text.trim());
             out.push_str(if oid == OID_FLOAT4 { "::real" } else { "::float8" });
         }
-        OID_INT2 | OID_INT4 | OID_INT8 | OID_OID | OID_FLOAT4 | OID_FLOAT8 | OID_NUMERIC => {
+        OID_INT2 | OID_INT4 | OID_INT8 | OID_OID | OID_XID | OID_CID | OID_XID8 | OID_FLOAT4 | OID_FLOAT8 | OID_NUMERIC => {
             // Numeric shapes pass through; anything else is quoted so a
             // malformed value fails as a value rather than as syntax.
             if is_numeric_literal(text) {
@@ -1241,7 +1927,7 @@ fn push_text_param_literal(out: &mut String, oid: i32, text: &str) {
         // column dropped the `+02` of a `timestamptz` value (PostgreSQL
         // converts it, 08:00 for 10:00+02), and a `timestamptz` column
         // applied the zone of a `timestamp` value (PostgreSQL drops it).
-        // Text that is not a timestamp (`infinity`) is left to the reader.
+        // Text that is not a timestamp is left to the reader.
         OID_TIMESTAMPTZ | OID_TIMESTAMP => {
             let us = if oid == OID_TIMESTAMPTZ {
                 crate::core::value_codec::parse_timestamp_us(text)
@@ -1251,14 +1937,24 @@ fn push_text_param_literal(out: &mut String, oid: i32, text: &str) {
             // A `timestamptz` keeps an explicit `+00` (`zone_free_timestamp_literals`
             // says why): into a text column it is shown as PostgreSQL shows it.
             let rendered = us.map(|us| {
-                let mut t = crate::core::value_codec::format_timestamp_us(us);
                 if oid == OID_TIMESTAMPTZ {
-                    t.push_str("+00");
+                    // The session's wall clock and its offset: the instant
+                    // for a `timestamptz` column, the local time for a
+                    // `timestamp` one.
+                    crate::core::value_codec::show_timestamptz_us(us)
+                } else {
+                    crate::core::value_codec::format_timestamp_us(us)
                 }
-                t
             });
+            // A `timestamp`'s own reader: a wall clock read in the session's
+            // zone is another number, and the raw text went in, offset and all.
+            let read = if oid == OID_TIMESTAMPTZ {
+                crate::core::value_codec::parse_timestamp_us
+            } else {
+                crate::core::value_codec::parse_timestamp_local_us
+            };
             match rendered {
-                Some(t) if crate::core::value_codec::parse_timestamp_us(&t) == us => push_quoted_literal(out, &t),
+                Some(t) if read(&t) == us => push_quoted_literal(out, &t),
                 _ => push_quoted_literal(out, text),
             }
         }
@@ -1278,8 +1974,12 @@ fn binary_param_literal(oid: i32, raw: &[u8]) -> Result<String, String> {
         }
         .to_string()),
         OID_INT2 => Ok(be_i16(raw)?.to_string()),
-        OID_INT4 | OID_OID => Ok(be_i32(raw)?.to_string()),
-        OID_INT8 => Ok(be_i64(raw)?.to_string()),
+        OID_INT4 => Ok(be_i32(raw)?.to_string()),
+        // They have no sign.
+        // (So are a `regclass`, `regtype`, `regproc`, `regprocedure`,
+        // `regrole` and `regnamespace`.)
+        OID_OID | OID_XID | OID_CID | 2205 | 2206 | 24 | 2202 | 4096 | 4089 => Ok((be_i32(raw)? as u32).to_string()),
+        OID_INT8 | OID_XID8 => Ok(be_i64(raw)?.to_string()),
         // Typed, as a text-format one is (`push_text_param_literal`).
         OID_FLOAT4 => Ok(format!(
             "'{}'::real",
@@ -1300,19 +2000,18 @@ fn binary_param_literal(oid: i32, raw: &[u8]) -> Result<String, String> {
             }
             Ok(quote_literal(&format_uuid(raw)))
         }
+        // As a text one: with its offset, or a `timestamp`'s bare.
         OID_TIMESTAMP | OID_TIMESTAMPTZ => {
-            // Checked: a value near the type's end (PostgreSQL's infinity)
-            // would wrap to an unrelated instant and be stored as it.
-            let us = be_i64(raw)?.checked_add(PG_EPOCH_OFFSET_US).ok_or("timestamp out of range")?;
-            Ok(quote_literal(&format_timestamp_us(us)))
+            // Checked: a value near the type's end would wrap to an unrelated
+            // instant and be stored as it.
+            let us = crate::core::value_codec::timestamp_of_wire(be_i64(raw)?).ok_or("timestamp out of range")?;
+            // (A bare one under UTC, where both readings are the same.)
+            let zoned = oid == OID_TIMESTAMPTZ && !crate::core::session_zone::current().is_utc();
+            Ok(quote_literal(&if zoned { crate::core::value_codec::show_timestamptz_us(us) } else { format_timestamp_us(us) }))
         }
         OID_DATE => {
             // Days since 2000-01-01.
-            let days = be_i32(raw)? as i64;
-            let us = days
-                .checked_mul(86_400_000_000)
-                .and_then(|us| us.checked_add(PG_EPOCH_OFFSET_US))
-                .ok_or("date out of range")?;
+            let us = crate::core::date_input::day_start_us(be_i32(raw)?);
             Ok(quote_literal(&format_timestamp_us(us)))
         }
         OID_TIME => {
@@ -1502,6 +2201,9 @@ pub(crate) fn array_element_oid(oid: i32) -> Option<i32> {
         1002 => OID_CHAR,
         1003 => OID_NAME,
         1028 => OID_OID,
+        1011 => OID_XID,
+        1012 => OID_CID,
+        271 => OID_XID8,
         199 => OID_JSON,
         3807 => OID_JSONB,
         1041 => OID_INET,
@@ -1548,11 +2250,8 @@ fn binary_array_literal(element_oid: i32, raw: &[u8]) -> Result<String, String> 
     if dimensions == 0 {
         return Ok("'{}'".to_string());
     }
-    if dimensions != 1 {
-        return Err(format!(
-            "binary array parameter has {} dimensions; this engine stores one",
-            dimensions
-        ));
+    if !(1..=6).contains(&dimensions) {
+        return Err(format!("binary array parameter has {dimensions} dimensions; an array has at most six"));
     }
 
     // The header's element OID is authoritative; the array OID only told us
@@ -1561,19 +2260,33 @@ fn binary_array_literal(element_oid: i32, raw: &[u8]) -> Result<String, String> 
     let element_oid = if stated != 0 { stated } else { element_oid };
 
     let mut at = 12;
-    if raw.len() < at + 8 {
-        return Err("binary array parameter is missing its dimension".to_string());
+    // Each dimension's length, and where it starts.
+    let mut lengths: Vec<usize> = Vec::with_capacity(dimensions as usize);
+    let mut bounds = String::new();
+    let mut from_one = true;
+    for _ in 0..dimensions {
+        if raw.len() < at + 8 {
+            return Err("binary array parameter is missing its dimension".to_string());
+        }
+        let length = i32::from_be_bytes(raw[at..at + 4].try_into().expect("4 bytes")).max(0);
+        let lower = i32::from_be_bytes(raw[at + 4..at + 8].try_into().expect("4 bytes"));
+        at += 8;
+        lengths.push(length as usize);
+        bounds.push_str(&format!("[{lower}:{}]", i64::from(lower) + i64::from(length) - 1));
+        from_one &= lower == 1;
     }
-    let count = i32::from_be_bytes(raw[at..at + 4].try_into().expect("4 bytes"));
-    at += 8; // length and lower bound
+    let count = lengths.iter().try_fold(1usize, |all, n| all.checked_mul(*n)).unwrap_or(usize::MAX);
+    if count == 0 {
+        return Ok("'{}'".to_string());
+    }
 
     // Every element takes at least its 4-byte length, so the bytes left bound
     // the count: a claimed 2^31 elements must not size the reservation.
-    if count.max(0) as usize > (raw.len() - at) / 4 {
+    if count > (raw.len() - at) / 4 {
         return Err("binary array parameter ends inside an element".to_string());
     }
-    let mut parts: Vec<String> = Vec::with_capacity(count.max(0) as usize);
-    for _ in 0..count.max(0) {
+    let mut parts: Vec<String> = Vec::with_capacity(count);
+    for _ in 0..count {
         if raw.len() < at + 4 {
             return Err("binary array parameter ends inside an element".to_string());
         }
@@ -1613,7 +2326,12 @@ fn binary_array_literal(element_oid: i32, raw: &[u8]) -> Result<String, String> 
         parts.push(quoted);
     }
 
-    Ok(quote_literal(&format!("{{{}}}", parts.join(","))))
+    // Each dimension's elements in braces, the innermost first.
+    for length in lengths[1..].iter().rev() {
+        parts = parts.chunks(*length).map(|row| format!("{{{}}}", row.join(","))).collect();
+    }
+    let shown = if from_one { String::new() } else { format!("{bounds}=") };
+    Ok(quote_literal(&format!("{shown}{{{}}}", parts.join(","))))
 }
 
 /// Strips one layer of SQL quoting, collapsing doubled quotes.
@@ -1798,27 +2516,7 @@ fn decode_numeric(raw: &[u8]) -> Result<String, String> {
 
 /// Renders microseconds-since-Unix-epoch as `YYYY-MM-DD HH:MM:SS[.ffffff]`.
 pub fn format_timestamp_us(us: i64) -> String {
-    let secs = us.div_euclid(1_000_000);
-    let frac = us.rem_euclid(1_000_000);
-    let days = secs.div_euclid(86_400);
-    let tod = secs.rem_euclid(86_400);
-    let (y, m, d) = civil_from_days(days);
-    let base = format!(
-        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
-        y,
-        m,
-        d,
-        tod / 3600,
-        (tod % 3600) / 60,
-        tod % 60
-    );
-    if frac == 0 {
-        base
-    } else {
-        format!("{}.{:06}", base, frac)
-            .trim_end_matches('0')
-            .to_string()
-    }
+    crate::core::value_codec::format_timestamp_us(us)
 }
 
 fn format_time_us(us: i64) -> String {
@@ -1901,6 +2599,20 @@ mod tests {
 
     use super::*;
 
+    /// The same in a session of another zone: a `timestamp`'s offset is
+    /// dropped, where the raw text went in and was applied by the reader.
+    #[tokio::test]
+    async fn a_timestamp_text_parameter_drops_its_offset_in_any_zone() {
+        use crate::core::session_zone;
+        session_zone::connection(async {
+            session_zone::set_session(session_zone::parse("Europe/Sofia").unwrap().0);
+            let zoned = "2026-07-01 23:00+00";
+            assert_eq!(param_to_literal(&text(OID_TIMESTAMP, zoned)).unwrap(), "'2026-07-01 23:00:00'");
+            assert_eq!(param_to_literal(&text(OID_TIMESTAMPTZ, zoned)).unwrap(), "'2026-07-02 02:00:00+03'");
+        })
+        .await;
+    }
+
     /// A `timestamptz` value sent as text goes in as its UTC time and a
     /// `timestamp` one as its wall-clock time, neither with a zone left for
     /// the column to read its own way; `$n::timestamptz` on an untyped value
@@ -1914,7 +2626,7 @@ mod tests {
         assert_eq!(
             inline_params("SELECT $1::timestamptz, $2::timestamp, $3::text", &[text(0, zoned), text(0, zoned), text(0, zoned)])
                 .unwrap(),
-            "SELECT '2024-01-01 08:00:00+00'::timestamptz, '2024-01-01 10:00:00'::timestamp, '2024-01-01 10:00:00+02'"
+            "SELECT '2024-01-01 08:00:00+00'::timestamptz, '2024-01-01 10:00:00'::timestamp, '2024-01-01 10:00:00+02'::text"
         );
     }
 
@@ -1988,8 +2700,8 @@ mod tests {
             "SELECT '2024-01-01 10:00:00'::timestamp"
         );
         assert_eq!(inline_params("SELECT $1::double  precision", &[text(0, "1.5")]).unwrap(), "SELECT '1.5'::float8");
-        assert_eq!(inline_params("SELECT $1::character varying, $2", &[text(0, "a"), text(0, "b")]).unwrap(), "SELECT 'a', 'b'");
-        assert_eq!(inline_params("SELECT $1::time with time zone", &[text(0, "10:00:00+02")]).unwrap(), "SELECT '10:00:00+02'");
+        assert_eq!(inline_params("SELECT $1::character varying, $2", &[text(0, "a"), text(0, "b")]).unwrap(), "SELECT 'a'::varchar, 'b'");
+        assert_eq!(inline_params("SELECT $1::time with time zone", &[text(0, "10:00:00+02")]).unwrap(), "SELECT '10:00:00+02'::timetz");
         // A modifier after it: the cast stays, whole, as a one-word one does.
         assert_eq!(
             inline_params("SELECT $1::character varying(5)", &[text(0, "abc")]).unwrap(),
@@ -2004,6 +2716,13 @@ mod tests {
         assert!(BUILTIN_TYPE_NAMES.windows(2).all(|w| w[0] < w[1]), "sorted");
         assert!(is_builtin_type_name("INT4") && is_builtin_type_name("regclass") && !is_builtin_type_name("posint"));
         let n = |v: &str| text(OID_INT4, v);
+        // One to `regclass` and its kin stays: the value is a name to look up.
+        let named = |sql: &str, v| inline_params(sql, &[v]).unwrap();
+        assert_eq!(
+            named("SELECT 1 FROM pg_index WHERE indrelid = $1::regclass", text(0, "public.t")),
+            "SELECT 1 FROM pg_index WHERE indrelid = 'public.t'::regclass"
+        );
+        assert_eq!(named("SELECT 1 FROM pg_type WHERE oid = $1::regtype", text(2206, "int4")), "SELECT 1 FROM pg_type WHERE oid = 'int4'::regtype");
         // The placeholder's own cast is consumed; one left after it takes the
         // whole value, as PostgreSQL casts a bound one.
         assert_eq!(inline_params("SELECT $1::int::posint", &[n("-3")]).unwrap(), "SELECT (-3)::posint");
@@ -2043,6 +2762,21 @@ mod tests {
         }
     }
 
+    #[test]
+    fn what_tells_a_function_keeps_its_type() {
+        let told = |name: &str| name.eq_ignore_ascii_case("f");
+        let one = |sql: &str, p: BoundParam| inline_params_told(sql, &[p], Some(&told)).unwrap();
+        assert_eq!(one("SELECT f($1::text, 'q')", text(0, "z")), "SELECT f('z'::text, 'q')");
+        assert_eq!(one("SELECT F(1, $1::varchar)", text(OID_TEXT, "a)b")), "SELECT F(1, 'a)b'::varchar)");
+        // (The type may be the one the client was told, not one it gave.)
+        assert_eq!(one("SELECT f($1)", text(OID_TEXT, "z")), "SELECT f('z')");
+        assert_eq!(one("SELECT f($1)", text(0, "z")), "SELECT f('z')");
+        assert_eq!(one("SELECT id FROM t WHERE f($1::bigint) = 'x'", text(0, "5")), "SELECT id FROM t WHERE f(5::bigint) = 'x'");
+        assert_eq!(one("SELECT g($1::text), f(g($1::text))", text(0, "z")), "SELECT g('z'), f(g('z'))");
+        assert_eq!(call_around("SELECT f(g(1), 'a('"), Some("f"));
+        assert_eq!(call_around("INSERT INTO t VALUES (f(1), "), None);
+    }
+
     /// A placeholder that is a whole select item takes its parameter's type,
     /// as PostgreSQL types it, and a statement describe is told the same
     /// (protocheck cache seed 22: `$1 AS c1` described text, sent int4).
@@ -2058,8 +2792,9 @@ mod tests {
         assert_eq!(one("SELECT $1 AS c", text(OID_INT4, "7")), "SELECT 7::int AS c");
         assert_eq!(one("SELECT $1::bigint AS c", text(0, "7")), "SELECT 7::bigint AS c");
         assert_eq!(one("SELECT * FROM t WHERE id IN (SELECT $1)", text(OID_INT8, "7")), "SELECT * FROM t WHERE id IN (SELECT 7::bigint AS \"?column?\")");
-        // Not select items: the call, the row or the comparison types them.
-        assert_eq!(one("SELECT f(a, $1) FROM t", text(OID_INT8, "5")), "SELECT f(a, 5) FROM t");
+        // An operand in the list keeps its type as well.
+        assert_eq!(one("SELECT f(a, $1) FROM t", text(OID_INT8, "5")), "SELECT f(a, 5::bigint) FROM t");
+        // Not select items: the row or the comparison types them.
         assert_eq!(one("SELECT a FROM t WHERE b IN (1, $1)", text(OID_INT8, "5")), "SELECT a FROM t WHERE b IN (1, 5)");
         assert_eq!(one("INSERT INTO t VALUES (1, $1)", text(OID_INT8, "5")), "INSERT INTO t VALUES (1, 5)");
         assert_eq!(one("SELECT a FROM t ORDER BY a, $1", text(OID_INT8, "1")), "SELECT a FROM t ORDER BY a, 1");
@@ -2073,6 +2808,110 @@ mod tests {
         assert_eq!(statement_select_items_text("SELECT a FROM t WHERE c = $1", &[OID_INT8]), None);
         assert_eq!(statement_select_items_text("SELECT $1 AS a", &[0]), None);
         assert_eq!(statement_select_items_text("SELECT $1::bigint AS a", &[0]).as_deref(), Some("SELECT NULL::bigint AS a"));
+    }
+
+    #[test]
+    fn a_table_made_of_a_parameter_has_its_declared_type() {
+        let one = |sql: &str, p: BoundParam| inline_params(sql, &[p]).unwrap();
+        assert_eq!(one("CREATE TABLE t AS SELECT $1 AS c", text(OID_VARCHAR, "5")), "CREATE TABLE t AS SELECT '5'::varchar AS c");
+        assert_eq!(one("CREATE TABLE t AS SELECT $1 AS c", null(OID_NAME)), "CREATE TABLE t AS SELECT NULL::name AS c");
+        assert_eq!(one("SELECT $1 AS c INTO t", text(OID_OID, "5")), "SELECT 5::oid AS c INTO t");
+        // A read is described and typed as before.
+        assert_eq!(one("SELECT $1 AS c", text(OID_VARCHAR, "5")), "SELECT '5' AS c");
+        // A VALUES of a CREATE TABLE is a query's, not an INSERT's.
+        assert_eq!(one("CREATE TABLE t AS VALUES ($1)", text(OID_INT8, "5")), "CREATE TABLE t AS VALUES (5::bigint)");
+        assert_eq!(one("CREATE TABLE t (c) AS VALUES ($1)", null(OID_DATE)), "CREATE TABLE t (c) AS VALUES (NULL::date)");
+    }
+
+    #[test]
+    fn a_declared_array_keeps_its_type_outside_comparisons() {
+        let p = [text(1007, "{7,NULL}")];
+        for (sql, want) in [
+            ("SELECT $1", "SELECT '{7,NULL}'::int[] AS \"?column?\""),
+            ("SELECT array_length($1, 1)", "SELECT array_length('{7,NULL}'::int[], 1)"),
+            ("SELECT * FROM unnest($1) u", "SELECT * FROM unnest('{7,NULL}'::int[]) u"),
+            ("SELECT id FROM t WHERE id = ANY($1)", "SELECT id FROM t WHERE id = ANY('{7,NULL}')"),
+            ("SELECT id FROM t WHERE a && $1", "SELECT id FROM t WHERE a && '{7,NULL}'"),
+            ("SELECT unnest($1::int[])", "SELECT unnest('{7,NULL}'::int[])"),
+            ("INSERT INTO t VALUES ($1)", "INSERT INTO t VALUES ('{7,NULL}')"),
+            ("UPDATE t SET a = $1", "UPDATE t SET a = '{7,NULL}'"),
+        ] {
+            assert_eq!(inline_params(sql, &p).unwrap(), want, "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_boolean_that_is_a_condition_is_written_as_the_keyword() {
+        let one = |sql: &str| inline_params(sql, &[text(OID_BOOL, "1")]).unwrap();
+        assert_eq!(one("SELECT CASE WHEN $1 THEN 1 END"), "SELECT CASE WHEN true THEN 1 END");
+        assert_eq!(one("SELECT id FROM t WHERE ($1) AND id = 1"), "SELECT id FROM t WHERE (true) AND id = 1");
+        assert_eq!(one("SELECT id FROM t WHERE NOT $1::bool"), "SELECT id FROM t WHERE NOT true");
+        assert_eq!(one("SELECT id FROM t WHERE b = $1"), "SELECT id FROM t WHERE b = 1");
+        assert_eq!(one("UPDATE t SET b = coalesce($1, b)"), "UPDATE t SET b = coalesce(true::boolean, b)");
+    }
+
+    /// A cast parameter that is an operand keeps its type where that decides
+    /// the answer or its type, and is a bare literal where a column does.
+    #[test]
+    fn an_operand_keeps_the_type_it_is_cast_to() {
+        let one = |sql: &str, v: &str| inline_params(sql, &[text(0, v)]).unwrap();
+        for (sql, v, expected) in [
+            ("SELECT coalesce($1::numeric, 0)", "5", "SELECT coalesce(5::numeric, 0)"),
+            ("SELECT coalesce($1::int, 0)", "5", "SELECT coalesce(5, 0)"),
+            ("SELECT $1::bigint x", "5", "SELECT 5::bigint x"),
+            ("SELECT ($1::date)", "2024-01-01", "SELECT ('2024-01-01'::date)"),
+            ("SELECT CASE WHEN a THEN $1::bytea END FROM t", "\\x00", "SELECT CASE WHEN a THEN '\\x00'::bytea END FROM t"),
+            ("SELECT CASE WHEN a = $1::bigint THEN 1 END FROM t", "5", "SELECT CASE WHEN a = 5 THEN 1 END FROM t"),
+            ("SELECT CASE a WHEN $1::bigint THEN 1 END FROM t", "5", "SELECT CASE a WHEN 5 THEN 1 END FROM t"),
+            ("VALUES ($1::time)", "01:02:03", "VALUES ('01:02:03'::time)"),
+            ("VALUES (1, 2), (3, $1::uuid)", "x", "VALUES (1, 2), (3, 'x'::uuid)"),
+            ("SELECT * FROM (VALUES (1), ($1::bigint)) v(x)", "5", "SELECT * FROM (VALUES (1), (5::bigint)) v(x)"),
+            ("INSERT INTO t VALUES (1), ($1::date)", "2024-01-01", "INSERT INTO t VALUES (1), ('2024-01-01')"),
+            ("INSERT INTO t VALUES ($1::date + 1)", "2024-01-01", "INSERT INTO t VALUES ('2024-01-01'::date + 1)"),
+            ("INSERT INTO t VALUES (lower($1::bigint))", "5", "INSERT INTO t VALUES (lower(5))"),
+            ("UPDATE t SET d = $1::date + 1", "2024-01-01", "UPDATE t SET d = '2024-01-01'::date + 1"),
+            ("UPDATE t SET d = $1::date", "2024-01-01", "UPDATE t SET d = '2024-01-01'"),
+            ("SELECT a FROM t WHERE d = $1::date", "2024-01-01", "SELECT a FROM t WHERE d = '2024-01-01'"),
+            ("SELECT a FROM t WHERE (a, d) IN ((1, $1::date))", "2024-01-01", "SELECT a FROM t WHERE (a, d) IN ((1, '2024-01-01'))"),
+            ("SELECT a FROM t WHERE j @> $1::jsonb", "{}", "SELECT a FROM t WHERE j @> '{}'"),
+            ("SELECT a FROM t WHERE ts > now() - $1::interval", "1 day", "SELECT a FROM t WHERE ts > now() - '1 day'::interval"),
+            ("SELECT a FROM t WHERE extract(year FROM $1::date) = 1", "2024-01-01", "SELECT a FROM t WHERE extract(year FROM '2024-01-01'::date) = 1"),
+            ("SELECT a FROM t WHERE a = coalesce($1::bigint, 1)", "5", "SELECT a FROM t WHERE a = coalesce(5, 1)"),
+            ("SELECT a FROM t LIMIT $1::bigint", "5", "SELECT a FROM t LIMIT 5"),
+            ("SELECT a % $1::bigint, 1 FROM t GROUP BY 1", "5", "SELECT a % 5::bigint, 1 FROM t GROUP BY 1"),
+            ("SELECT 1 FROM t GROUP BY a % $1::bigint", "5", "SELECT 1 FROM t GROUP BY a % 5::bigint"),
+            ("SELECT lag(a, $1::bigint) OVER (ORDER BY a) FROM t", "1", "SELECT lag(a, 1) OVER (ORDER BY a) FROM t"),
+            ("SELECT sum(a) OVER (ORDER BY a ROWS $1::bigint PRECEDING) FROM t", "1", "SELECT sum(a) OVER (ORDER BY a ROWS 1 PRECEDING) FROM t"),
+            ("SELECT $1::jsonb -> 'a'", "{}", "SELECT '{}'::jsonb -> 'a'"),
+            ("SELECT j -> $1::int, j -> $1::smallint FROM t", "1", "SELECT j -> 1, j -> 1 FROM t"),
+            ("SELECT (ARRAY[1, 2])[$1::bigint]", "1", "SELECT (ARRAY[1, 2])[1]"),
+            ("SELECT ARRAY[$1::bigint]", "1", "SELECT ARRAY[1::bigint]"),
+            ("SELECT $1::boolean", "t", "SELECT 't'::boolean"),
+            ("SELECT -$1::bigint", "-1", "SELECT -(-1)::bigint"),
+            ("SELECT $1::date = $1::date", "2024-1-1", "SELECT '2024-1-1'::date = '2024-1-1'::date"),
+            ("SELECT $1::interval < '10 days'", "9 days", "SELECT '9 days'::interval < '10 days'"),
+            ("SELECT $1::int4range @> $1::int4range", "[1,5)", "SELECT '[1,5)'::int4range @> '[1,5)'::int4range"),
+            ("SELECT $1::int = $1::int", "5", "SELECT 5 = 5"),
+            ("SELECT a FROM t WHERE j -> $1::text = $1::jsonb", "a", "SELECT a FROM t WHERE j -> 'a' = 'a'"),
+            ("SELECT a FROM t WHERE d = $1::date -- a day", "2024-01-01", "SELECT a FROM t WHERE d = '2024-01-01' -- a day"),
+            ("SELECT a FROM t WHERE d IN (1, $1::date -- a day\n)", "x", "SELECT a FROM t WHERE d IN (1, 'x' -- a day\n)"),
+            ("/* a */ INSERT INTO t VALUES ($1::date)", "2024-01-01", "/* a */ INSERT INTO t VALUES ('2024-01-01')"),
+            ("WITH q AS (SELECT 1) INSERT INTO t (d) VALUES ($1::date)", "x", "WITH q AS (SELECT 1) INSERT INTO t (d) VALUES ('x')"),
+            ("WITH q AS (SELECT 1) VALUES ($1::date)", "x", "WITH q AS (SELECT 1) VALUES ('x'::date)"),
+            ("INSERT INTO t SELECT * FROM (VALUES (1, $1::date), (2, $1::date)) v", "x", "INSERT INTO t SELECT * FROM (VALUES (1, 'x'::date), (2, 'x'::date)) v"),
+            ("UPDATE t SET b = coalesce($1::bool, b)", "t", "UPDATE t SET b = coalesce('t'::boolean, b)"),
+        ] {
+            assert_eq!(one(sql, v), expected, "{sql}");
+        }
+        let two = |sql: &str| inline_params(sql, &[text(0, "2024-01-01"), text(0, "2024-01-02")]).unwrap();
+        assert_eq!(
+            two("SELECT * FROM (VALUES (1, $1::date), (2, $2::date), (3, $1::date)) v(a, b)"),
+            "SELECT * FROM (VALUES (1, '2024-01-01'::date), (2, '2024-01-02'::date), (3, '2024-01-01'::date)) v(a, b)"
+        );
+        assert_eq!(
+            two("SELECT a FROM t WHERE (a, d) IN ((1, $1::date), (2, $2::date))"),
+            "SELECT a FROM t WHERE (a, d) IN ((1, '2024-01-01'), (2, '2024-01-02'))"
+        );
     }
 
     /// `$1::float8 / 1000000` divided integers, with no error (2026-12-22).
@@ -2092,10 +2931,10 @@ mod tests {
         assert_eq!(one("UPDATE t SET n = n + $1", text(OID_NUMERIC, "7")), "UPDATE t SET n = n + 7");
         assert_eq!(one("SELECT a/2 FROM t WHERE n = $1", text(OID_NUMERIC, "7")), "SELECT a/2 FROM t WHERE n = 7");
         assert_eq!(one("SELECT $1::int/2", text(0, "7")), "SELECT 7/2");
-        assert_eq!(one("SELECT $1::numeric/2", text(0, "7.5")), "SELECT 7.5/2");
+        assert_eq!(one("SELECT $1::numeric/2", text(0, "7.5")), "SELECT 7.5::numeric/2");
         assert_eq!(one("INSERT INTO t VALUES ($1::float8)", null(0)), "INSERT INTO t VALUES (NULL)");
         // A `/` in a string or a comment divides nothing.
-        assert_eq!(one("SELECT f($1, 'a/b') /* a/b */", text(OID_NUMERIC, "7")), "SELECT f(7, 'a/b') /* a/b */");
+        assert_eq!(one("SELECT a FROM t WHERE n = f($1, 'a/b') /* a/b */", text(OID_NUMERIC, "7")), "SELECT a FROM t WHERE n = f(7, 'a/b') /* a/b */");
         assert_eq!(one("SELECT f(ARRAY[$1])/2", text(OID_NUMERIC, "7")), "SELECT f(ARRAY[7::numeric])/2");
     }
 
@@ -2146,7 +2985,12 @@ mod tests {
     #[test]
     fn many_numerics_are_inlined_in_one_reading_of_the_text() {
         let rows = 60_000usize;
-        for head in ["/* a/b */ INSERT INTO t VALUES ", "INSERT INTO t SELECT 4 / 2, 1 UNION ALL VALUES "] {
+        // The rows of a query's `VALUES` keep their type, those written to
+        // the table's columns do not.
+        for (head, cast) in [
+            ("/* a/b */ INSERT INTO t VALUES ", ""),
+            ("INSERT INTO t SELECT 4 / 2, 1 UNION ALL VALUES ", "::numeric"),
+        ] {
             let mut sql = String::from(head);
             for n in 1..=rows {
                 sql.push_str(&format!("{}(${n}, 'http://x/y')", if n > 1 { ", " } else { "" }));
@@ -2155,9 +2999,75 @@ mod tests {
             let began = std::time::Instant::now();
             let out = inline_params(&sql, &params).unwrap();
             assert!(began.elapsed() < std::time::Duration::from_secs(20), "{:?}", began.elapsed());
-            assert!(out.ends_with(&format!("({}, 'http://x/y')", rows - 1)));
-            assert!(!out.contains("::numeric"));
+            assert!(out.ends_with(&format!("({}{cast}, 'http://x/y')", rows - 1)));
+            assert_eq!(out.matches("::numeric").count(), if cast.is_empty() { 0 } else { rows });
         }
+    }
+
+    /// `b = $1 * 100000` over a bigint 5000000 was "integer out of range".
+    #[test]
+    fn a_number_arithmetic_takes_keeps_its_type_in_every_clause() {
+        for (sql, oid, v, want) in [
+            ("SELECT a FROM t WHERE b = $1 * 100000", OID_INT8, "5000000", "SELECT a FROM t WHERE b = 5000000::bigint * 100000"),
+            ("UPDATE t SET b = $1 * 100000", OID_INT8, "-5", "UPDATE t SET b = (-5)::bigint * 100000"),
+            ("UPDATE t SET b = a + $1", OID_INT8, "5", "UPDATE t SET b = a + 5::bigint"),
+            ("INSERT INTO t VALUES (1, 100000 * $1)", OID_NUMERIC, "5", "INSERT INTO t VALUES (1, 100000 * 5::numeric)"),
+            ("SELECT a FROM t WHERE b > coalesce($1, 0) * 9", OID_INT8, "5", "SELECT a FROM t WHERE b > coalesce(5::bigint, 0) * 9"),
+            ("SELECT a FROM t WHERE b > 9 * (abs($1))", OID_INT8, "5", "SELECT a FROM t WHERE b > 9 * (abs(5::bigint))"),
+            (
+                "UPDATE t SET b = CASE WHEN a = 1 THEN $1 END * 9",
+                OID_INT8,
+                "5",
+                "UPDATE t SET b = CASE WHEN a = 1 THEN 5::bigint END * 9",
+            ),
+            // The column gives the type, or a plain constant is wanted.
+            ("UPDATE t SET a = 1, n = n + $1 WHERE id = 1", OID_INT8, "5", "UPDATE t SET a = 1, n = n + 5 WHERE id = 1"),
+            ("SELECT a FROM t WHERE b = coalesce($1, 0)", OID_INT8, "5", "SELECT a FROM t WHERE b = coalesce(5, 0)"),
+            ("SELECT a FROM t LIMIT 9 OFFSET ($1 - 1) * 9", OID_INT8, "5", "SELECT a FROM t LIMIT 9 OFFSET (5 - 1) * 9"),
+            ("SELECT a FROM t WHERE b = $1 + 1", OID_INT4, "5", "SELECT a FROM t WHERE b = 5 + 1"),
+            // Its digits say the type.
+            ("SELECT a FROM t WHERE p * $1 > 100", OID_NUMERIC, "1.1", "SELECT a FROM t WHERE p * 1.1 > 100"),
+            ("SELECT a FROM t WHERE a * $1 > 1", OID_INT8, "3000000000", "SELECT a FROM t WHERE a * 3000000000 > 1"),
+            // A float has its type everywhere.
+            ("UPDATE t SET f = $1 / 2", OID_FLOAT8, "5", "UPDATE t SET f = '5'::float8 / 2"),
+            ("SELECT a FROM t WHERE f = $1", OID_FLOAT8, "5", "SELECT a FROM t WHERE f = '5'::float8"),
+        ] {
+            assert_eq!(inline_params(sql, &[text(oid, v)]).unwrap(), want, "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_float_is_its_number_where_that_is_the_same_value() {
+        for (literal, want) in [
+            ("'2.5'::float8", Some("2.5")),
+            ("'-5'::float8", Some("-5")),
+            ("'5'::real", Some("5")),
+            ("'0.1'::real", None),
+            ("'1e300'::float8", None),
+            ("'NaN'::float8", None),
+            ("NULL", None),
+        ] {
+            assert_eq!(float_as_its_number(literal), want, "{literal}");
+        }
+        let long = format!("'1{}'::float8", "0".repeat(300));
+        assert_eq!(float_as_its_number(&long), None);
+    }
+
+    /// A learned statement is run with the literals its text has: a float's
+    /// was the typed one, which no template takes.
+    #[test]
+    fn a_front_ends_float_is_learned_as_its_text_has_it() {
+        use crate::core::statement_clock::{on_thread, StatementClock};
+        let clock = StatementClock { front_end: true, ..Default::default() };
+        on_thread(Some(clock), || {
+            for v in ["5", "2.5"] {
+                let p = text(OID_FLOAT8, v);
+                assert_eq!(param_literal(&p).unwrap(), v);
+                assert_eq!(inline_params("SELECT a FROM t WHERE f = $1", &[p]).unwrap(), format!("SELECT a FROM t WHERE f = {v}"));
+            }
+            assert!(crate::core::rql::prepared::literal_class(&param_literal(&text(OID_FLOAT8, "5")).unwrap()).is_some());
+        });
+        assert_eq!(param_literal(&text(OID_FLOAT8, "5")).unwrap(), "'5'::float8");
     }
 
     #[test]
@@ -2584,7 +3494,7 @@ mod inline_reference {
                 // Line comment.
                 b'-' if i + 1 < bytes.len() && bytes[i + 1] == b'-' => {
                     let start = i;
-                    while i < bytes.len() && bytes[i] != b'\n' {
+                    while i < bytes.len() && !matches!(bytes[i], b'\n' | b'\r') {
                         i += 1;
                     }
                     out.push_str(&sql[start..i]);
@@ -2851,7 +3761,7 @@ mod inline_reference {
             // The reference predates select-item typing (`select_item`),
             // which `a_select_item_placeholder_is_its_parameters_type` covers.
             assert_eq!(
-                super::inline_params_where(&sql, p, false, false),
+                super::inline_params_where(&sql, p, false, false, None),
                 inline_params_reference(&sql, p),
                 "statement: {:?}",
                 sql

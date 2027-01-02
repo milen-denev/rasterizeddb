@@ -206,6 +206,13 @@ async fn ledger_tables_and_vaults() {
     std::fs::remove_dir_all(&anchors).unwrap();
     let db = Builder::open(&data).worker_threads(2).allow_unauthenticated_loopback(true).start().await.unwrap();
     let c = db.connect().await.unwrap();
+    // (The anchors' own thread writes it, about a second after the open.)
+    for _ in 0..200 {
+        if !anchor_files(&anchors).is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
     assert_eq!(anchor_files(&anchors).len(), 1, "the head was not anchored at open");
     let report = lines(&c, "VERIFY LEDGER pay").await;
     assert!(report.iter().any(|l| l.starts_with("OK        anchor")), "{report:#?}");

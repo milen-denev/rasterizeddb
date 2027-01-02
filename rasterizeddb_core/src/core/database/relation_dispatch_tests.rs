@@ -221,6 +221,11 @@ const ALLOWLIST: &[(&str, &str)] = &[
     ("refuse_partitioned", "the dispatch itself"),
     ("resolve", "the name-to-key rule every slot primitive's lookup goes through"),
     ("folded_key", "resolve's case-insensitive fallback: reads the keys of both maps, the relation itself"),
+    (
+        "other_spelling",
+        "resolve's fallback for a name with punctuation: asks is_exact_key, then only spells the name another way; its \
+         callers look that up themselves",
+    ),
     ("resolve_key", "a slot primitive: the key a DDL mutator acts on, asked before its own dispatch"),
     ("schema_view", "a slot primitive: asks the partitioned map itself, as relation() does"),
     ("slot", "a slot primitive: the raw slot, for B3b's table_for, which dispatches"),
@@ -228,6 +233,7 @@ const ALLOWLIST: &[(&str, &str)] = &[
     ("is_partitioned", "a slot primitive: the partitioned map's lookup"),
     ("is_exact_key", "a slot primitive: resolve()'s own exact-spelling probe of both maps, asked before folded_key scans"),
     ("note_catalogue_change", "has_table's catalogue bit upkeep after a slot comes or goes; reads the slot map for an engine catalogue name only"),
+    ("note_cased", "a slot primitive: notes that a name about to become a key has a capital; reads and writes no map"),
     ("slot_exactly", "a slot primitive: relation_for's exact-spelling slot lookup, before it locks and dispatches"),
     ("is_partitioned_exactly", "a slot primitive: relation_for's exact-spelling probe of the partitioned map"),
     ("partitioned_exactly", "a slot primitive: the express lane's exact-spelling fetch of a partitioned table a learned statement already resolved"),

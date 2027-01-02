@@ -23,6 +23,7 @@
 //! gives the first N overall, and one busy tenant then starves the rest.
 
 use crate::core::db_type::DbType;
+use crate::core::pg_types::Interval;
 use crate::core::row::row::Row;
 use crate::core::row::schema::SchemaField;
 use crate::core::rql::aggregate::AggFunc;
@@ -56,7 +57,17 @@ pub enum WindowFunc {
     Count,
     Min,
     Max,
+    /// `bool_and` and `every`.
+    BoolAnd,
+    BoolOr,
+    /// Any other aggregate over the frame, folded as over a group:
+    /// `array_agg`, `json_agg`, `string_agg`, `stddev`, `bit_or`.
+    Aggregate(AggFunc),
 }
+
+/// The second argument [`super::whole_rows`] writes in `json_agg(t) OVER`,
+/// whose rows PostgreSQL puts on lines of their own.
+pub(super) const WHOLE_ROWS: &str = "'__rdb_whole_rows'";
 
 impl WindowFunc {
     fn parse(name: &str) -> Option<Self> {
@@ -77,7 +88,9 @@ impl WindowFunc {
             "COUNT" => WindowFunc::Count,
             "MIN" => WindowFunc::Min,
             "MAX" => WindowFunc::Max,
-            _ => return None,
+            "BOOL_AND" | "EVERY" => WindowFunc::BoolAnd,
+            "BOOL_OR" => WindowFunc::BoolOr,
+            other => WindowFunc::Aggregate(AggFunc::parse(other)?),
         })
     }
 
@@ -94,7 +107,20 @@ impl WindowFunc {
             // The third, PostgreSQL's default for a row past the partition.
             WindowFunc::Lag | WindowFunc::Lead => (1, 3),
             WindowFunc::NthValue => (2, 2),
+            WindowFunc::Aggregate(AggFunc::StringAgg) => (2, 2),
+            // The second says that the values are whole rows ([`WHOLE_ROWS`]).
+            WindowFunc::Aggregate(AggFunc::JsonAgg) => (1, 2),
             _ => (1, 1),
+        }
+    }
+
+    /// The aggregate that is folded over the frame, for those that are.
+    fn folded(&self) -> Option<AggFunc> {
+        match self {
+            WindowFunc::Sum => Some(AggFunc::Sum),
+            WindowFunc::Avg => Some(AggFunc::Avg),
+            WindowFunc::Aggregate(func) => Some(*func),
+            _ => None,
         }
     }
 
@@ -104,6 +130,12 @@ impl WindowFunc {
     /// that a limit on it is a limit on the partition.
     fn ranks(&self) -> bool {
         matches!(self, WindowFunc::RowNumber | WindowFunc::Rank | WindowFunc::DenseRank)
+    }
+
+    /// Whether the least value of the frame is the answer, not the greatest:
+    /// `bool_and` is false where any value is.
+    fn takes_least(&self) -> bool {
+        matches!(self, WindowFunc::Min | WindowFunc::BoolAnd)
     }
 
     /// The ranking functions and `LAG`/`LEAD` address the partition directly
@@ -131,7 +163,96 @@ pub enum FrameBound {
     Preceding(u64),
     CurrentRow,
     Following(u64),
+    /// `INTERVAL '7 days' PRECEDING`, of a `RANGE` over dates, timestamps,
+    /// times or intervals.
+    PrecedingBy(Interval),
+    FollowingBy(Interval),
+    /// `1.5 PRECEDING`, of a `RANGE` over a `numeric` or a float.
+    PrecedingPart(Part),
+    FollowingPart(Part),
     UnboundedFollowing,
+}
+
+/// A frame's offset that is no whole number.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Part {
+    /// A `numeric`: units of `10^-scale`.
+    Exact { units: i128, scale: u32 },
+    /// The bits of a `float8`.
+    Float(u64),
+}
+
+impl Part {
+    fn as_f64(self) -> f64 {
+        match self {
+            // (Through its text, which rounds once.)
+            Part::Exact { units, scale } => format!("{units}e-{scale}").parse().unwrap_or(f64::NAN),
+            Part::Float(bits) => f64::from_bits(bits),
+        }
+    }
+
+    /// The rows it counts in a `ROWS` or `GROUPS` frame, whose offset is a
+    /// `bigint`: a numeric's half goes up, a float's to the even one.
+    fn rows(self) -> Result<u64, String> {
+        let n = match self {
+            Part::Exact { units, scale } => {
+                let one = 10i128.checked_pow(scale).unwrap_or(i128::MAX);
+                units / one + i128::from(units % one >= one - units % one)
+            }
+            Part::Float(bits) => f64::from_bits(bits).round_ties_even() as i128,
+        };
+        i64::try_from(n).map(|n| n as u64).map_err(|_| "bigint out of range".to_string())
+    }
+}
+
+impl FrameBound {
+    fn is_number(&self) -> bool {
+        matches!(self, FrameBound::Preceding(_) | FrameBound::Following(_)) || self.part().is_some()
+    }
+
+    fn part(&self) -> Option<Part> {
+        match self {
+            FrameBound::PrecedingPart(part) | FrameBound::FollowingPart(part) => Some(*part),
+            _ => None,
+        }
+    }
+
+    /// The digits after its point.
+    fn scale(&self) -> u32 {
+        match self.part() {
+            Some(Part::Exact { scale, .. }) => scale,
+            _ => 0,
+        }
+    }
+
+    /// The bound as `ROWS` and `GROUPS` read it.
+    fn in_rows(self) -> Result<FrameBound, String> {
+        Ok(match self {
+            FrameBound::PrecedingPart(part) => FrameBound::Preceding(part.rows()?),
+            FrameBound::FollowingPart(part) => FrameBound::Following(part.rows()?),
+            whole => whole,
+        })
+    }
+
+    /// The type of its offset, as PostgreSQL names it.
+    fn offset_type(&self) -> &'static str {
+        match self {
+            FrameBound::PrecedingBy(_) | FrameBound::FollowingBy(_) => "interval",
+            FrameBound::PrecedingPart(Part::Exact { .. }) | FrameBound::FollowingPart(Part::Exact { .. }) => "numeric",
+            FrameBound::PrecedingPart(Part::Float(_)) | FrameBound::FollowingPart(Part::Float(_)) => "double precision",
+            FrameBound::Preceding(n) | FrameBound::Following(n) if i32::try_from(*n).is_err() => "bigint",
+            _ => "integer",
+        }
+    }
+
+    fn is_interval(&self) -> bool {
+        matches!(self, FrameBound::PrecedingBy(_) | FrameBound::FollowingBy(_))
+    }
+
+    /// Whether it is a distance from the current row.
+    fn is_offset(&self) -> bool {
+        self.is_number() || self.is_interval()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -201,9 +322,16 @@ pub struct WindowSpec {
     /// The second argument of `LAG`, `LEAD` and `NTH_VALUE`, and the bucket
     /// count of `NTILE`.
     pub offset: i64,
+    /// The same as an expression, when it is not a constant (`lag(k, n)`,
+    /// `ntile(b)`), with the schema it reads: computed for each row, or for
+    /// `NTILE` on its partition's first one.
+    pub offset_expr: Option<(crate::core::rql::expr::Expr, Vec<SchemaField>)>,
     /// The third argument of `LAG` and `LEAD`, encoded as the argument's
     /// type: the value for a row whose offset falls outside the partition.
     pub default: Option<Vec<u8>>,
+    /// The same as an expression over the current row, when it is not a
+    /// constant (`lag(k, 1, j)`).
+    pub default_expr: Option<(crate::core::rql::expr::Expr, Vec<SchemaField>)>,
     /// Rows are numbered independently within each distinct value of these.
     pub partition_by: Vec<SchemaField>,
     /// The order rows are numbered in, each with its own direction and where
@@ -219,6 +347,12 @@ pub struct WindowSpec {
     /// `FILTER (WHERE …)` of an aggregate window call: the rows it rejects
     /// are left out of every frame, with the schema it was read against.
     pub filter: Option<(crate::core::rql::expr::Cond, Vec<SchemaField>)>,
+    /// What `string_agg` writes between its values; `None` for a NULL.
+    pub delimiter: Option<String>,
+    /// The values `json_agg` collects are whole rows ([`WHOLE_ROWS`]).
+    pub whole_rows: bool,
+    /// What `min` and `max` of a text compare by, when it is not its bytes.
+    pub collation: Option<crate::core::rql::collation::Strength>,
     pub label: String,
     /// An expression around the window call — `revenue - LAG(revenue) OVER
     /// (…)`, `ROW_NUMBER() OVER () + 100` — evaluated per row once the
@@ -279,6 +413,16 @@ impl WindowSpec {
                 }
             }
         }
+        for (expr, schema) in self.offset_expr.iter().chain(&self.default_expr) {
+            for field in crate::core::rql::expr::columns_of(expr) {
+                let flag = crate::core::rql::nullable::flag_field(&field.name, schema).cloned();
+                for f in flag.into_iter().chain(std::iter::once(field)) {
+                    if !out.iter().any(|o| o.name == f.name) {
+                        out.push(f);
+                    }
+                }
+            }
+        }
         // What the expression around the call reads, with the NULL
         // companions: without one a NULL reads back as the type's zero.
         if let Some(around) = &self.around {
@@ -304,6 +448,32 @@ impl WindowSpec {
         out
     }
 
+    /// The offset, bucket count or place the call takes on `row`: `None` for
+    /// a NULL.
+    fn offset_on(&self, row: &Row) -> Result<Option<i64>, String> {
+        use crate::core::rql::expr::{cast, eval, Value};
+        let Some((expr, schema)) = &self.offset_expr else { return Ok(Some(self.offset)) };
+        match cast(eval(expr, row, schema)?, &DbType::I64)? {
+            Value::Null => Ok(None),
+            Value::Data { bytes, .. } => <[u8; 8]>::try_from(bytes.as_slice())
+                .map(|b| Some(i64::from_le_bytes(b)))
+                .map_err(|_| "a window function's offset could not be read".to_string()),
+        }
+    }
+
+    /// The value of `LAG` and `LEAD` on `row` when the offset leaves the
+    /// partition.
+    fn default_on(&self, row: &Row) -> Result<WindowValue, String> {
+        use crate::core::rql::expr::{cast, eval, Value};
+        let (Some((expr, schema)), Some(field)) = (&self.default_expr, &self.argument) else {
+            return Ok(self.default.clone());
+        };
+        Ok(match cast(eval(expr, row, schema)?, &field.db_type)? {
+            Value::Null => None,
+            Value::Data { bytes, .. } => Some(bytes),
+        })
+    }
+
     /// The type of the column this item outputs: the expression's around a
     /// call, else the window value's.
     pub fn result_type(&self) -> DbType {
@@ -321,6 +491,35 @@ impl WindowSpec {
             Some(around) => crate::core::rql::expr::display_scale(&around.expr)
                 .unwrap_or(crate::core::value_codec::DECIMAL_SCALE),
             None => self.decimal_output_scale(),
+        }
+    }
+
+    /// Whether the item is a `timestamp` (without time zone): the expression
+    /// around the call, or the column a value function gives back.
+    pub fn yields_timestamp(&self) -> bool {
+        match &self.around {
+            Some(around) => crate::core::rql::expr::yields_timestamp(&around.expr),
+            None => {
+                self.value_type() == DbType::DATETIME
+                    && self.argument.as_ref().is_some_and(|f| f.literal_type() == DbType::TIMESTAMP)
+            }
+        }
+    }
+
+    /// The element type's code of the typed array the item is, if it is one.
+    pub fn array_element(&self) -> Option<u8> {
+        match &self.around {
+            Some(around) => crate::core::rql::expr::typed_array_element(&around.expr),
+            None if self.func == WindowFunc::Aggregate(AggFunc::ArrayAgg) => {
+                match crate::core::rql::aggregate::collected_array_type(self.argument.as_ref(), None) {
+                    DbType::ARRAYOF(code) => Some(code),
+                    _ => None,
+                }
+            }
+            None => match self.argument.as_ref()?.declared_type() {
+                DbType::ARRAYOF(code) if self.value_type() == DbType::ARRAY => Some(code),
+                _ => None,
+            },
         }
     }
 
@@ -342,11 +541,13 @@ impl WindowSpec {
             | WindowFunc::NthValue
             | WindowFunc::Min
             | WindowFunc::Max => arg.unwrap_or(DbType::I64),
+            WindowFunc::BoolAnd | WindowFunc::BoolOr => DbType::BOOL,
             // The grouped aggregates' own rule, so `SUM(x)` and
             // `SUM(x) OVER ()` describe the same type to a client — they are
-            // folded by the same accumulator (`numeric_fold`).
+            // folded by the same accumulator (`fold`).
             WindowFunc::Sum => AggFunc::Sum.result_type(arg.as_ref()),
             WindowFunc::Avg => AggFunc::Avg.result_type(arg.as_ref()),
+            WindowFunc::Aggregate(func) => func.result_type(arg.as_ref()),
         }
     }
 
@@ -362,6 +563,7 @@ impl WindowSpec {
         let arg = self.argument.as_ref();
         match self.func {
             WindowFunc::Avg => AggFunc::Avg.decimal_output_scale(arg),
+            WindowFunc::Aggregate(func) => func.decimal_output_scale(arg),
             WindowFunc::Sum
             | WindowFunc::Min
             | WindowFunc::Max
@@ -407,7 +609,19 @@ pub fn parse(item: &str, schema: &[SchemaField]) -> Option<Result<WindowSpec, St
         }
         None => (None, expr[close + 1..].trim()),
     };
-    if filter_text.is_some() && !matches!(func, WindowFunc::Sum | WindowFunc::Avg | WindowFunc::Count | WindowFunc::Min | WindowFunc::Max) {
+    if filter_text.is_some()
+        && !matches!(
+            func,
+            WindowFunc::Sum
+                | WindowFunc::Avg
+                | WindowFunc::Count
+                | WindowFunc::Min
+                | WindowFunc::Max
+                | WindowFunc::BoolAnd
+                | WindowFunc::BoolOr
+                | WindowFunc::Aggregate(_)
+        )
+    {
         if starts_with_word(rest, "OVER") {
             return Some(Err("FILTER is not implemented for non-aggregate window functions".to_string()));
         }
@@ -429,15 +643,39 @@ pub fn parse(item: &str, schema: &[SchemaField]) -> Option<Result<WindowSpec, St
             | WindowFunc::Avg
             | WindowFunc::Count
             | WindowFunc::Min
-            | WindowFunc::Max => None,
+            | WindowFunc::Max
+            | WindowFunc::BoolAnd
+            | WindowFunc::BoolOr
+            | WindowFunc::Aggregate(_) => None,
             _ => Some(Err(format!(
-                "{}() is a window function and needs an OVER clause",
-                name
+                "42809: window function {} requires an OVER clause",
+                name.to_ascii_lowercase()
             ))),
         };
     }
 
+    match wider_defaults(expr, schema) {
+        Ok(None) => {}
+        Ok(Some(text)) => {
+            let label = alias.unwrap_or_else(|| name.to_ascii_lowercase());
+            return parse_around(&text, Some(label.clone()), schema).or_else(|| {
+                // (A NULL default, left out: still one call.)
+                parse(&text, schema).map(|read| read.map(|spec| WindowSpec { label, ..spec }))
+            });
+        }
+        Err(e) => return Some(Err(e)),
+    }
+
     let args_text = expr[open + 1..close].trim();
+    if starts_with_word(args_text, "DISTINCT") {
+        return Some(Err("DISTINCT is not implemented for window functions".to_string()));
+    }
+    if let WindowFunc::Aggregate(of @ (AggFunc::PercentileCont | AggFunc::PercentileDisc | AggFunc::Mode)) = func {
+        return Some(Err(format!("OVER is not supported for ordered-set aggregate {}", of.name())));
+    }
+    if crate::core::rql::join::find_keyword(args_text, "ORDER", 0).is_some() {
+        return Some(Err("aggregate ORDER BY is not implemented for window functions".to_string()));
+    }
     let arguments: Vec<&str> = if args_text.is_empty() {
         Vec::new()
     } else {
@@ -465,21 +703,22 @@ pub fn parse(item: &str, schema: &[SchemaField]) -> Option<Result<WindowSpec, St
 
     // `NTILE(n)` reads no column; its argument is the bucket count.
     if func == WindowFunc::Ntile {
-        let n = match arguments[0].trim().parse::<i64>() {
-            Ok(n) if n > 0 => n,
-            Ok(_) => return Some(Err("argument of ntile must be greater than zero".to_string())),
-            Err(_) => {
-                return Some(Err(format!(
-                    "the argument of NTILE() must be a constant number, not '{}'",
-                    arguments[0].trim()
-                )));
-            }
+        let (n, by_row) = match arguments[0].trim().parse::<i64>() {
+            Ok(n) if n > 0 => (n, None),
+            Ok(_) => return Some(Err("22014: argument of ntile must be greater than zero".to_string())),
+            Err(_) => match offset_expression(name, None, arguments[0], schema) {
+                Ok(expr) => (1, Some((expr, schema.to_vec()))),
+                Err(e) => return Some(Err(e)),
+            },
         };
         let after_over = rest["OVER".len()..].trim_start();
         let (Some(open), Some(close)) = (after_over.find('('), after_over.rfind(')')) else {
             return Some(Err(format!("OVER needs a window definition in '{}'", item)));
         };
-        return Some(build(func, None, n, None, after_over[open + 1..close].trim(), alias, name, schema));
+        return Some(build(func, None, n, None, after_over[open + 1..close].trim(), alias, name, schema).map(|mut spec| {
+            spec.offset_expr = by_row;
+            spec
+        }));
     }
     let argument = match arguments.first() {
         None => None,
@@ -495,6 +734,9 @@ pub fn parse(item: &str, schema: &[SchemaField]) -> Option<Result<WindowSpec, St
         WindowFunc::Avg => Some(AggFunc::Avg),
         WindowFunc::Min => Some(AggFunc::Min),
         WindowFunc::Max => Some(AggFunc::Max),
+        // By its name: `every` is refused as `every`.
+        WindowFunc::BoolAnd | WindowFunc::BoolOr => AggFunc::parse(name),
+        WindowFunc::Aggregate(of) => Some(of),
         _ => None,
     };
     if let Some(aggregate) = as_aggregate {
@@ -502,21 +744,30 @@ pub fn parse(item: &str, schema: &[SchemaField]) -> Option<Result<WindowSpec, St
             return Some(Err(e));
         }
     }
-    let offset = match arguments.get(1) {
-        None => match func {
-            // `LAG(x)` and `LEAD(x)` default to one row.
-            WindowFunc::Lag | WindowFunc::Lead => 1,
-            _ => 1,
-        },
-        Some(text) => match text.trim().parse::<i64>() {
-            Ok(n) => n,
-            Err(_) => {
-                return Some(Err(format!(
-                    "the second argument of {}() must be a constant number, not '{}'",
-                    name.to_ascii_uppercase(),
-                    text.trim()
-                )));
+    // `string_agg`'s delimiter, a constant, or that rows are collected.
+    let mut whole_rows = false;
+    let mut delimiter = None;
+    if let WindowFunc::Aggregate(of) = func {
+        let second = arguments.get(1).copied();
+        if of == AggFunc::JsonAgg && second == Some(WHOLE_ROWS) {
+            whole_rows = true;
+        } else {
+            let mut no_key = |_: &str| Err("aggregate ORDER BY is not implemented for window functions".to_string());
+            match crate::core::rql::aggregate::build_call(of, arguments[0], second, None, false, &mut no_key) {
+                Ok(call) => delimiter = call.and_then(|c| c.delimiter),
+                Err(e) => return Some(Err(e)),
             }
+        }
+    }
+    let (offset, offset_expr) = match arguments.get(1).filter(|_| func.folded().is_none()) {
+        // `LAG(x)` and `LEAD(x)` default to one row.
+        None => (1, None),
+        Some(text) => match text.trim().parse::<i64>() {
+            Ok(n) => (n, None),
+            Err(_) => match offset_expression(name, argument.as_ref(), text, schema) {
+                Ok(expr) => (1, Some((expr, schema.to_vec()))),
+                Err(e) => return Some(Err(e)),
+            },
         },
     };
 
@@ -534,8 +785,9 @@ pub fn parse(item: &str, schema: &[SchemaField]) -> Option<Result<WindowSpec, St
         )));
     }
 
-    // A literal of the argument's type. A NUMERIC argument's cells are at
-    // its column's scale, which a literal is not encoded at; refused.
+    // A literal of the argument's type: [`wider_defaults`] wrote the others,
+    // and those of a NUMERIC, whose cells are at its column's scale.
+    let mut default_expr = None;
     let default = match (arguments.get(2), &argument) {
         (None, _) | (_, None) => None,
         (Some(text), Some(field)) => {
@@ -543,11 +795,36 @@ pub fn parse(item: &str, schema: &[SchemaField]) -> Option<Result<WindowSpec, St
                 return Some(Err(format!("a default for {}() over a numeric is not supported yet", name.to_ascii_uppercase())));
             }
             let value = crate::core::rql::expr::parse(text, schema).and_then(|e| match e {
+                // The two have one type in PostgreSQL, the wider: `lag(k, 1,
+                // 2.5)` is numeric. Cast to the column's, 2.5 was 3.
+                crate::core::rql::expr::Expr::Literal { db_type: DbType::DECIMAL | DbType::F32 | DbType::F64, .. }
+                    if matches!(field.db_type, DbType::I16 | DbType::I32 | DbType::I64) =>
+                {
+                    Err(format!(
+                        "a default for {}() of another type than its first argument is not supported yet",
+                        name.to_ascii_uppercase()
+                    ))
+                }
                 crate::core::rql::expr::Expr::Literal { bytes, db_type } => {
                     crate::core::rql::expr::cast(crate::core::rql::expr::Value::Data { bytes, db_type }, &field.db_type)
                 }
                 crate::core::rql::expr::Expr::Null => Ok(crate::core::rql::expr::Value::Null),
-                _ => Err(format!("the default of {}() must be a constant, not '{}'", name.to_ascii_uppercase(), text.trim())),
+                expr => {
+                    let ty = crate::core::rql::expr::static_type(&expr);
+                    let same = ty == field.db_type
+                        || matches!(
+                            (&ty, &field.db_type),
+                            (DbType::I16, DbType::I32 | DbType::I64) | (DbType::I32, DbType::I64)
+                        );
+                    if !same || crate::core::rql::expr::yields_timestamp(&expr) != (field.literal_type() == DbType::TIMESTAMP) {
+                        return Err(format!(
+                            "a default for {}() of another type than its first argument is not supported yet",
+                            name.to_ascii_uppercase()
+                        ));
+                    }
+                    default_expr = Some((expr, schema.to_vec()));
+                    Ok(crate::core::rql::expr::Value::Null)
+                }
             });
             match value {
                 Ok(crate::core::rql::expr::Value::Data { bytes, .. }) => Some(bytes),
@@ -557,11 +834,175 @@ pub fn parse(item: &str, schema: &[SchemaField]) -> Option<Result<WindowSpec, St
         }
     };
 
+    let collation = argument.as_ref().filter(|_| matches!(func, WindowFunc::Min | WindowFunc::Max)).and_then(|field| {
+        Some(crate::core::rql::collation::order_of(&field.name, schema)).filter(|strength| !strength.is_binary())
+    });
     let body = after_over[window_open + 1..window_close].trim();
     Some(build(func, argument, offset, default, body, alias, name, schema).map(|mut spec| {
         spec.filter = filter;
+        spec.offset_expr = offset_expr;
+        spec.default_expr = default_expr;
+        spec.delimiter = delimiter;
+        spec.whole_rows = whole_rows;
+        spec.collation = collation;
         spec
     }))
+}
+
+/// `expr` with each `lag` and `lead` whose default is of a wider type than
+/// its first argument written as the choice it is: the two have one type in
+/// PostgreSQL, the wider, and a window's values are stored as the argument's.
+fn wider_defaults(expr: &str, schema: &[SchemaField]) -> Result<Option<String>, String> {
+    use crate::core::rql::expr::{parse as read, static_type, yields_timestamp, Expr};
+    let mut out = String::new();
+    let mut cursor = 0usize;
+    for (start, end) in window_calls(expr) {
+        let call = &expr[start..end];
+        let Some(open) = call.find('(') else { continue };
+        let name = call[..open].trim();
+        let lags = name.eq_ignore_ascii_case("lag");
+        if !lags && !name.eq_ignore_ascii_case("lead") {
+            continue;
+        }
+        let Some(close) = matching_paren(call, open) else { continue };
+        let arguments = split_arguments(&call[open + 1..close]);
+        let after = call[close + 1..].trim_start();
+        let &[value, n, default] = arguments.as_slice() else { continue };
+        if !starts_with_word(after, "OVER") {
+            continue;
+        }
+        let Some(window) = after["OVER".len()..].trim().strip_prefix('(').and_then(|w| w.strip_suffix(')')) else { continue };
+        let window = window.trim();
+        // (An argument or a default that is not read is refused by `parse`.)
+        let (Ok(field), Ok(parsed)) = (resolve_column(value, schema), read(default, schema)) else { continue };
+        let quoted = default.starts_with('\'')
+            && crate::core::sql_scan::skip_quoted(default.as_bytes(), 0) == Some(default.len());
+        let own = field.literal_type();
+        let given = match static_type(&parsed) {
+            DbType::DATETIME if yields_timestamp(&parsed) => DbType::TIMESTAMP,
+            ty => ty,
+        };
+        if matches!(parsed, Expr::Null) {
+            // (It is what a call without one gives.)
+            if own == DbType::DECIMAL {
+                out.push_str(&expr[cursor..start]);
+                out.push_str(&format!("{name}({value}, {n}) OVER ({window})"));
+                cursor = end;
+            }
+            continue;
+        }
+        let literal = matches!(parsed, Expr::Literal { .. });
+        let (taken, other) = match (kind_and_rank(&own), kind_and_rank(&given)) {
+            (Some((kind, _)), _) if quoted && kind != Kind::Number => continue,
+            _ if quoted && own != DbType::DECIMAL => continue,
+            _ if quoted => (String::new(), format!("CAST({default} AS numeric)")),
+            (Some((kind, _)), Some((of, _))) if kind != of => {
+                let shown = crate::core::value_codec::pg_input_type_name;
+                let offset = read(n, schema).map_or(DbType::I32, |e| static_type(&e));
+                return Err(format!(
+                    "function {}({}, {}, {}) does not exist",
+                    name.to_ascii_lowercase(),
+                    shown(&own),
+                    shown(&offset),
+                    shown(&given)
+                ));
+            }
+            (Some((Kind::Number, rank)), Some((_, of))) => {
+                let kept = own != DbType::DECIMAL && (rank == of || rank > of && (literal || rank <= 3));
+                if kept {
+                    continue;
+                }
+                (String::new(), format!("({default})"))
+            }
+            (Some((Kind::Moment, rank)), Some((_, of))) if rank != of => {
+                let ty = if rank.max(of) == 3 { "timestamp with time zone" } else { "timestamp" };
+                (ty.to_string(), format!("CAST({default} AS {ty})"))
+            }
+            _ => continue,
+        };
+        let value = format!("{name}({value}, {n}) OVER ({window})");
+        let value = if taken.is_empty() { value } else { format!("CAST({value} AS {taken})") };
+        // Whether the row that far away is one of the partition's.
+        let upper = window.to_ascii_uppercase();
+        let ends = ["ORDER BY", "ROWS", "RANGE", "GROUPS"].iter().filter_map(|word| find_word(&upper, word)).min();
+        let partition = window[..ends.unwrap_or(window.len())].trim();
+        let there = match n.parse::<i64>() {
+            Ok(n) if lags && n >= 0 => format!("row_number() OVER ({window}) > {n}"),
+            _ => format!(
+                "row_number() OVER ({window}) {} ({n}) BETWEEN 1 AND count(*) OVER ({partition})",
+                if lags { '-' } else { '+' }
+            ),
+        };
+        let unknown = if n.parse::<i64>().is_ok() { String::new() } else { format!("WHEN ({n}) IS NULL THEN NULL ") };
+        out.push_str(&expr[cursor..start]);
+        // (Alone it is the whole item; elsewhere the parentheses keep it one.)
+        let whole = start == 0 && end == expr.len();
+        out.push_str(if whole { "" } else { "(" });
+        out.push_str(&format!("CASE {unknown}WHEN {there} THEN {value} ELSE {other} END"));
+        out.push_str(if whole { "" } else { ")" });
+        cursor = end;
+    }
+    if cursor == 0 {
+        return Ok(None);
+    }
+    out.push_str(&expr[cursor..]);
+    Ok(Some(out))
+}
+
+/// The types among which `lag` and `lead` find one for a value and its
+/// default.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Number,
+    Moment,
+    Text,
+    Truth,
+}
+
+/// The kind of `ty`, and how wide it is among its own; `None` for a type
+/// whose defaults are left to the cast.
+fn kind_and_rank(ty: &DbType) -> Option<(Kind, u8)> {
+    Some(match ty {
+        DbType::I16 => (Kind::Number, 1),
+        DbType::I32 => (Kind::Number, 2),
+        DbType::I64 => (Kind::Number, 3),
+        DbType::DECIMAL => (Kind::Number, 4),
+        DbType::F32 => (Kind::Number, 5),
+        DbType::F64 => (Kind::Number, 6),
+        DbType::DATE => (Kind::Moment, 1),
+        DbType::TIMESTAMP => (Kind::Moment, 2),
+        DbType::DATETIME => (Kind::Moment, 3),
+        DbType::STRING => (Kind::Text, 1),
+        DbType::BOOL => (Kind::Truth, 1),
+        _ => return None,
+    })
+}
+
+/// The offset of `LAG`/`LEAD`, the place of `NTH_VALUE` or the bucket count
+/// of `NTILE` that is not a constant, `text`: an `integer` as in PostgreSQL,
+/// which has no such function over another type.
+fn offset_expression(
+    name: &str,
+    argument: Option<&SchemaField>,
+    text: &str,
+    schema: &[SchemaField],
+) -> Result<crate::core::rql::expr::Expr, String> {
+    use crate::core::rql::expr::{parse, static_type, Expr};
+    let expr = parse(text, schema)?;
+    let ty = static_type(&expr);
+    if matches!(expr, Expr::Null) || matches!(ty, DbType::I16 | DbType::I32) {
+        return Ok(expr);
+    }
+    let shown = crate::core::value_codec::pg_input_type_name;
+    Err(match argument {
+        Some(field) => format!(
+            "function {}({}, {}) does not exist",
+            name.to_ascii_lowercase(),
+            shown(&field.literal_type()),
+            shown(&ty)
+        ),
+        None => format!("function {}({}) does not exist", name.to_ascii_lowercase(), shown(&ty)),
+    })
 }
 
 /// Where a `FILTER (…)` clause starting at `from` (after whitespace) ends,
@@ -579,24 +1020,9 @@ fn filter_end(expr: &str, from: usize) -> Option<usize> {
     matching_paren(expr, open).map(|close| close + 1)
 }
 
-/// Splits a call's arguments on commas that are not inside parentheses.
+/// Splits a call's arguments on commas outside parentheses and quotes.
 fn split_arguments(text: &str) -> Vec<&str> {
-    let mut out = Vec::new();
-    let mut depth = 0usize;
-    let mut start = 0usize;
-    for (at, c) in text.char_indices() {
-        match c {
-            '(' => depth += 1,
-            ')' => depth = depth.saturating_sub(1),
-            ',' if depth == 0 => {
-                out.push(text[start..at].trim());
-                start = at + 1;
-            }
-            _ => {}
-        }
-    }
-    out.push(text[start..].trim());
-    out
+    crate::core::sql_scan::split_top_level(text, b',').into_iter().map(str::trim).collect()
 }
 
 fn resolve_column(text: &str, schema: &[SchemaField]) -> Result<SchemaField, String> {
@@ -704,42 +1130,123 @@ fn build(
         None => "",
     };
 
-    let partition_by = resolve(partition_text)?
+    let partition_by: Vec<SchemaField> = resolve(partition_text)?
         .into_iter()
         .map(|(f, _, _)| f)
         .collect();
     let order_by = resolve(order_text)?;
+    // `json` has neither an equality nor an order.
+    if partition_by.iter().any(|f| f.literal_type() == DbType::JSONTEXT) {
+        return Err(crate::core::rql::set_ops::NO_JSON_EQUALITY.to_string());
+    }
+    if order_by.iter().any(|(f, _, _)| f.literal_type() == DbType::JSONTEXT) {
+        return Err(crate::core::rql::set_ops::NO_JSON_ORDER.to_string());
+    }
 
     let first = frame_at.and_then(|at| first_rows(&body[at..])).filter(|_| func.ranks());
     let frame = match frame_at {
         None => Frame::default_for(!order_by.is_empty()),
         Some(_) if first.is_some() => Frame::default_for(!order_by.is_empty()),
-        Some(at) => parse_frame(&body[at..])?,
+        Some(at) => parse_frame(&body[at..], order_by.first().map(|(f, _, _)| &f.db_type)).map_err(|e| {
+            let words = frame_words(&body[at..]);
+            let reads = |word: &String| schema.iter().any(|f| f.name.eq_ignore_ascii_case(word.rsplit('.').next().unwrap_or(word)));
+            match words.first().filter(|_| !e.starts_with("42P20: ") && !e.starts_with("22")) {
+                Some(mode) if words[1..].iter().any(reads) => format!("42P10: argument of {mode} must not contain variables"),
+                _ => e,
+            }
+        })?,
     };
     // PostgreSQL's refusals of a frame its ORDER BY cannot carry (42P20).
     if frame.mode == FrameMode::Groups && order_by.is_empty() {
         return Err("GROUPS mode requires an ORDER BY clause".to_string());
     }
     if frame.mode == FrameMode::Range
-        && [frame.start, frame.end].iter().any(|b| matches!(b, FrameBound::Preceding(_) | FrameBound::Following(_)))
+        && [frame.start, frame.end].iter().any(FrameBound::is_offset)
         && order_by.len() != 1
     {
         return Err("RANGE with offset PRECEDING/FOLLOWING requires exactly one ORDER BY column".to_string());
+    }
+    for bound in [frame.start, frame.end] {
+        // An interval moves a date, a timestamp, a time or another interval, a
+        // number any other key.
+        let key = order_by.first().map(|(f, _, _)| f).filter(|_| frame.mode == FrameMode::Range);
+        if let Some(key) = key.filter(|key| bound.is_offset() && !moved_by(&key.db_type, bound)) {
+            let of = key_type_name(key);
+            return Err(match offset_family(&key.db_type) {
+                None => format!("RANGE with offset PRECEDING/FOLLOWING is not supported for column type {of}"),
+                Some(_) => format!(
+                    "RANGE with offset PRECEDING/FOLLOWING is not supported for column type {of} and offset type {} \
+                     (HINT: Cast the offset value to an appropriate type.)",
+                    bound.offset_type()
+                ),
+            });
+        }
+        // (`1 day -1 hour`: of a time of day the hour alone moves it.)
+        if let FrameBound::PrecedingBy(span) | FrameBound::FollowingBy(span) = bound
+            && span.micros < 0
+            && key.is_some_and(|f| f.db_type == DbType::TIME)
+        {
+            return Err("22013: invalid preceding or following size in window function".to_string());
+        }
+        if bound.is_interval() && frame.mode != FrameMode::Range {
+            let mode = if frame.mode == FrameMode::Rows { "ROWS" } else { "GROUPS" };
+            return Err(format!("42804: argument of {mode} must be type bigint, not type interval"));
+        }
     }
 
     Ok(WindowSpec {
         func,
         argument,
         offset,
+        offset_expr: None,
         default,
+        default_expr: None,
         partition_by,
         order_by,
         frame,
         first,
         filter: None,
+        delimiter: None,
+        whole_rows: false,
+        collation: None,
         label: alias.unwrap_or_else(|| name.to_ascii_lowercase()),
         around: None,
     })
+}
+
+/// The type of a window's key as PostgreSQL names it.
+fn key_type_name(key: &SchemaField) -> String {
+    use crate::core::rql::set_ops::type_display;
+    match key.db_type {
+        DbType::DATETIME if key.without_time_zone => type_display(&DbType::TIMESTAMP),
+        ref ty => type_display(ty),
+    }
+}
+
+/// What moves a key of the type `key` in a `RANGE` frame: whole numbers (1),
+/// numbers (2), any number (3) or an interval (4). `None` for a type that
+/// nothing moves.
+fn offset_family(key: &DbType) -> Option<u8> {
+    use DbType::*;
+    Some(match key {
+        I8 | U8 | I16 | U16 | I32 | U32 | I64 | U64 | I128 => 1,
+        DECIMAL => 2,
+        F32 | F64 => 3,
+        DATE | DATETIME | TIMESTAMP | TIME | INTERVAL => 4,
+        _ => return None,
+    })
+}
+
+fn moved_by(key: &DbType, bound: FrameBound) -> bool {
+    match offset_family(key) {
+        Some(4) => bound.is_interval(),
+        Some(family) => bound.is_number() && match bound.part() {
+            None => true,
+            Some(Part::Exact { .. }) => family > 1,
+            Some(Part::Float(_)) => family > 2,
+        },
+        None => false,
+    }
 }
 
 /// Parses an expression around one window call — `revenue - LAG(revenue)
@@ -751,7 +1258,14 @@ pub fn parse_around(expr: &str, alias: Option<String>, schema: &[SchemaField]) -
     match calls.as_slice() {
         [] => None,
         [(start, end)] if *start == 0 && *end == expr.len() => None,
-        _ => Some(around_calls(expr, &calls, alias, schema)),
+        _ => match wider_defaults(expr, schema) {
+            Ok(None) => Some(around_calls(expr, &calls, alias, schema)),
+            Ok(Some(text)) => {
+                let alias = alias.unwrap_or_else(|| crate::core::rql::distinct_on::figure_name(expr));
+                Some(around_calls(&text, &window_calls(&text), Some(alias), schema))
+            }
+            Err(e) => Some(Err(e)),
+        },
     }
 }
 
@@ -761,6 +1275,25 @@ fn window_slot(spec: &WindowSpec, n: usize) -> SchemaField {
     let ty = spec.value_type();
     let name = if n == 0 { WINDOW_VALUE_COLUMN.to_string() } else { format!("__win_{n}") };
     let mut slot = SchemaField::new(name, ty.clone(), ty.get_size(), 0, WINDOW_VALUE_WRITE_ORDER - n as u64, false);
+    slot.without_time_zone = spec.yields_timestamp();
+    if let Some(code) = spec.array_element() {
+        slot.set_text_typmod(crate::core::rql::type_modifier::element_typmod(code, None));
+    }
+    // A value given back is a `character(n)` or a `varchar` as the column is,
+    // the greatest of a `varchar` a text.
+    if ty == DbType::STRING
+        && let Some(typmod) = spec.argument.as_ref().and_then(|f| f.text_typmod())
+    {
+        use crate::core::rql::type_modifier::TextTypmod;
+        let picked = matches!(spec.func, WindowFunc::Min | WindowFunc::Max);
+        let given = matches!(
+            spec.func,
+            WindowFunc::Lag | WindowFunc::Lead | WindowFunc::FirstValue | WindowFunc::LastValue | WindowFunc::NthValue
+        );
+        if given || picked && matches!(typmod, TextTypmod::Bpchar(_)) {
+            slot.set_text_typmod(Some(typmod));
+        }
+    }
     if ty == DbType::DECIMAL {
         // The scale the value's bytes are at, so the expression lifts it as
         // it lifts a column. A value function over an unconstrained NUMERIC
@@ -772,7 +1305,9 @@ fn window_slot(spec: &WindowSpec, n: usize) -> SchemaField {
         // do (`aggregate_output`). At one fixed scale of sixteen places,
         // `avg(c) OVER ()` printed 21739149.6117391304347826 for PostgreSQL's
         // 21739149.611739130435, and 0.0050000000000000 for its twenty places.
-        if spec.func == WindowFunc::Avg && exact_avg(spec) {
+        // A `stddev` or a `variance` is such a numeric too.
+        let moments = matches!(spec.func, WindowFunc::Aggregate(of) if of.moments().is_some());
+        if moments || spec.func == WindowFunc::Avg && exact_avg(spec) {
             slot.size = crate::core::value_codec::NUMERIC_OWN_SCALE_SIZE;
             slot.scale = None;
             return slot;
@@ -809,17 +1344,26 @@ fn around_calls(
     rewritten.push_str(&expr[cursor..]);
     let mut around_schema = schema.to_vec();
     around_schema.extend(specs.iter().map(|(_, slot)| slot.clone()));
-    let parsed = crate::core::rql::expr::parse(&rewritten, &around_schema)?;
+    // A text out of a case-insensitive column compares as the column does.
+    around_schema.extend(specs.iter().filter(|(_, slot)| slot.db_type == DbType::STRING).filter_map(|(spec, slot)| {
+        let strength = crate::core::rql::collation::of(&spec.argument.as_ref()?.name, schema);
+        crate::core::rql::collated::mark(&slot.name, strength)
+    }));
+    // (A condition, `max(n) OVER () > 3`, is the boolean it makes.)
+    let parsed = match crate::core::rql::expr::parse(&rewritten, &around_schema) {
+        Ok(parsed) => parsed,
+        Err(e) => crate::core::rql::join::comparison_value(&rewritten, &around_schema)?.ok_or(e)?,
+    };
     let mut specs = specs.into_iter();
     let (mut spec, slot) = specs.next().expect("at least one call");
-    spec.label = alias.unwrap_or_else(|| crate::core::rql::join::pg_column_name(expr));
+    spec.label = alias.unwrap_or_else(|| crate::core::rql::distinct_on::figure_name(expr));
     spec.around = Some(Box::new(WindowAround { expr: parsed, slot, more: specs.collect(), schema: around_schema }));
     Ok(spec)
 }
 
 /// Byte ranges of every `<window function>(…) OVER (…)` in `expr`, outside
 /// quotes.
-fn window_calls(expr: &str) -> Vec<(usize, usize)> {
+pub(super) fn window_calls(expr: &str) -> Vec<(usize, usize)> {
     let bytes = expr.as_bytes();
     let mut out = Vec::new();
     let mut i = 0usize;
@@ -878,6 +1422,7 @@ fn window_calls(expr: &str) -> Vec<(usize, usize)> {
 /// and rounded to [`WindowSpec::output_scale`], as a row expression's slot
 /// is, so the bytes agree with what the row description announced.
 pub fn assign_output(rows: &[Row], spec: &WindowSpec) -> Result<Vec<WindowValue>, String> {
+    use crate::core::cancel::{A_ROW, turn};
     let values = assign(rows, spec)?;
     let Some(around) = &spec.around else {
         return Ok(values);
@@ -891,7 +1436,10 @@ pub fn assign_output(rows: &[Row], spec: &WindowSpec) -> Result<Vec<WindowValue>
     let scale = crate::core::rql::expr::display_scale(&around.expr);
     let ty = spec.result_type();
     let mut out = Vec::with_capacity(rows.len());
+    let mut room = crate::core::large_memory::Growth::in_engine();
+    let mut held = slots.iter().map(|(_, values)| held_by(values)).sum::<u64>();
     for (k, row) in rows.iter().enumerate() {
+        turn(A_ROW * 4)?;
         let mut row = row.clone();
         for (slot, values) in &slots {
             let Some(Some(bytes)) = values.get(k) else { continue };
@@ -908,12 +1456,19 @@ pub fn assign_output(rows: &[Row], spec: &WindowSpec) -> Result<Vec<WindowValue>
         let value = crate::core::rql::expr::eval_output_planned(&around.expr, wide, &row, &around.schema)
             .map(|v| crate::core::rql::expr::coerce_to(v, &ty))
             .and_then(|v| crate::core::rql::expr::at_display_scale(v, scale))?;
+        held += value.held();
+        room.reach(held)?;
         out.push(match value {
             crate::core::rql::expr::Value::Data { bytes, .. } => Some(bytes),
             crate::core::rql::expr::Value::Null => None,
         });
     }
     Ok(out)
+}
+
+/// The memory a window's values take.
+pub fn held_by(values: &[WindowValue]) -> u64 {
+    values.iter().map(|v| 24 + v.as_ref().map_or(0, |b| b.capacity() as u64)).sum()
 }
 
 /// `ROWS FIRST n` where a frame would be: not SQL, but what
@@ -929,12 +1484,50 @@ fn first_rows(text: &str) -> Option<i64> {
     words.next().is_none().then_some(n)
 }
 
+/// The words of a frame, in capitals; a quoted offset is one of them, as it
+/// is written, without the `INTERVAL` before it or the cast after it.
+fn frame_words(text: &str) -> Vec<String> {
+    let bytes = text.as_bytes();
+    let mut words: Vec<String> = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_whitespace() {
+            i += 1;
+        } else if bytes[i] == b'\'' {
+            let end = crate::core::sql_scan::skip_quoted(bytes, i).unwrap_or(bytes.len()).clamp(i + 1, bytes.len());
+            let wrapped = words.last().is_some_and(|word| word == "CAST(");
+            if wrapped || words.last().is_some_and(|word| word == "INTERVAL") {
+                words.pop();
+            }
+            words.push(text[i..end].to_string());
+            // `CAST('7 days' AS interval)`.
+            let of_cast = Some(text[end..].trim_start())
+                .filter(|after| wrapped && starts_with_word(after, "AS"))
+                .map(|after| after["AS".len()..].trim_start())
+                .filter(|ty| starts_with_word(ty, "INTERVAL"))
+                .and_then(|ty| ty["INTERVAL".len()..].trim_start().strip_prefix(')'));
+            if let Some(rest) = of_cast {
+                i = text.len() - rest.len();
+                continue;
+            }
+            let cast = text[end..].trim_start().strip_prefix("::").map(str::trim_start);
+            i = match cast.filter(|ty| starts_with_word(ty, "INTERVAL")) {
+                Some(ty) => text.len() - ty.len() + "INTERVAL".len(),
+                None => end,
+            };
+        } else {
+            let end = i + bytes[i..].iter().take_while(|b| !b.is_ascii_whitespace() && **b != b'\'').count();
+            words.push(text[i..end].to_ascii_uppercase());
+            i = end;
+        }
+    }
+    words
+}
+
 /// `ROWS BETWEEN 5 PRECEDING AND CURRENT ROW`, and the single-bound forms.
-fn parse_frame(text: &str) -> Result<Frame, String> {
-    let words: Vec<String> = text
-        .split_whitespace()
-        .map(|w| w.to_ascii_uppercase())
-        .collect();
+/// `key`: the type of the first `ORDER BY` key, which a quoted offset takes.
+fn parse_frame(text: &str, key: Option<&DbType>) -> Result<Frame, String> {
+    let words = frame_words(text);
     let mode = match words.first().map(String::as_str) {
         Some("ROWS") => FrameMode::Rows,
         Some("RANGE") => FrameMode::Range,
@@ -948,13 +1541,23 @@ fn parse_frame(text: &str) -> Result<Frame, String> {
     if between {
         at += 1;
     }
-    let start = parse_bound(&words, &mut at)?;
+    // (Of a `ROWS` frame it is a number whatever the key.)
+    let numbered = mode != FrameMode::Range || key.and_then(offset_family).is_some_and(|family| family < 4);
+    let read = |at: &mut usize, which: &str| {
+        // (PostgreSQL words a negative number of rows by the bound.)
+        let bound = parse_bound(&words, at, numbered, which).map_err(|e| match mode != FrameMode::Range && e.starts_with("22013: ") {
+            true => format!("22013: frame {which} offset must not be negative"),
+            false => e,
+        })?;
+        if mode == FrameMode::Range { Ok(bound) } else { bound.in_rows() }
+    };
+    let start = read(&mut at, "starting")?;
     let end = if between {
         if words.get(at).map(String::as_str) != Some("AND") {
             return Err("a BETWEEN frame needs AND between its bounds".to_string());
         }
         at += 1;
-        parse_bound(&words, &mut at)?
+        read(&mut at, "ending")?
     } else {
         FrameBound::CurrentRow
     };
@@ -981,10 +1584,81 @@ fn parse_frame(text: &str) -> Result<Frame, String> {
     if end == FrameBound::UnboundedPreceding {
         return Err("frame end cannot be UNBOUNDED PRECEDING".to_string());
     }
+    let back = |bound: FrameBound| {
+        matches!(bound, FrameBound::Preceding(_) | FrameBound::PrecedingPart(_) | FrameBound::PrecedingBy(_))
+    };
+    let ahead = matches!(start, FrameBound::Following(_) | FrameBound::FollowingPart(_) | FrameBound::FollowingBy(_));
+    if start == FrameBound::CurrentRow && back(end) {
+        return Err("42P20: frame starting from current row cannot have preceding rows".to_string());
+    }
+    if ahead && !between {
+        return Err("42P20: frame starting from following row cannot end with current row".to_string());
+    }
+    if ahead && (back(end) || end == FrameBound::CurrentRow) {
+        return Err("42P20: frame starting from following row cannot have preceding rows".to_string());
+    }
     Ok(Frame { mode, start, end, exclude })
 }
 
-fn parse_bound(words: &[String], at: &mut usize) -> Result<FrameBound, String> {
+/// The offset `text`, an expression of constants, before `PRECEDING`
+/// (`back`) or `FOLLOWING`; `None` where it is none that is read.
+fn computed_offset(text: &str, back: bool, which: &str) -> Option<Result<FrameBound, String>> {
+    use crate::core::value_codec::split_decimal_cell;
+    let read = match crate::core::rql::no_from::parse(&format!("SELECT {text}"))? {
+        Ok(read) => read,
+        Err(e) => return Some(Err(e)),
+    };
+    let rows = match read.rows() {
+        Ok(rows) => rows,
+        Err(e) => return Some(Err(e)),
+    };
+    let cell = rows.first()?.columns.first()?;
+    if cell.column_type == DbType::NULL {
+        return Some(Err(format!("22004: frame {which} offset must not be null")));
+    }
+    let bytes = cell.data.into_slice();
+    let bound = |n: Option<u64>, part: Option<Part>, span: Option<Interval>| match (n, part, span, back) {
+        (Some(n), _, _, true) => Some(FrameBound::Preceding(n)),
+        (Some(n), _, _, false) => Some(FrameBound::Following(n)),
+        (_, Some(part), _, true) => Some(FrameBound::PrecedingPart(part)),
+        (_, Some(part), _, false) => Some(FrameBound::FollowingPart(part)),
+        (_, _, Some(span), true) => Some(FrameBound::PrecedingBy(span)),
+        (_, _, Some(span), false) => Some(FrameBound::FollowingBy(span)),
+        _ => None,
+    };
+    let (negative, offset) = match &cell.column_type {
+        ty @ (DbType::I16 | DbType::I32 | DbType::I64) => {
+            let n = match ty {
+                DbType::I16 => i16::from_le_bytes(bytes.try_into().ok()?).into(),
+                DbType::I32 => i32::from_le_bytes(bytes.try_into().ok()?).into(),
+                _ => i64::from_le_bytes(bytes.try_into().ok()?),
+            };
+            (n < 0, bound(u64::try_from(n).ok(), None, None))
+        }
+        DbType::DECIMAL => {
+            let (units, own) = split_decimal_cell(bytes)?;
+            let scale = own.or(read.scales().first().copied())?;
+            (units < 0, bound(None, Some(Part::Exact { units, scale }), None))
+        }
+        DbType::F64 => {
+            let n = f64::from_le_bytes(bytes.try_into().ok()?);
+            (n < 0.0 || n.is_nan(), bound(None, Some(Part::Float(n.to_bits())), None))
+        }
+        DbType::INTERVAL => {
+            let span = crate::core::pg_types::decode_interval(bytes)?;
+            (crate::core::pg_types::interval_sort_key(span) < 0, bound(None, None, Some(span)))
+        }
+        _ => return None,
+    };
+    if negative {
+        return Some(Err("22013: invalid preceding or following size in window function".to_string()));
+    }
+    offset.map(Ok)
+}
+
+/// `numbered`: a quoted offset is a number. `which`: the bound's name, for the
+/// refusal of a NULL.
+fn parse_bound(words: &[String], at: &mut usize, numbered: bool, which: &str) -> Result<FrameBound, String> {
     let first = words
         .get(*at)
         .ok_or_else(|| "a window frame is missing a bound".to_string())?
@@ -1012,10 +1686,39 @@ fn parse_bound(words: &[String], at: &mut usize) -> Result<FrameBound, String> {
             *at += 1;
             Ok(FrameBound::CurrentRow)
         }
+        quoted
+            if quoted.starts_with('\'')
+                && matches!(words.get(*at + 1).map(String::as_str), Some("PRECEDING" | "FOLLOWING"))
+                && crate::core::value_codec::unquote_sql(quoted).trim().parse::<f64>().map_or(true, |_| !numbered)
+                && crate::core::value_codec::unquote_sql(quoted).trim().parse::<u64>().is_err() =>
+        {
+            let text = crate::core::value_codec::unquote_sql(quoted);
+            let span = crate::core::pg_types::parse_interval(&text)
+                .ok_or_else(|| format!("invalid input syntax for type interval: \"{text}\""))?;
+            if crate::core::pg_types::interval_sort_key(span) < 0 {
+                return Err("22013: invalid preceding or following size in window function".to_string());
+            }
+            *at += 1;
+            let bound = match words.get(*at).map(String::as_str) {
+                Some("PRECEDING") => FrameBound::PrecedingBy(span),
+                Some("FOLLOWING") => FrameBound::FollowingBy(span),
+                _ => return Err(format!("the frame offset {quoted} must be followed by PRECEDING or FOLLOWING")),
+            };
+            *at += 1;
+            Ok(bound)
+        }
         number => {
-            let n: u64 = number
-                .parse()
-                .map_err(|_| format!("'{}' is not a frame offset", number))?;
+            let written = crate::core::value_codec::unquote_sql(number);
+            let ends = |w: &String| matches!(w.as_str(), "PRECEDING" | "FOLLOWING");
+            let whole = written.trim().parse::<u64>().ok().filter(|_| words.get(*at + 1).is_none_or(ends));
+            let Some(n) = whole else {
+                let end = words[*at..].iter().position(ends).map_or(words.len(), |n| *at + n);
+                let text = if end == *at + 1 { written.trim().to_string() } else { words[*at..end].join(" ") };
+                let back = words.get(end).is_some_and(|w| w == "PRECEDING");
+                let refused = || Err(format!("'{text}' is not a frame offset"));
+                *at = (end + 1).min(words.len());
+                return computed_offset(&text, back, which).unwrap_or_else(refused);
+            };
             *at += 1;
             match words.get(*at).map(String::as_str) {
                 Some("PRECEDING") => {
@@ -1048,8 +1751,9 @@ pub type WindowValue = Option<Vec<u8>>;
 /// range`, `numeric field overflow`, the grouped aggregate's wording. It used
 /// to answer NULL, which a client cannot tell from an all-NULL frame.
 pub fn assign(rows: &[Row], spec: &WindowSpec) -> Result<Vec<WindowValue>, String> {
-    // A document partitions by its value, as `=` compares it: `{"a":1}` and
-    // `{"a":1.0}` are one partition. A NULL is its own key (`None`), apart
+    use crate::core::cancel::{A_ROW, turn};
+    // By value, as `=` compares: `{"a":1}` and `{"a":1.0}`, `1 day` and
+    // `24:00:00`, 0 and -0 are one partition each. A NULL is its own key (`None`), apart
     // from every value: its cell holds the type's zeroes (the NULL lives in
     // the column's companion, and the per-row retyping types the cell NULL),
     // so keyed by its bytes it shared a partition with 0, 0.00, '' or false.
@@ -1071,22 +1775,7 @@ pub fn assign(rows: &[Row], spec: &WindowSpec) -> Result<Vec<WindowValue>, Strin
                 key.extend_from_slice(&u64::MAX.to_le_bytes());
                 continue;
             };
-            let bytes = cell.data.into_slice();
-            if f.db_type == DbType::JSONB && !bytes.is_empty() {
-                let mut document = Vec::new();
-                crate::core::jsonb::push_group_key(bytes, &mut document);
-                push(key, &document);
-            } else if let Some(canonical) = (f.db_type == DbType::DECIMAL)
-                .then(|| crate::core::value_codec::canonical_numeric_cell(bytes))
-                .flatten()
-            {
-                push(key, &canonical);
-            } else if let Some(canonical) = crate::core::value_codec::canonical_float_cell(&f.db_type, bytes) {
-                // -0 partitions with 0, every NaN with NaN.
-                push(key, &canonical);
-            } else {
-                push(key, bytes);
-            }
+            push(key, &crate::core::value_codec::equality_key(&f.db_type, cell.data.into_slice()));
         }
     };
 
@@ -1095,17 +1784,24 @@ pub fn assign(rows: &[Row], spec: &WindowSpec) -> Result<Vec<WindowValue>, Strin
     let mut partitions: Vec<Vec<usize>> = Vec::new();
     let mut numbered: std::collections::HashMap<Vec<u8>, usize> = std::collections::HashMap::new();
     let mut key: Vec<u8> = Vec::new();
+    // What the partitions' keys, and then the values, take.
+    let mut room = crate::core::large_memory::Growth::in_engine();
+    let mut held = 0u64;
     if spec.partition_by.is_empty() {
         if !rows.is_empty() {
             partitions.push((0..rows.len()).collect());
         }
     } else {
         for (index, row) in rows.iter().enumerate() {
+            turn(A_ROW)?;
             key.clear();
             key_of(row, &spec.partition_by, &mut key);
+            turn(key.len())?;
             match numbered.get(key.as_slice()) {
                 Some(&at) => partitions[at].push(index),
                 None => {
+                    held += key.len() as u64 + 96;
+                    room.reach(held)?;
                     numbered.insert(key.clone(), partitions.len());
                     partitions.push(vec![index]);
                 }
@@ -1113,6 +1809,7 @@ pub fn assign(rows: &[Row], spec: &WindowSpec) -> Result<Vec<WindowValue>, Strin
         }
     }
     drop(numbered);
+    held = 24 * rows.len() as u64;
 
     let mut out: Vec<WindowValue> = vec![None; rows.len()];
     // `FILTER (WHERE …)`: whether each row of the input passes it, once.
@@ -1173,19 +1870,28 @@ pub fn assign(rows: &[Row], spec: &WindowSpec) -> Result<Vec<WindowValue>, Strin
         // The `ORDER BY` key's value at each position, for a `RANGE` frame
         // with an offset (`n PRECEDING` measured in the key's own units).
         let keys: Option<Vec<Option<RangeKey>>> = if spec.frame.mode == FrameMode::Range
-            && [spec.frame.start, spec.frame.end]
-                .iter()
-                .any(|b| matches!(b, FrameBound::Preceding(_) | FrameBound::Following(_)))
+            && [spec.frame.start, spec.frame.end].iter().any(FrameBound::is_offset)
         {
             let (field, _, _) = spec.order_by.first().ok_or_else(|| {
                 "RANGE with offset PRECEDING/FOLLOWING requires exactly one ORDER BY column".to_string()
             })?;
-            Some(members.iter().map(|&m| range_key(&rows[m], field)).collect::<Result<Vec<_>, String>>()?)
+            // At the finest of the scales, so that no offset is cut.
+            let scale = spec.frame.start.scale().max(spec.frame.end.scale());
+            Some(members.iter().map(|&m| range_key(&rows[m], field, scale)).collect::<Result<Vec<_>, String>>()?)
         } else {
             None
         };
 
+        let ctx = FrameCtx::of(&ranks, &peer_end, keys.as_deref(), spec);
+        // Over frames in the partition's order. What `EXCLUDE` leaves of one
+        // is no run of rows, and is folded for each row.
+        let mut sliding = (spec.func.honours_frame() && spec.frame.exclude == Exclude::NoOthers)
+            .then(|| Sliding::new(rows, &members, passes.as_deref(), spec));
+        // `NTILE`: the bucket count and the row it was read on, the first
+        // that gives one. The rows before it have no bucket.
+        let mut buckets: Option<(usize, usize)> = None;
         for (position, index) in members.iter().enumerate() {
+            turn(A_ROW)?;
             let (row_number, rank, dense) = ranks[position];
             if spec.first.is_some_and(|first| spec.func == WindowFunc::DenseRank && dense > first) {
                 break;
@@ -1195,7 +1901,18 @@ pub fn assign(rows: &[Row], spec: &WindowSpec) -> Result<Vec<WindowValue>, Strin
                 // PostgreSQL's split: `count / n` rows a bucket, and the first
                 // `count % n` buckets one more.
                 WindowFunc::Ntile => {
-                    let (n, p) = (spec.offset as usize, position);
+                    let (n, first) = match buckets {
+                        Some(known) => known,
+                        None => {
+                            let Some(n) = spec.offset_on(&rows[*index])? else { continue };
+                            let n = usize::try_from(n)
+                                .ok()
+                                .filter(|n| *n > 0)
+                                .ok_or_else(|| "22014: argument of ntile must be greater than zero".to_string())?;
+                            *buckets.insert((n, position))
+                        }
+                    };
+                    let p = position - first;
                     let (per, extra) = (count / n, count % n);
                     let big = extra * (per + 1);
                     let bucket = if p < big { p / (per + 1) } else { extra + (p - big) / per.max(1) };
@@ -1220,21 +1937,40 @@ pub fn assign(rows: &[Row], spec: &WindowSpec) -> Result<Vec<WindowValue>, Strin
                 ),
                 // Addressed by position in the partition, not through the frame.
                 WindowFunc::Lag | WindowFunc::Lead => {
-                    let step = if spec.func == WindowFunc::Lag {
-                        -spec.offset
-                    } else {
-                        spec.offset
-                    };
-                    let target = position as i64 + step;
+                    // A NULL offset gives NULL, not the default.
+                    let Some(offset) = spec.offset_on(&rows[*index])? else { continue };
+                    let step = if spec.func == WindowFunc::Lag { offset.saturating_neg() } else { offset };
+                    let target = (position as i64).saturating_add(step);
                     if target < 0 || target >= count as i64 {
-                        spec.default.clone()
+                        spec.default_on(&rows[*index])?
                     } else {
                         argument_bytes(rows, members[target as usize], spec)
                     }
                 }
                 _ => {
-                    let ctx = FrameCtx { ranks: &ranks, peer_end: &peer_end, keys: keys.as_deref() };
-                    let (lo, hi) = frame_range(spec, position, count, &peers_with_previous, &ctx)?;
+                    let nth = match spec.func {
+                        WindowFunc::NthValue => match spec.offset_on(&rows[*index])? {
+                            None => continue,
+                            Some(n) => usize::try_from(n)
+                                .ok()
+                                .filter(|n| *n > 0)
+                                .ok_or_else(|| "22016: argument of nth_value must be greater than zero".to_string())?,
+                        },
+                        _ => 1,
+                    };
+                    let (lo, hi) = frame_range(spec, position, count, &ctx)?;
+                    if let Some(sliding) = &mut sliding {
+                        out[*index] = if lo > hi { sliding.empty() } else { sliding.over(lo, hi, nth)? };
+                        held += out[*index].as_ref().map_or(0, |v| v.capacity() as u64);
+                        room.reach(held)?;
+                        continue;
+                    }
+                    // Such a row's frame is read again.
+                    let each = match spec.func {
+                        WindowFunc::FirstValue | WindowFunc::LastValue | WindowFunc::NthValue => 4,
+                        _ => 32,
+                    };
+                    turn((hi + 1).saturating_sub(lo) * each)?;
                     // `EXCLUDE`: the current row, its peers, or both, taken
                     // back out of the frame.
                     let peer_lo = (ranks[position].1 - 1).max(0) as usize;
@@ -1247,8 +1983,6 @@ pub fn assign(rows: &[Row], spec: &WindowSpec) -> Result<Vec<WindowValue>, Strin
                     };
                     let mut frame: Vec<usize> = if lo > hi {
                         Vec::new()
-                    } else if spec.frame.exclude == Exclude::NoOthers || !spec.func.honours_frame() {
-                        members[lo..=hi].to_vec()
                     } else {
                         (lo..=hi).filter(|p| !excluded(*p)).map(|p| members[p]).collect()
                     };
@@ -1262,10 +1996,12 @@ pub fn assign(rows: &[Row], spec: &WindowSpec) -> Result<Vec<WindowValue>, Strin
                             _ => None,
                         }
                     } else {
-                        evaluate_over(rows, &frame, spec)?
+                        evaluate_over(rows, &frame, spec, nth)?
                     }
                 }
             };
+            held += out[*index].as_ref().map_or(0, |v| v.capacity() as u64);
+            room.reach(held)?;
         }
     }
 
@@ -1342,6 +2078,8 @@ fn compare_by_order(
     order_by: &[(SchemaField, bool, bool)],
 ) -> std::cmp::Ordering {
     use std::cmp::Ordering;
+    // Asked by sorts, which cannot fail, and for every row's peers.
+    crate::core::cancel::must_turn(32);
     for (field, descending, nulls_first) in order_by {
         // `None` for a NULL (typed NULL by the per-row retyping; its bytes
         // are the type's zeroes, which sorted it among the 0s).
@@ -1391,14 +2129,299 @@ struct FrameCtx<'a> {
     ranks: &'a [(i64, i64, i64)],
     peer_end: &'a [usize],
     keys: Option<&'a [Option<RangeKey>]>,
+    /// Where the keys that are not NULL begin and end: the NULLs sort to one
+    /// end of the partition.
+    valued: (usize, usize),
+    /// `GROUPS`: the peer groups, each as its first and last position.
+    groups: Vec<(usize, usize)>,
+}
+
+impl<'a> FrameCtx<'a> {
+    fn of(
+        ranks: &'a [(i64, i64, i64)],
+        peer_end: &'a [usize],
+        keys: Option<&'a [Option<RangeKey>]>,
+        spec: &WindowSpec,
+    ) -> FrameCtx<'a> {
+        let valued = keys.map_or((0, 0), |keys| match keys.iter().position(Option::is_some) {
+            Some(first) => (first, first + keys[first..].iter().take_while(|k| k.is_some()).count()),
+            None => (0, 0),
+        });
+        let mut groups = Vec::new();
+        if spec.frame.mode == FrameMode::Groups {
+            let mut at = 0;
+            while at < peer_end.len() {
+                let end = peer_end[at].max(at + 1);
+                groups.push((at, end - 1));
+                at = end;
+            }
+        }
+        FrameCtx { ranks, peer_end, keys, valued, groups }
+    }
+}
+
+/// A window function over the frames of a partition's positions, asked for in
+/// the partition's order. The bounds of such frames only move forward, so what
+/// one frame computed is carried to the next: each row used to copy its frame
+/// and fold it whole, which made `ROWS BETWEEN CURRENT ROW AND UNBOUNDED
+/// FOLLOWING` over 40,000 rows take 27 seconds.
+///
+/// A frame that moves back is computed from its start.
+struct Sliding<'a> {
+    spec: &'a WindowSpec,
+    /// The argument of each row `FILTER` passes, `None` for a NULL.
+    cells: Vec<Option<&'a [u8]>>,
+    /// How many of those rows come before each position, and how many of them
+    /// hold a value; `None` without a `FILTER`, where a position is its own
+    /// number.
+    before: Option<Vec<usize>>,
+    values_before: Vec<usize>,
+    /// The last frame, as a range of `cells`.
+    from: usize,
+    to: usize,
+    /// `MIN`/`MAX`: the cells of the frame no later one is better than, best
+    /// first.
+    best: std::collections::VecDeque<usize>,
+    /// Their keys, under a collation that is not the bytes'.
+    best_keys: std::collections::VecDeque<Vec<u8>>,
+    /// `SUM`/`AVG`: the fold of `cells[turn..to]`, and for an exact type the
+    /// folds of `cells[i..turn]` for each `i` from `tails_from` to `turn`. A
+    /// frame is the merge of one of each, which is exact whatever the order;
+    /// a float's sum depends on it, and is folded as written.
+    sum: Option<(crate::core::rql::aggregate::Acc, bool)>,
+    fresh: Option<crate::core::rql::aggregate::Acc>,
+    turn: usize,
+    tails: Vec<crate::core::rql::aggregate::Acc>,
+    tails_from: usize,
+    /// The list collected over the last frame: many rows share one.
+    list: Option<WindowValue>,
+    /// The memory `cells` and `tails` take.
+    room: crate::core::large_memory::Growth,
+}
+
+impl<'a> Sliding<'a> {
+    fn new(rows: &'a [Row], members: &[usize], passes: Option<&[bool]>, spec: &'a WindowSpec) -> Sliding<'a> {
+        use crate::core::rql::aggregate::Acc;
+        let passed = |m: &usize| passes.is_none_or(|p| p[*m]);
+        let cells: Vec<Option<&[u8]>> = members
+            .iter()
+            .filter(|m| passed(m))
+            .map(|m| {
+                crate::core::cancel::must_turn(crate::core::cancel::A_ROW);
+                argument_cell(rows, *m, spec)
+            })
+            .collect();
+        let before = passes.is_some().then(|| {
+            let mut n = 0;
+            let mut before = Vec::with_capacity(members.len() + 1);
+            before.push(0);
+            for m in members {
+                n += usize::from(passed(m));
+                before.push(n);
+            }
+            before
+        });
+        let mut values_before = Vec::new();
+        if spec.func == WindowFunc::Count && spec.argument.is_some() {
+            values_before.reserve(cells.len() + 1);
+            values_before.push(0);
+            let mut n = 0;
+            for cell in &cells {
+                n += usize::from(cell.is_some());
+                values_before.push(n);
+            }
+        }
+        let fresh = new_fold(spec).map(|(_, acc)| acc);
+        let sum = fresh.clone().map(|acc| {
+            // (`any_value` is the first value: it has an order.)
+            let exact = matches!(acc, Acc::ExactSum { .. } | Acc::IntervalSum { .. } | Acc::Moments { .. })
+                || matches!(&acc, Acc::Held { joined, .. } if *joined != AggFunc::AnyValue);
+            (acc, exact)
+        });
+        Sliding {
+            spec,
+            cells,
+            before,
+            values_before,
+            from: 0,
+            to: 0,
+            best: Default::default(),
+            best_keys: Default::default(),
+            sum,
+            fresh,
+            turn: 0,
+            tails: Vec::new(),
+            tails_from: 0,
+            list: None,
+            room: crate::core::large_memory::Growth::in_engine(),
+        }
+    }
+
+    /// The value over no rows: every aggregate but `COUNT` is NULL.
+    fn empty(&self) -> WindowValue {
+        (self.spec.func == WindowFunc::Count).then(|| 0i64.to_le_bytes().to_vec())
+    }
+
+    /// The value over the positions `lo..=hi`; `nth` is `NTH_VALUE`'s place.
+    fn over(&mut self, lo: usize, hi: usize, nth: usize) -> Result<WindowValue, String> {
+        let (from, to) = match &self.before {
+            Some(before) => (before[lo], before[hi + 1]),
+            None => (lo, hi + 1),
+        };
+        if from >= to {
+            return Ok(self.empty());
+        }
+        let owned = |cell: Option<&[u8]>| cell.map(copied);
+        Ok(match self.spec.func {
+            WindowFunc::Count => {
+                let n = if self.spec.argument.is_some() { self.values_before[to] - self.values_before[from] } else { to - from };
+                Some((n as i64).to_le_bytes().to_vec())
+            }
+            WindowFunc::FirstValue => owned(self.cells[from]),
+            WindowFunc::LastValue => owned(self.cells[to - 1]),
+            // One-based, as in PostgreSQL.
+            WindowFunc::NthValue => nth
+                .checked_sub(1)
+                .and_then(|n| self.cells[from..to].get(n))
+                .and_then(|cell| owned(*cell)),
+            WindowFunc::Min | WindowFunc::Max | WindowFunc::BoolAnd | WindowFunc::BoolOr => self.extreme(from, to)?,
+            WindowFunc::Sum | WindowFunc::Avg | WindowFunc::Aggregate(_) => self.total(from, to)?,
+            _ => None,
+        })
+    }
+
+    fn extreme(&mut self, from: usize, to: usize) -> Result<WindowValue, String> {
+        let Some(field) = self.spec.argument.as_ref() else { return Ok(None) };
+        if from < self.from || to < self.to || from > self.to {
+            self.best.clear();
+            self.best_keys.clear();
+            self.to = from;
+        }
+        let wanted = if self.spec.func.takes_least() { std::cmp::Ordering::Less } else { std::cmp::Ordering::Greater };
+        for at in self.to..to {
+            crate::core::cancel::turn(32)?;
+            let Some(new) = self.cells[at] else { continue };
+            // Of texts equal but for their case the last is given, as in
+            // PostgreSQL.
+            if let Some(strength) = self.spec.collation {
+                let key = crate::core::rql::collation::key_bytes(new, strength);
+                while self.best_keys.back().is_some_and(|old| *old == key || key.cmp(old) == wanted) {
+                    self.best.pop_back();
+                    self.best_keys.pop_back();
+                }
+                self.best.push_back(at);
+                self.best_keys.push_back(key);
+                continue;
+            }
+            // Of equal values the first stays ahead: they may be written
+            // differently (1.5, 1.50).
+            while let Some(old) = self.best.back().and_then(|b| self.cells[*b])
+                && crate::core::processor::concurrent_processor::compare_bytes_as_type(field.db_type.clone(), new, old) == wanted
+            {
+                self.best.pop_back();
+            }
+            self.best.push_back(at);
+        }
+        (self.from, self.to) = (from, to);
+        while self.best.front().is_some_and(|b| *b < from) {
+            self.best.pop_front();
+            self.best_keys.pop_front();
+        }
+        Ok(self.best.front().and_then(|b| self.cells[*b]).map(copied))
+    }
+
+    fn total(&mut self, from: usize, to: usize) -> Result<WindowValue, String> {
+        let (Some(field), Some(func), Some(fresh), Some((sum, exact))) =
+            (self.spec.argument.as_ref(), self.spec.func.folded(), self.fresh.as_ref(), self.sum.as_mut())
+        else {
+            return Ok(None);
+        };
+        let ty = Some(&field.db_type);
+        // A list holds its NULLs.
+        let collects = func.collects();
+        if collects
+            && (from, to) == (self.from, self.to)
+            && let Some(list) = &self.list
+        {
+            // Each row has a copy of its own.
+            return Ok(list.as_deref().map(copied));
+        }
+        if from < self.from || to < self.to || (!*exact && from != self.from) {
+            *sum = fresh.clone();
+            self.tails.clear();
+            (self.turn, self.to) = (from, from);
+        }
+        for at in self.to..to {
+            crate::core::cancel::turn(32)?;
+            if collects || self.cells[at].is_some() {
+                sum.accumulate(self.cells[at], ty);
+            }
+        }
+        (self.from, self.to) = (from, to);
+        if collects {
+            let list = finish_sum(sum, func, self.spec)?;
+            self.list = Some(list.clone());
+            return Ok(list);
+        }
+        if from > self.turn {
+            // Past the rows the tails cover: tails of what the sum holds, and
+            // a new sum. Each row is turned over once.
+            self.tails.clear();
+            let made = (to - from) * std::mem::size_of::<crate::core::rql::aggregate::Acc>();
+            self.room.reach((std::mem::size_of_val(self.cells.as_slice()) + made) as u64)?;
+            let mut tail = fresh.clone();
+            for at in (from..to).rev() {
+                crate::core::cancel::turn(32)?;
+                if self.cells[at].is_some() {
+                    tail.accumulate(self.cells[at], ty);
+                }
+                self.tails.push(tail.clone());
+            }
+            self.tails.reverse();
+            self.tails_from = from;
+            self.turn = to;
+            *sum = fresh.clone();
+        }
+        if from == self.turn {
+            return finish_sum(sum, func, self.spec);
+        }
+        let mut whole = self.tails[from - self.tails_from].clone();
+        whole.merge(sum);
+        finish_sum(&whole, func, self.spec)
+    }
+}
+
+/// The aggregate `spec` folds over a frame, and its fold over no rows; `None`
+/// for a function that is no such aggregate.
+fn new_fold(spec: &WindowSpec) -> Option<(AggFunc, crate::core::rql::aggregate::Acc)> {
+    use crate::core::rql::aggregate::Acc;
+    let func = spec.func.folded()?;
+    let mut acc = Acc::new(func, spec.argument.as_ref());
+    if let Acc::Collect { delimiter, elem, .. } = &mut acc {
+        delimiter.clone_from(&spec.delimiter);
+        // By this name a list knows that its values are whole rows.
+        if spec.whole_rows
+            && let Some(elem) = elem
+        {
+            elem.name = "__rdb_row_json".to_string();
+        }
+    }
+    Some((func, acc))
 }
 
 /// An `ORDER BY` key's value, for a `RANGE` offset: exact for integers and
-/// `numeric` (at the column's scale), a double for floats.
+/// `numeric` (at the column's scale), a double for floats, microseconds for
+/// a date or a timestamp.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum RangeKey {
     Exact(i128, u32),
     Float(f64),
+    /// `true` for a `timestamptz`, whose days are those of the session's zone.
+    Time(i64, bool),
+    /// A `time`, in microseconds of its day.
+    Clock(i128),
+    /// An `interval`, as intervals are ordered.
+    Span(i128),
 }
 
 impl RangeKey {
@@ -1407,21 +2430,59 @@ impl RangeKey {
         match self {
             RangeKey::Exact(v, s) => RangeKey::Exact(v.saturating_add(delta.saturating_mul(10i128.saturating_pow(s))), s),
             RangeKey::Float(f) => RangeKey::Float(f + delta as f64),
+            // (An interval moves these.)
+            RangeKey::Time(..) | RangeKey::Clock(_) | RangeKey::Span(_) => self,
         }
+    }
+
+    /// `self` moved by `part`, or back by it.
+    fn moved_a_part(self, part: Part, back: bool) -> RangeKey {
+        match (self, part) {
+            (RangeKey::Exact(v, s), Part::Exact { units, scale }) => {
+                let delta = units.saturating_mul(10i128.saturating_pow(s.saturating_sub(scale)));
+                RangeKey::Exact(if back { v.saturating_sub(delta) } else { v.saturating_add(delta) }, s)
+            }
+            (RangeKey::Float(f), part) => RangeKey::Float(if back { f - part.as_f64() } else { f + part.as_f64() }),
+            (other, _) => other,
+        }
+    }
+
+    /// A time moved by `span`, or back by it. Past the last a timestamp can
+    /// be, it is past every key.
+    fn moved(self, span: Interval, back: bool) -> RangeKey {
+        let by = |v: i128, delta: i128| if back { v - delta } else { v + delta };
+        let (us, zoned) = match self {
+            RangeKey::Time(us, zoned) => (us, zoned),
+            // A time is moved by the interval's hours alone, and not into
+            // another day.
+            RangeKey::Clock(us) => return RangeKey::Clock(by(us, i128::from(span.micros))),
+            RangeKey::Span(us) => return RangeKey::Span(by(us, crate::core::pg_types::interval_sort_key(span))),
+            _ => return self,
+        };
+        let end = if back { i64::MIN } else { i64::MAX };
+        let zone = if zoned { crate::core::session_zone::current() } else { Default::default() };
+        let moved = if back { span.negated() } else { Some(span) }
+            .and_then(|span| crate::core::rql::zoned::add_interval(us, span, zone).ok())
+            .unwrap_or(end);
+        RangeKey::Time(moved, zoned)
     }
 
     fn cmp(&self, other: &RangeKey) -> std::cmp::Ordering {
         match (self, other) {
             (RangeKey::Exact(a, _), RangeKey::Exact(b, _)) => a.cmp(b),
-            (RangeKey::Float(a), RangeKey::Float(b)) => a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal),
+            (RangeKey::Time(a, _), RangeKey::Time(b, _)) => a.cmp(b),
+            (RangeKey::Clock(a), RangeKey::Clock(b)) | (RangeKey::Span(a), RangeKey::Span(b)) => a.cmp(b),
+            // NaN is above every number and equal to itself, as it sorts.
+            (RangeKey::Float(a), RangeKey::Float(b)) => a.partial_cmp(b).unwrap_or_else(|| a.is_nan().cmp(&b.is_nan())),
             _ => std::cmp::Ordering::Equal,
         }
     }
 }
 
 /// `row`'s key on `field` for a `RANGE` offset; `None` for NULL. Refused for
-/// a type with no `+` an offset could use, as PostgreSQL refuses it.
-fn range_key(row: &Row, field: &SchemaField) -> Result<Option<RangeKey>, String> {
+/// a type with no `+` an offset could use, as PostgreSQL refuses it. A
+/// `numeric` is given with `scale` digits after its point, or its column's.
+fn range_key(row: &Row, field: &SchemaField, scale: u32) -> Result<Option<RangeKey>, String> {
     let Some(col) = row
         .columns
         .iter()
@@ -1448,12 +2509,25 @@ fn range_key(row: &Row, field: &SchemaField) -> Result<Option<RangeKey>, String>
         DbType::I32 | DbType::U32 => int(4).map(|v| RangeKey::Exact(v, 0)),
         DbType::I64 | DbType::U64 => int(8).map(|v| RangeKey::Exact(v, 0)),
         DbType::I128 => int(16).map(|v| RangeKey::Exact(v, 0)),
+        DbType::DATE => b.get(..4).map(|x| {
+            let days = i32::from_be_bytes(x.try_into().expect("four"));
+            RangeKey::Time(crate::core::date_input::day_start_us(days), false)
+        }),
+        DbType::DATETIME | DbType::TIMESTAMP => b.get(..8).map(|x| {
+            let zoned = field.db_type == DbType::DATETIME && !field.without_time_zone;
+            RangeKey::Time(i64::from_le_bytes(x.try_into().expect("eight")), zoned)
+        }),
+        DbType::TIME => b.get(..8).map(|x| RangeKey::Clock(i64::from_be_bytes(x.try_into().expect("eight")).into())),
+        DbType::INTERVAL => {
+            crate::core::pg_types::decode_interval(b).map(|span| RangeKey::Span(crate::core::pg_types::interval_sort_key(span)))
+        }
         DbType::F32 => b.get(..4).map(|x| RangeKey::Float(f32::from_le_bytes(x.try_into().expect("four")) as f64)),
         DbType::F64 => b.get(..8).map(|x| RangeKey::Float(f64::from_le_bytes(x.try_into().expect("eight")))),
         DbType::DECIMAL => {
-            let scale = field.scale.unwrap_or(crate::core::value_codec::DECIMAL_SCALE);
+            let column = field.scale.unwrap_or(crate::core::value_codec::DECIMAL_SCALE);
+            let scale = scale.max(column);
             crate::core::value_codec::split_decimal_cell(b).map(|(v, own)| {
-                let own = own.unwrap_or(scale);
+                let own = own.unwrap_or(column);
                 let v = if own <= scale { v.saturating_mul(10i128.pow(scale - own)) } else { v / 10i128.pow(own - scale) };
                 RangeKey::Exact(v, scale)
             })
@@ -1461,7 +2535,7 @@ fn range_key(row: &Row, field: &SchemaField) -> Result<Option<RangeKey>, String>
         ref other => {
             return Err(format!(
                 "RANGE with offset PRECEDING/FOLLOWING is not supported for column type {}",
-                crate::core::value_codec::pg_input_type_name(other)
+                crate::core::rql::set_ops::type_display(other)
             ))
         }
     };
@@ -1476,7 +2550,6 @@ fn frame_range(
     spec: &WindowSpec,
     position: usize,
     count: usize,
-    peers_with_previous: &dyn Fn(usize) -> bool,
     ctx: &FrameCtx<'_>,
 ) -> Result<(usize, usize), String> {
     if !spec.func.honours_frame() {
@@ -1491,60 +2564,53 @@ fn frame_range(
     // of its peer group: the rows that tie with it on the ORDER BY key are
     // part of the same step. That is the difference between a running total
     // that jumps at each distinct value and one that jumps at each row.
-    let peer_start = |from: usize| -> usize {
-        let mut at = from;
-        while at > 0 && peers_with_previous(at) {
-            at -= 1;
-        }
-        at
-    };
+    let peer_start = |from: usize| -> usize { (ctx.ranks[from].1 - 1).max(0) as usize };
     let peer_finish = |from: usize| -> usize { ctx.peer_end[from].saturating_sub(1).max(from) };
 
-    // GROUPS: the peer groups, each as its first and last position.
     let group_of = |p: usize| (ctx.ranks[p].2 - 1).max(0) as usize;
-    let groups = (spec.frame.mode == FrameMode::Groups).then(|| {
-        let mut bounds: Vec<(usize, usize)> = Vec::new();
-        for p in 0..count {
-            let g = group_of(p);
-            if g == bounds.len() {
-                bounds.push((p, p));
-            } else if let Some(b) = bounds.get_mut(g) {
-                b.1 = p;
-            }
-        }
-        bounds
-    });
+    let groups = (spec.frame.mode == FrameMode::Groups).then_some(ctx.groups.as_slice());
 
     // RANGE with an offset: the first position at or past a value, and the
-    // last at or before one, in the key's sort direction, as `(lo, hi)`. A
+    // last at or before one, in the key's sort direction; `None` when no
+    // position is. The keys are sorted, so each is looked up by halves. NULLs
+    // lie before or after every value, and an unbounded end takes them in. A
     // NULL current key frames its NULL peers, as PostgreSQL's does: a start
     // bound takes the group's first position and an end bound its last
     // (taking the first for both framed a NULL row as itself alone).
     let descending = spec.order_by.first().is_some_and(|(_, d, _)| *d);
-    let range_bound = |offset: i128, is_start: bool| -> (usize, usize) {
+    let range_bound = |bound: FrameBound, is_start: bool| -> Option<usize> {
         let keys = ctx.keys.expect("computed for an offset");
         let Some(current) = keys[position] else {
-            return (peer_start(position), peer_finish(position));
+            return Some(if is_start { peer_start(position) } else { peer_finish(position) });
         };
-        // A value `offset` along the sort order from the current one.
-        let target = current.shifted(if descending { -offset } else { offset });
+        // The value that far along the sort order from the current one.
+        let target = match bound {
+            FrameBound::Preceding(n) => current.shifted(if descending { n as i128 } else { -(n as i128) }),
+            FrameBound::Following(n) => current.shifted(if descending { -(n as i128) } else { n as i128 }),
+            FrameBound::PrecedingBy(span) => current.moved(span, !descending),
+            FrameBound::FollowingBy(span) => current.moved(span, descending),
+            FrameBound::PrecedingPart(part) => current.moved_a_part(part, !descending),
+            FrameBound::FollowingPart(part) => current.moved_a_part(part, descending),
+            _ => current,
+        };
         let after = |k: &RangeKey| {
             let o = k.cmp(&target);
             if descending { o.reverse() } else { o }
         };
+        let (first, end) = ctx.valued;
+        let past = |stop: std::cmp::Ordering| {
+            first
+                + keys[first..end].partition_point(|k| {
+                    k.as_ref().is_some_and(|k| {
+                        let o = after(k);
+                        o == std::cmp::Ordering::Less || o == std::cmp::Ordering::Equal && stop == std::cmp::Ordering::Greater
+                    })
+                })
+        };
         if is_start {
-            let lo = (0..count)
-                .find(|&p| keys[p].as_ref().is_some_and(|k| after(k) != std::cmp::Ordering::Less))
-                .unwrap_or(count);
-            (lo, lo)
+            Some(past(std::cmp::Ordering::Equal))
         } else {
-            let hi = (0..count)
-                .rev()
-                .find(|&p| keys[p].as_ref().is_some_and(|k| after(k) != std::cmp::Ordering::Greater));
-            match hi {
-                Some(h) => (h, h),
-                None => (1, 0),
-            }
+            past(std::cmp::Ordering::Greater).checked_sub(1)
         }
     };
 
@@ -1556,7 +2622,7 @@ fn frame_range(
         },
         FrameBound::Preceding(n) => match (spec.frame.mode, &groups) {
             (FrameMode::Groups, Some(g)) => g[group_of(position).saturating_sub(n as usize)].0,
-            (FrameMode::Range, _) => range_bound(-(n as i128), true).0,
+            (FrameMode::Range, _) => range_bound(spec.frame.start, true).unwrap_or(count),
             _ => position.saturating_sub(n as usize),
         },
         FrameBound::Following(n) => match (spec.frame.mode, &groups) {
@@ -1564,9 +2630,12 @@ fn frame_range(
                 Some(b) => b.0,
                 None => count,
             },
-            (FrameMode::Range, _) => range_bound(n as i128, true).0,
+            (FrameMode::Range, _) => range_bound(spec.frame.start, true).unwrap_or(count),
             _ => position.saturating_add(n as usize),
         },
+        FrameBound::PrecedingBy(_) | FrameBound::FollowingBy(_) | FrameBound::PrecedingPart(_) | FrameBound::FollowingPart(_) => {
+            range_bound(spec.frame.start, true).unwrap_or(count)
+        }
         FrameBound::UnboundedFollowing => count,
     };
     let hi: Option<usize> = match spec.frame.end {
@@ -1577,20 +2646,17 @@ fn frame_range(
         }),
         FrameBound::Preceding(n) => match (spec.frame.mode, &groups) {
             (FrameMode::Groups, Some(g)) => group_of(position).checked_sub(n as usize).map(|i| g[i].1),
-            (FrameMode::Range, _) => {
-                let (a, b) = range_bound(-(n as i128), false);
-                (a <= b).then_some(b)
-            }
+            (FrameMode::Range, _) => range_bound(spec.frame.end, false),
             _ => position.checked_sub(n as usize),
         },
         FrameBound::Following(n) => match (spec.frame.mode, &groups) {
             (FrameMode::Groups, Some(g)) => Some(g[(group_of(position) + n as usize).min(g.len() - 1)].1),
-            (FrameMode::Range, _) => {
-                let (a, b) = range_bound(n as i128, false);
-                (a <= b).then_some(b)
-            }
+            (FrameMode::Range, _) => range_bound(spec.frame.end, false),
             _ => Some((position + n as usize).min(last)),
         },
+        FrameBound::PrecedingBy(_) | FrameBound::FollowingBy(_) | FrameBound::PrecedingPart(_) | FrameBound::FollowingPart(_) => {
+            range_bound(spec.frame.end, false)
+        }
         FrameBound::UnboundedFollowing => Some(last),
     };
     let Some(hi) = hi else { return Ok((1, 0)) };
@@ -1602,6 +2668,17 @@ fn frame_range(
 
 /// The argument column's bytes for one row, or `None` when it holds nothing.
 fn argument_bytes(rows: &[Row], index: usize, spec: &WindowSpec) -> Option<Vec<u8>> {
+    argument_cell(rows, index, spec).map(copied)
+}
+
+/// A value of the partition as an answer's own. A frame of long values copies
+/// each of them, and so does each row that shows one.
+fn copied(bytes: &[u8]) -> Vec<u8> {
+    crate::core::cancel::must_turn(bytes.len());
+    bytes.to_vec()
+}
+
+fn argument_cell<'a>(rows: &'a [Row], index: usize, spec: &WindowSpec) -> Option<&'a [u8]> {
     let field = spec.argument.as_ref()?;
     let column = rows[index]
         .columns
@@ -1614,7 +2691,7 @@ fn argument_bytes(rows: &[Row], index: usize, spec: &WindowSpec) -> Option<Vec<u
     }
     // A text column's '' is a value, not a NULL: COUNT counts it and MIN
     // takes it, as PostgreSQL does.
-    Some(column.data.into_slice().to_vec())
+    Some(column.data.into_slice())
 }
 
 /// The aggregate and value functions, over the rows the frame selected.
@@ -1622,6 +2699,7 @@ fn evaluate_over(
     rows: &[Row],
     frame: &[usize],
     spec: &WindowSpec,
+    nth: usize,
 ) -> Result<WindowValue, String> {
     Ok(match spec.func {
         WindowFunc::Count => {
@@ -1641,16 +2719,25 @@ fn evaluate_over(
         WindowFunc::LastValue => frame.last().and_then(|at| argument_bytes(rows, *at, spec)),
         WindowFunc::NthValue => {
             // One-based, as in PostgreSQL.
-            usize::try_from(spec.offset)
-                .ok()
-                .and_then(|n| n.checked_sub(1))
+            nth.checked_sub(1)
                 .and_then(|at| frame.get(at))
                 .and_then(|at| argument_bytes(rows, *at, spec))
         }
-        WindowFunc::Min | WindowFunc::Max => {
+        WindowFunc::Min | WindowFunc::Max | WindowFunc::BoolAnd | WindowFunc::BoolOr => {
             let Some(field) = spec.argument.as_ref() else {
                 return Ok(None);
             };
+            if let Some(strength) = spec.collation {
+                let wanted = if spec.func.takes_least() { std::cmp::Ordering::Less } else { std::cmp::Ordering::Greater };
+                let mut best: Option<(Vec<u8>, &[u8])> = None;
+                for cell in frame.iter().filter_map(|index| argument_cell(rows, *index, spec)) {
+                    let key = crate::core::rql::collation::key_bytes(cell, strength);
+                    if best.as_ref().is_none_or(|(old, _)| *old == key || key.cmp(old) == wanted) {
+                        best = Some((key, cell));
+                    }
+                }
+                return Ok(best.map(|(_, cell)| cell.to_vec()));
+            }
             let mut best: Option<Vec<u8>> = None;
             for index in frame {
                 let Some(bytes) = argument_bytes(rows, *index, spec) else {
@@ -1665,7 +2752,7 @@ fn evaluate_over(
                                 &bytes,
                                 &current,
                             );
-                        let takes = if spec.func == WindowFunc::Min {
+                        let takes = if spec.func.takes_least() {
                             ord == std::cmp::Ordering::Less
                         } else {
                             ord == std::cmp::Ordering::Greater
@@ -1676,14 +2763,14 @@ fn evaluate_over(
             }
             best
         }
-        WindowFunc::Sum | WindowFunc::Avg => numeric_fold(rows, frame, spec)?,
+        WindowFunc::Sum | WindowFunc::Avg | WindowFunc::Aggregate(_) => fold(rows, frame, spec)?,
         // Handled by the caller, which addresses the partition rather than the
         // frame.
         _ => None,
     })
 }
 
-/// `SUM` and `AVG` over a frame.
+/// `SUM`, `AVG` and the aggregates folded as they are, over a frame.
 ///
 /// Folded by the grouped aggregate's own accumulator, so the two cannot
 /// disagree: exact types total in an `i128` and raise `bigint out of range` /
@@ -1693,22 +2780,25 @@ fn evaluate_over(
 ///
 /// This used to be a second implementation that answered NULL on overflow and
 /// truncated its average — two silent differences from `SUM(x)`/`AVG(x)`.
-fn numeric_fold(rows: &[Row], frame: &[usize], spec: &WindowSpec) -> Result<WindowValue, String> {
+fn fold(rows: &[Row], frame: &[usize], spec: &WindowSpec) -> Result<WindowValue, String> {
     let Some(field) = spec.argument.as_ref() else {
         return Ok(None);
     };
-    let func = match spec.func {
-        WindowFunc::Sum => AggFunc::Sum,
-        WindowFunc::Avg => AggFunc::Avg,
-        _ => return Ok(None),
+    let Some((func, mut acc)) = new_fold(spec) else {
+        return Ok(None);
     };
-    let mut acc = crate::core::rql::aggregate::Acc::new(func, Some(field));
     for index in frame {
-        let Some(bytes) = argument_bytes(rows, *index, spec) else {
-            continue;
-        };
-        acc.accumulate(Some(&bytes), Some(&field.db_type));
+        let cell = argument_cell(rows, *index, spec);
+        // A list holds its NULLs.
+        if cell.is_some() || func.collects() {
+            acc.accumulate(cell, Some(&field.db_type));
+        }
     }
+    finish_sum(&acc, func, spec)
+}
+
+/// The value of what a frame's rows were folded into.
+fn finish_sum(acc: &crate::core::rql::aggregate::Acc, func: AggFunc, spec: &WindowSpec) -> Result<WindowValue, String> {
     if func == AggFunc::Avg && exact_avg(spec) {
         if let crate::core::rql::aggregate::Acc::ExactSum { .. } = acc {
             return Ok(acc
@@ -1756,22 +2846,10 @@ fn split_alias(item: &str) -> (&str, Option<String>) {
     }
 }
 
+/// The parenthesis closing the one at `open`; one inside quotes counts for
+/// nothing.
 fn matching_paren(text: &str, open: usize) -> Option<usize> {
-    let bytes = text.as_bytes();
-    let mut depth = 0i32;
-    for (i, b) in bytes.iter().enumerate().skip(open) {
-        match b {
-            b'(' => depth += 1,
-            b')' => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(i);
-                }
-            }
-            _ => {}
-        }
-    }
-    None
+    crate::core::rql::expr::matching_paren(text, open)
 }
 
 /// Finds a keyword phrase, tolerating any whitespace between its words.

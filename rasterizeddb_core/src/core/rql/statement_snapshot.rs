@@ -51,6 +51,8 @@ struct Reads {
     /// A target whose snapshot is settled under its table's write lock
     /// ([`defer_target`], [`settle_target`]).
     pending: Option<Pending>,
+    /// No statement's: each read takes its own ([`outside`]).
+    outside: bool,
 }
 
 /// What [`settle_target`] needs: the target (by its `max_writer`), the
@@ -68,11 +70,78 @@ tokio::task_local! {
     static READ: parking_lot::Mutex<Reads>;
     /// Present inside [`write_scope`]: only there is a write handed the
     /// snapshot its statement's reads took ([`target_visibility`]).
-    static WRITE: ();
+    static WRITE: bool;
 }
 
 fn fresh_reads() -> parking_lot::Mutex<Reads> {
-    parking_lot::Mutex::new(Reads { snapshots: smallvec::SmallVec::new(), tables: Some(Vec::new()), pending: None })
+    parking_lot::Mutex::new(Reads { snapshots: smallvec::SmallVec::new(), tables: Some(Vec::new()), pending: None, outside: false })
+}
+
+tokio::task_local! {
+    /// The snapshot the statement's source is read under ([`with_source`]).
+    static SOURCE: Visibility;
+}
+
+/// Runs `f`, a statement that stores what it reads (`INSERT … SELECT`,
+/// `CREATE TABLE … AS`), so that what [`of_source`] wraps reads under
+/// `snapshot`: the one its partitions were listed for
+/// (`declared_partition_statements::rewrite`). Its own checks and writes
+/// read as of now, as they do without it: scoped whole, an upsert would
+/// not see the row it conflicts with.
+pub fn with_source<F: std::future::Future>(
+    snapshot: Option<Visibility>,
+    f: F,
+) -> impl std::future::Future<Output = F::Output> {
+    match snapshot {
+        Some(snapshot) => futures::future::Either::Left(SOURCE.scope(snapshot, f)),
+        None => futures::future::Either::Right(f),
+    }
+}
+
+/// Runs `f`, which reads the rows such a statement stores, under the
+/// snapshot [`with_source`] gave it, if one did.
+pub fn of_source<F: std::future::Future>(f: F) -> impl std::future::Future<Output = F::Output> {
+    under(SOURCE.try_with(Clone::clone).ok(), f)
+}
+
+/// Runs `f` with every read of it under `snapshot`, when there is one.
+pub fn under<F: std::future::Future>(snapshot: Option<Visibility>, f: F) -> impl std::future::Future<Output = F::Output> {
+    match snapshot {
+        Some(snapshot) => {
+            let reads = Reads { snapshots: smallvec::smallvec![snapshot], tables: None, pending: None, outside: false };
+            futures::future::Either::Left(READ.scope(parking_lot::Mutex::new(reads), f))
+        }
+        None => futures::future::Either::Right(f),
+    }
+}
+
+#[cfg(feature = "columnar")]
+tokio::task_local! {
+    /// The tables, each by its `max_writer`, whose rows a `SKIP LOCKED`
+    /// passes over while another transaction holds them ([`passing_over`]).
+    static PASSED_OVER: Vec<Arc<AtomicU64>>;
+}
+
+/// Runs `f`, a query, so that it does not see the rows of `tables` (their
+/// `max_writer`s) another transaction is changing or holds. Of those tables
+/// only: a row of any other the query reads is not one it is to lock, and is
+/// there whoever is changing it.
+#[cfg(feature = "columnar")]
+pub(crate) fn passing_over<F: std::future::Future>(
+    tables: Vec<Arc<AtomicU64>>,
+    f: F,
+) -> impl std::future::Future<Output = F::Output> {
+    match tables.is_empty() {
+        false => futures::future::Either::Left(PASSED_OVER.scope(tables, f)),
+        true => futures::future::Either::Right(f),
+    }
+}
+
+/// What the query sees of `table` in place of `seen`, when it is one
+/// [`passing_over`] names.
+#[cfg(feature = "columnar")]
+pub(crate) fn passed_over(table: &Arc<AtomicU64>, seen: &Visibility) -> Option<Visibility> {
+    PASSED_OVER.try_with(|all| all.iter().any(|t| Arc::ptr_eq(t, table))).unwrap_or(false).then(|| seen.skipping(true))
 }
 
 /// Runs `f` with one snapshot for all its reads.
@@ -92,7 +161,7 @@ pub fn scope<F: std::future::Future>(f: F) -> impl std::future::Future<Output = 
 /// statement, and is never handed that statement's snapshot: scanned under
 /// it, its rows conflicted with every version committed since.
 pub fn write_scope<F: std::future::Future>(f: F) -> impl std::future::Future<Output = F::Output> {
-    READ.scope(fresh_reads(), WRITE.scope((), f))
+    READ.scope(fresh_reads(), WRITE.scope(true, f))
 }
 
 /// Runs `f`, a read the engine makes for itself while it prepares a
@@ -107,9 +176,21 @@ pub fn apart<F: std::future::Future>(f: F) -> impl std::future::Future<Output = 
     READ.scope(fresh_reads(), f)
 }
 
+/// Runs `f`, the body of a `VOLATILE` function, as though no statement ran
+/// around it: each of its statements sees what the ones before it wrote. Called
+/// from another function's statement, it read under that one's snapshot, and
+/// an `UPDATE` of its own was not in the `SELECT` after it.
+pub fn outside<F: std::future::Future>(volatile: bool, f: F) -> impl std::future::Future<Output = F::Output> {
+    if !volatile || READ.try_with(|_| ()).is_err() {
+        return futures::future::Either::Right(f);
+    }
+    let reads = Reads { outside: true, ..Reads::default() };
+    futures::future::Either::Left(READ.scope(parking_lot::Mutex::new(reads), WRITE.scope(false, f)))
+}
+
 /// Whether the caller runs inside [`write_scope`].
 pub(crate) fn in_write_scope() -> bool {
-    WRITE.try_with(|_| ()).is_ok()
+    WRITE.try_with(|writes| *writes).unwrap_or(false)
 }
 
 /// The statement's snapshot for a table whose transactions `manager` keeps,
@@ -123,6 +204,46 @@ pub(crate) fn in_write_scope() -> bool {
 /// of another database left this one's reads unshared.
 pub fn get_or_take(manager: &Arc<TransactionManager>, take: impl FnOnce() -> Visibility) -> Visibility {
     get_or_take_noting(manager, Noting::Unknown, take)
+}
+
+/// [`get_or_take`] for a relation the statement materialised itself, read
+/// under `tx`. A snapshot the statement took outside any transaction, before
+/// the relation was filled under `tx`, does not see it, nor does one taken
+/// for another transaction (a write to several partitions runs in a block
+/// opened after its snapshot was taken): `take`'s does. A later snapshot
+/// reads no more here, for the relation holds this statement's rows only.
+pub(crate) fn get_or_take_derived(
+    manager: &Arc<TransactionManager>,
+    tx: crate::core::mvcc::TxId,
+    take: impl Fn() -> Visibility,
+) -> Visibility {
+    use crate::core::mvcc::transaction::{FROZEN_TX, NO_TX};
+    let bare = |own| own == FROZEN_TX || own == NO_TX;
+    let kept = get_or_take_noting(manager, Noting::Derived, &take);
+    match &kept {
+        Visibility::AsOf { snapshot, .. } if !bare(tx) => match manager.snapshot_within(snapshot, tx) {
+            Some(seen) if !bare(snapshot.own) => Visibility::for_snapshot(seen, manager.clone()),
+            _ => take(),
+        },
+        _ => kept,
+    }
+}
+
+/// The snapshot this statement holds for `manager`'s database becomes `tx`'s,
+/// at the moment it was taken: the statement runs from here in a block opened
+/// for it (a write to several partitions). Left the statement's own, a read
+/// made outside any transaction id did not see the derived table the block
+/// had filled, and `UPDATE parent … FROM (SELECT …) q` changed no row.
+pub(crate) fn hand_over(manager: &Arc<TransactionManager>, tx: crate::core::mvcc::TxId) {
+    let _ = READ.try_with(|read| {
+        for kept in read.lock().snapshots.iter_mut() {
+            if let Visibility::AsOf { manager: m, snapshot } = kept
+                && Arc::ptr_eq(m, manager)
+            {
+                *kept = Visibility::for_snapshot(manager.snapshot_as(snapshot, tx), manager.clone());
+            }
+        }
+    });
 }
 
 /// How many snapshots the statement holds: a mark for [`rewind`].
@@ -161,6 +282,9 @@ pub fn get_or_take_noting(
     let writes = in_write_scope();
     let kept = READ.try_with(|read| {
         let mut read = read.lock();
+        if read.outside {
+            return None;
+        }
         if writes {
             match (noting, read.tables.as_mut()) {
                 (Noting::Table(writer), Some(tables)) => {
@@ -172,18 +296,18 @@ pub fn get_or_take_noting(
                 _ => {}
             }
         }
-        read.snapshots.iter().find(|v| matches!(v, Visibility::AsOf { manager: m, .. } if Arc::ptr_eq(m, manager))).cloned()
+        Some(read.snapshots.iter().find(|v| matches!(v, Visibility::AsOf { manager: m, .. } if Arc::ptr_eq(m, manager))).cloned())
     });
-    match kept {
-        Ok(Some(visibility)) => visibility,
-        Ok(None) => {
+    match kept.ok().flatten() {
+        Some(Some(visibility)) => visibility,
+        Some(None) => {
             let visibility = take();
             if matches!(visibility, Visibility::AsOf { .. }) {
                 let _ = READ.try_with(|read| read.lock().snapshots.push(visibility.clone()));
             }
             visibility
         }
-        Err(_) => take(),
+        None => take(),
     }
 }
 
@@ -295,7 +419,7 @@ pub fn settle_target(target: &Arc<AtomicU64>, tx: crate::core::mvcc::TxId, fresh
 /// snapshot the statement already reads under (the native protocol's
 /// statement path, run inside pgwire's for a native block, asks).
 pub(crate) fn in_scope() -> bool {
-    READ.try_with(|_| ()).is_ok()
+    READ.try_with(|read| !read.lock().outside).unwrap_or(false)
 }
 
 /// Whether `sql` only reads, so its pieces may share one snapshot.
@@ -314,14 +438,15 @@ pub fn is_read_only(sql: &str) -> bool {
     if !["SELECT", "VALUES", "TABLE", "WITH"].contains(&first.as_str()) {
         return false;
     }
-    let words = words_outside_quotes(sql);
-    let writes = ["INSERT", "UPDATE", "DELETE", "MERGE", "INTO"];
-    if words.iter().any(|w| writes.contains(&w.as_str())) {
-        return false;
+    let mut after_for = false;
+    for word in words_outside_quotes(sql) {
+        let is_one_of = |names: &[&str]| names.iter().any(|name| word.eq_ignore_ascii_case(name));
+        if is_one_of(&["INSERT", "UPDATE", "DELETE", "MERGE", "INTO"]) || (after_for && is_one_of(&["SHARE", "NO", "KEY"])) {
+            return false;
+        }
+        after_for = is_one_of(&["FOR"]);
     }
-    !words
-        .windows(2)
-        .any(|w| w[0] == "FOR" && ["SHARE", "NO", "KEY"].contains(&w[1].as_str()))
+    true
 }
 
 /// Whether `sql` is an `UPDATE` or a `DELETE` part of whose reading the wire
@@ -367,7 +492,7 @@ pub fn mentions_select(sql: &str) -> bool {
         .any(|at| bytes.get(at..at + 6).is_some_and(|w| w.eq_ignore_ascii_case(b"SELECT")))
 }
 
-/// The first of [`words_outside_quotes`], found without the rest.
+/// The first of [`words_outside_quotes`], upper-cased.
 fn first_word_outside_quotes(sql: &str) -> Option<String> {
     let mut word = String::new();
     let mut quote: Option<char> = None;
@@ -392,34 +517,34 @@ fn first_word_outside_quotes(sql: &str) -> Option<String> {
     (!word.is_empty()).then_some(word)
 }
 
-/// The bare words of `sql`, upper-cased, skipping quoted strings and
-/// identifiers.
-fn words_outside_quotes(sql: &str) -> Vec<String> {
-    let mut words = Vec::new();
-    let mut word = String::new();
+/// The bare words of `sql` as written, skipping quoted strings and
+/// identifiers. Slices of it: every read is asked about, and a `String` per
+/// word was a cost on each.
+fn words_outside_quotes(sql: &str) -> impl Iterator<Item = &str> {
+    let of_a_word = |c: char| c.is_alphanumeric() || c == '_';
+    let mut chars = sql.char_indices().peekable();
     let mut quote: Option<char> = None;
-    for c in sql.chars() {
-        if let Some(q) = quote {
-            if c == q {
-                quote = None;
+    std::iter::from_fn(move || {
+        while let Some((start, c)) = chars.next() {
+            if let Some(q) = quote {
+                if c == q {
+                    quote = None;
+                }
+                continue;
             }
-            continue;
+            if of_a_word(c) {
+                let mut end = start + c.len_utf8();
+                while let Some((at, c)) = chars.next_if(|(_, c)| of_a_word(*c)) {
+                    end = at + c.len_utf8();
+                }
+                return Some(&sql[start..end]);
+            }
+            if c == '\'' || c == '"' {
+                quote = Some(c);
+            }
         }
-        if c.is_alphanumeric() || c == '_' {
-            word.push(c.to_ascii_uppercase());
-            continue;
-        }
-        if !word.is_empty() {
-            words.push(std::mem::take(&mut word));
-        }
-        if c == '\'' || c == '"' {
-            quote = Some(c);
-        }
-    }
-    if !word.is_empty() {
-        words.push(word);
-    }
-    words
+        None
+    })
 }
 
 #[cfg(test)]
@@ -478,6 +603,42 @@ mod tests {
             let _ = get_or_take(&m, take(&m));
             apart(async { assert_eq!(mark(), 0, "handed the statement's snapshot") }).await;
             assert_eq!(mark(), 1);
+        })
+        .await;
+    }
+
+    /// A body's statements do not read under the snapshot of the one that
+    /// calls it; one of them has its own again.
+    #[tokio::test]
+    async fn a_body_is_read_outside_of_the_statement_that_calls_it() {
+        let m = Arc::new(TransactionManager::in_memory());
+        let take = |m: &Arc<TransactionManager>| {
+            let m = m.clone();
+            move || Visibility::for_snapshot(m.snapshot(crate::core::mvcc::transaction::FROZEN_TX), m)
+        };
+        write_scope(async {
+            let _ = get_or_take(&m, take(&m));
+            outside(true, async {
+                assert!(!in_scope() && !in_write_scope());
+                let mut taken = 0;
+                for _ in 0..2 {
+                    let _ = get_or_take(&m, || {
+                        taken += 1;
+                        take(&m)()
+                    });
+                }
+                assert_eq!((taken, mark()), (2, 0));
+                scope(async {
+                    assert!(in_scope() && !in_write_scope());
+                    let _ = get_or_take(&m, take(&m));
+                    let _ = get_or_take(&m, || panic!("the statement's snapshot was replaced"));
+                })
+                .await;
+            })
+            .await;
+            assert!(in_write_scope());
+            assert_eq!(mark(), 1);
+            outside(false, async { assert!(in_write_scope()) }).await;
         })
         .await;
     }
@@ -628,7 +789,7 @@ mod tests {
             "a",
             "WITH x AS (SELECT 1) INSERT INTO t SELECT * FROM x",
         ] {
-            assert_eq!(first_word_outside_quotes(sql), words_outside_quotes(sql).into_iter().next(), "{sql:?}");
+            assert_eq!(first_word_outside_quotes(sql), words_outside_quotes(sql).next().map(str::to_ascii_uppercase), "{sql:?}");
         }
     }
 }

@@ -8,6 +8,8 @@ import { renderStatement, writeStatement, readRows, rowBuilder } from '../dist/c
 import { cidrText, parseArrayText, decimalText, DEFAULT_DECODE, Tag } from '../dist/core/values.js';
 import { parseUrl, resolveConfig } from '../dist/core/config.js';
 import { Writer } from '../dist/core/bytes.js';
+import { leavesSessionState } from '../dist/core/client.js';
+import { normalDefault } from '../dist/orm/migrate.js';
 import { nodeTransport } from '../dist/index.js';
 
 test('placeholders are found outside strings, identifiers, comments and dollar quotes', () => {
@@ -275,6 +277,24 @@ test('inet cells: IPv4, IPv6, and a prefix length', () => {
   assert.equal(cidrText(null), null);
 });
 
+// A connection whose session was changed must not go to the pool's next
+// caller: without this one caller's SET ROLE would be another's.
+test('statements that leave something in the session are known', () => {
+  for (const s of ["SET ROLE bob", "  -- x\n/* y */ set search_path = a", 'SELECT 1; SET a.b = 1', 'RESET ALL', 'PREPARE p AS SELECT 1',
+    "SELECT set_config('a.b', 'c', false)", 'SELECT pg_try_advisory_lock(1)', 'CREATE TEMP TABLE t (i INT)', 'create local temporary table t (i int)']) {
+    assert.equal(leavesSessionState(s), true, s);
+  }
+  for (const s of ['UPDATE t\nSET x = 1', 'SET  LOCAL ROLE bob', 'SET TRANSACTION ISOLATION LEVEL SERIALIZABLE', 'SELECT pg_advisory_xact_lock(1)',
+    'SELECT * FROM settings', "PREPARE TRANSACTION 'x'", 'CREATE TABLE temp (i INT)']) {
+    assert.equal(leavesSessionState(s), false, s);
+  }
+  // A block's settings end with the block; its session lock does not.
+  assert.equal(leavesSessionState('SET ROLE bob', true), false);
+  assert.equal(leavesSessionState('COMMIT; SET ROLE bob', true), true);
+  assert.equal(leavesSessionState(`SELECT "set_config"('a.b', 'c', false)`), true);
+  assert.equal(leavesSessionState('SELECT pg_advisory_lock(1)', true), true);
+});
+
 test('a row with more cells than names is refused', () => {
   const one = new Uint8Array(4);
   const buf = row(cell(Tag.I32, one), cell(Tag.I32, one));
@@ -315,4 +335,15 @@ test('server errors keep their SQLSTATE; integrity errors without one are known 
 
 test('unix socket URLs with credentials', () => {
   assert.deepEqual(parseUrl('rasterizeddb+unix://u:p%40w@/tmp/x/s.sock?database=d'), { socket: '/tmp/x/s.sock', database: 'd', user: 'u', password: 'p@w' });
+});
+
+test('a default is the same with and without the cast the server prints after it', () => {
+  for (const shown of [`'USER'::o2_role`, `'USER'::"Role"`, `'USER'::app.role`, `'USER'::"My app"."Ro""le"`, `'USER'::character varying`, `'USER'::character varying(20)`, `('USER'::o2_role)`]) {
+    assert.equal(normalDefault(shown), `'USER'`, shown);
+  }
+  assert.equal(normalDefault(`'{}'::o2_role[]`), `'{}'`);
+  assert.equal(normalDefault(`'{}'::int4[]`), `'{}'`);
+  assert.equal(normalDefault('1.50::numeric(10, 2)'), '1.50');
+  assert.equal(normalDefault(`'a::b2'`), `'a::b2'`);
+  assert.equal(normalDefault(`nextval('s'::regclass)`), `nextval('s'::regclass)`);
 });

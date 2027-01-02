@@ -47,6 +47,8 @@ pub enum AlterAction {
     DropColumn {
         name: String,
         if_exists: bool,
+        /// The generated columns that read it go too.
+        cascade: bool,
     },
     RenameColumn {
         from: String,
@@ -54,10 +56,8 @@ pub enum AlterAction {
     },
     /// A table-level constraint clause, as written.
     ///
-    /// The executor decides what to do with it: `FOREIGN KEY` and `UNIQUE` are
-    /// stored and enforced, while the rest — `CHECK`, `EXCLUDE` — are accepted
-    /// so a migration can proceed and reported as unenforced rather than as
-    /// done.
+    /// The executor decides what to do with it: each kind there is is stored
+    /// and enforced, and any other clause is a syntax error.
     ConstraintClause {
         /// Whether the statement drops the constraint rather than adding one.
         ///
@@ -120,10 +120,19 @@ pub enum AlterAction {
     SetAccessMethod {
         kind: crate::core::row::schema::SpecialTable,
     },
+    /// `REPLICA IDENTITY …` (`rql::replica_identity`): what the change stream
+    /// names an old row by.
+    ReplicaIdentity {
+        to: crate::core::rql::replica_identity::Wanted,
+    },
     /// `RECOMPRESS`: every row rewritten under the table's compression as it
     /// stands now, with dictionaries trained from the values the table holds
     /// (`core::compression::train`).
     Recompress,
+    /// `SET (json_storage = inline)`: the JSON columns that
+    /// `--json-shadow-tables` keeps in tables of their own are stored in the
+    /// table's rows again.
+    InlineJson,
     /// Accepted and not acted on, with the reason.
     ///
     /// PostgreSQL storage tuning — `SET COMPRESSION`, `SET (autovacuum_…)` —
@@ -143,7 +152,7 @@ pub struct AlterTable {
 }
 
 /// Strips quoting and any schema qualification from a relation or column name.
-fn bare_name(raw: &str) -> String {
+pub(crate) fn bare_name(raw: &str) -> String {
     crate::core::sql_scan::bare_name(raw.trim().trim_end_matches(&[',', ';'][..]))
 }
 
@@ -183,6 +192,34 @@ fn token_at(s: &str, from: usize) -> Option<(&str, usize)> {
     Some((&s[start..end], end))
 }
 
+/// The words of `text` between its white space, a quoted run whole: cut at
+/// the spaces in it and joined again, `USING 'a  b'` gave every row `a b`.
+pub(crate) fn words_of(text: &str) -> Vec<&str> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut from = None;
+    let mut i = 0;
+    while let Some(c) = text.get(i..).and_then(|rest| rest.chars().next()) {
+        if let Some(end) = crate::core::sql_scan::skip_quoted(bytes, i) {
+            from.get_or_insert(i);
+            i = end.max(i + 1);
+            continue;
+        }
+        if c.is_whitespace() {
+            if let Some(from) = from.take() {
+                out.push(&text[from..i]);
+            }
+        } else {
+            from.get_or_insert(i);
+        }
+        i += c.len_utf8();
+    }
+    if let Some(from) = from {
+        out.push(&text[from..]);
+    }
+    out
+}
+
 /// Parses an `ALTER TABLE` into one `AlterTable` per action.
 ///
 /// PostgreSQL allows a comma-separated action list in a single statement, and
@@ -209,6 +246,14 @@ impl AlterAction {
             AlterAction::RenameColumn { .. } => "RENAME COLUMN",
             AlterAction::ConstraintClause { .. } => "CONSTRAINT",
             AlterAction::RenameTable { .. } => "RENAME",
+            // Which sequence numbers it, and nothing in a row.
+            AlterAction::AlterColumn { detail, .. }
+                if ["SET GENERATED", "DROP IDENTITY"]
+                    .iter()
+                    .any(|w| detail.trim_start().get(..w.len()).is_some_and(|d| d.eq_ignore_ascii_case(w))) =>
+            {
+                "ALTER COLUMN IDENTITY"
+            }
             AlterAction::AlterColumn { .. } => "ALTER COLUMN",
             AlterAction::SetDefault { .. } => "SET DEFAULT",
             AlterAction::ValidateConstraint { .. } => "VALIDATE CONSTRAINT",
@@ -216,10 +261,118 @@ impl AlterAction {
             AlterAction::RenameIndex { .. } => "RENAME INDEX",
             AlterAction::SetRowCompression { .. } => "SET COMPRESSION",
             AlterAction::SetAccessMethod { .. } => "SET ACCESS METHOD",
+            AlterAction::ReplicaIdentity { .. } => "REPLICA IDENTITY",
             AlterAction::Recompress => "RECOMPRESS",
+            AlterAction::InlineJson => "SET JSON STORAGE",
             AlterAction::NoOp { .. } => "NO-OP",
         }
     }
+
+    /// Whether it makes a column-only table one that keeps its rows in its
+    /// row files.
+    pub fn leaves_column_only(&self) -> bool {
+        matches!(self, AlterAction::SetAccessMethod { kind } if !kind.is_column_only())
+    }
+
+    /// The clause as a column-only table is asked about it
+    /// (`columnar::admit`). Not [`Self::ledger_label`]: such a table takes
+    /// what changes its schema alone, and a ledger table does not. `fields`
+    /// are the table's.
+    pub fn column_only_label(&self, fields: &[crate::core::row::schema::SchemaField]) -> &'static str {
+        match self {
+            // Nothing is done for a column that is there, whatever it is
+            // written with.
+            AlterAction::AddColumn { name, if_not_exists: true, .. }
+                if fields.iter().any(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(name)) =>
+            {
+                "NO-OP"
+            }
+            AlterAction::AlterColumn { detail, .. } => {
+                let upper = detail.to_ascii_uppercase();
+                let words: Vec<&str> = upper.split_whitespace().collect();
+                match words.as_slice() {
+                    // Which sequence numbers it, and nothing in a row.
+                    ["SET" | "ADD", "GENERATED", ..] | ["DROP", "IDENTITY", ..] => "ALTER COLUMN IDENTITY",
+                    // How it is planned for and stored, which is not asked
+                    // about here.
+                    ["SET", "STATISTICS" | "STORAGE" | "COMPRESSION", ..] => "ALTER COLUMN SETTING",
+                    ["SET" | "RESET", options, ..] if options.starts_with('(') => "ALTER COLUMN SETTING",
+                    ["SET", "NOT", "NULL"] => "SET NOT NULL",
+                    ["DROP", "NOT", "NULL"] => "DROP NOT NULL",
+                    ["DROP", "EXPRESSION", ..] => "DROP EXPRESSION",
+                    ["SET", "EXPRESSION", ..] => "SET EXPRESSION",
+                    ["TYPE", ..] => "ALTER COLUMN TYPE",
+                    _ => "ALTER COLUMN",
+                }
+            }
+            // Its documents are in its row groups already.
+            AlterAction::InlineJson => "NO-OP",
+            AlterAction::ConstraintClause { drop: true, .. } => "DROP CONSTRAINT",
+            // What a `CREATE UNIQUE INDEX` is run as.
+            AlterAction::ConstraintClause { drop: false, description }
+                if crate::core::rql::join::find_keyword(description, crate::core::rql::unique_key::AS_INDEX, 0).is_some() =>
+            {
+                "UNIQUE INDEX"
+            }
+            AlterAction::ConstraintClause { drop: false, description }
+                if crate::core::rql::unique_key::split_constraint_name(description)
+                    .is_ok_and(|(_, rest)| crate::core::sql_scan::starts_with_keyword(rest.trim_start(), "CHECK")) =>
+            {
+                "ADD CHECK"
+            }
+            AlterAction::ConstraintClause { drop: false, description }
+                if crate::core::rql::unique_key::split_constraint_name(description)
+                    .is_ok_and(|(_, rest)| crate::core::sql_scan::starts_with_keyword(rest.trim_start(), "FOREIGN")) =>
+            {
+                "ADD FOREIGN KEY"
+            }
+            // Checked against the rows where they are, and kept in the schema.
+            AlterAction::ConstraintClause { drop: false, description }
+                if matches!(
+                    crate::core::rql::unique_key::parse_clause(
+                        &crate::core::rql::unique_key::strip_if_not_exists(description).0,
+                        ""
+                    ),
+                    Ok(Some(_))
+                ) || crate::core::rql::exclusion::is_clause(&crate::core::rql::unique_key::strip_if_not_exists(description).0) =>
+            {
+                "ADD KEY"
+            }
+            _ => self.ledger_label(),
+        }
+    }
+}
+
+/// Whether the storage options `inner` are `json_storage = inline`; an error
+/// for another value, for `RESET`, and beside other options, which are acted
+/// on by themselves.
+fn asks_inline_json(inner: &str, set: bool) -> Result<bool, String> {
+    const NAME: &str = "json_storage";
+    if !crate::core::sql_scan::contains_ignore_ascii_case(inner, NAME.as_bytes()) {
+        return Ok(false);
+    }
+    let options = crate::core::rql::lexer_ct::split_definitions(inner);
+    let mut value = None;
+    for option in &options {
+        let (key, given) = match option.split_once('=') {
+            Some((key, given)) => (key, given.trim()),
+            None => (option.as_str(), ""),
+        };
+        if key.trim().trim_matches('"').eq_ignore_ascii_case(NAME) {
+            value = Some(given.trim_matches('\''));
+        }
+    }
+    let Some(value) = value else { return Ok(false) };
+    if !set {
+        return Err(format!("0A000: RESET ({NAME}) is not supported: a table's documents are not taken apart again"));
+    }
+    if !value.eq_ignore_ascii_case("inline") {
+        return Err(format!("22023: invalid value for parameter \"{NAME}\": \"{value}\" (the one value is inline)"));
+    }
+    if options.len() > 1 {
+        return Err(format!("0A000: {NAME} beside other options is not supported: write them in a SET (…) of their own"));
+    }
+    Ok(true)
 }
 
 pub fn parse_alter_table_actions(sql: &str) -> Result<Vec<AlterTable>, String> {
@@ -284,11 +437,81 @@ pub fn parse_alter_table_actions_tagged(sql: &str) -> Result<Vec<(AlterTable, bo
             );
         }
         let action = parse_alter_table(&format!("ALTER TABLE {} {}", table_token, segment))?;
+        // A rename is a statement of its own: what follows it would look for
+        // the table under the name it had.
+        if matches!(
+            action.action,
+            AlterAction::RenameTable { .. }
+                | AlterAction::RenameColumn { .. }
+                | AlterAction::RenameConstraint { .. }
+                | AlterAction::RenameIndex { .. }
+        ) {
+            let near = if actions.is_empty() { "," } else { segment.split_whitespace().next().unwrap_or("RENAME") };
+            return Err(format!("42601: syntax error at or near \"{near}\""));
+        }
         let inline = inline_constraints(&action, segment)?;
         actions.push((action, false));
         actions.extend(inline.into_iter().map(|c| (c, true)));
     }
+    let actions = in_passes(actions);
+    reads_what_it_changed(&actions)?;
     Ok(actions)
+}
+
+/// `actions` in the order PostgreSQL does them in: what is dropped, the
+/// types, the added columns, their attributes, the constraints. `ADD CHECK (u
+/// > 0), ALTER u TYPE int USING f(u)` asks the check of the new values. (A
+/// column is not dropped before a type: a `USING` may read it.)
+fn in_passes(actions: Vec<(AlterTable, bool)>) -> Vec<(AlterTable, bool)> {
+    let pass = |action: &AlterAction| {
+        let starts = |detail: &str, word: &str| crate::core::sql_scan::starts_with_keyword(detail.trim_start(), word);
+        match action {
+            AlterAction::ConstraintClause { drop: true, .. } | AlterAction::SetDefault { expression: None, .. } => 0,
+            AlterAction::AlterColumn { detail, .. } if starts(detail, "DROP") => 0,
+            AlterAction::AlterColumn { detail, .. } if starts(detail, "TYPE") => 1,
+            AlterAction::DropColumn { .. } => 1,
+            AlterAction::AddColumn { .. } => 2,
+            AlterAction::AlterColumn { .. } | AlterAction::SetDefault { .. } => 3,
+            AlterAction::ConstraintClause { drop: false, .. } => 4,
+            _ => 5,
+        }
+    };
+    // A column's own constraints stay behind it.
+    let mut with_theirs: Vec<Vec<(AlterTable, bool)>> = Vec::with_capacity(actions.len());
+    for one in actions {
+        match with_theirs.last_mut() {
+            Some(before) if one.1 => before.push(one),
+            _ => with_theirs.push(vec![one]),
+        }
+    }
+    with_theirs.sort_by_key(|one| pass(&one[0].0.action));
+    with_theirs.into_iter().flatten().collect()
+}
+
+/// Refuses a `USING` that reads a column the same statement gave other values
+/// before it: every `USING` reads the rows as they were before the statement
+/// in PostgreSQL, and the actions run one after the other here.
+fn reads_what_it_changed(actions: &[(AlterTable, bool)]) -> Result<(), String> {
+    let mut changed: Vec<String> = Vec::new();
+    for (plan, _) in actions {
+        let AlterAction::AlterColumn { name, detail } = &plan.action else { continue };
+        if !crate::core::sql_scan::starts_with_keyword(detail.trim_start(), "TYPE") {
+            continue;
+        }
+        if changed.contains(name) {
+            return Err(format!("0A000: cannot alter type of column \"{name}\" twice"));
+        }
+        if let Some(at) = crate::core::rql::join::find_keyword(detail, "USING", 0)
+            && let Some(read) = crate::core::rql::check::columns_read(&detail[at + "USING".len()..], &changed).first()
+        {
+            return Err(format!(
+                "0A000: a USING that reads column \"{read}\", whose type the same ALTER TABLE changes before it, is not supported: write it \
+                 first, or as a statement of its own"
+            ));
+        }
+        changed.push(name.clone());
+    }
+    Ok(())
 }
 
 /// The constraints written on an added column — `UNIQUE`, `PRIMARY KEY`,
@@ -385,22 +608,15 @@ fn inline_constraints(action: &AlterTable, segment: &str) -> Result<Vec<AlterTab
     }
     let upper: Vec<String> = after.iter().map(|w| w.to_ascii_uppercase()).collect();
     let has = |seq: &[&str]| upper.windows(seq.len()).any(|w| w.iter().map(String::as_str).eq(seq.iter().copied()));
-    // Refused before anything runs: as a constraint after the column, the
-    // refusal would leave the column added.
-    if has(&["NULLS", "NOT", "DISTINCT"]) {
-        return Err(format!(
-            "UNIQUE NULLS NOT DISTINCT is not supported: NULLs are always distinct here, so two rows \
-             with a NULL in column {} never conflict",
-            name
-        ));
-    }
+    let nulls = if has(&["NULLS", "NOT", "DISTINCT"]) { " NULLS NOT DISTINCT" } else { "" };
+    let when = crate::core::rql::unique_key::inline_deferral(&words[at + 1..])?.sql();
 
     let mut out = Vec::new();
     // A primary key is unique already; written both ways, it is the one key.
     if has(&["PRIMARY", "KEY"]) {
-        out.push(clause(format!("{}PRIMARY KEY ({})", named(name_for("PRIMARY")), quote(name))));
+        out.push(clause(format!("{}PRIMARY KEY ({}){when}", named(name_for("PRIMARY")), quote(name))));
     } else if upper.iter().any(|w| w == "UNIQUE") {
-        out.push(clause(format!("{}UNIQUE ({})", named(name_for("UNIQUE")), quote(name))));
+        out.push(clause(format!("{}UNIQUE{nulls} ({}){when}", named(name_for("UNIQUE")), quote(name))));
     }
     if let Some(k) = references {
         // From `REFERENCES` to the end: the target, its columns, the
@@ -418,6 +634,14 @@ fn inline_constraints(action: &AlterTable, segment: &str) -> Result<Vec<AlterTab
     Ok(out)
 }
 
+/// PostgreSQL's refusal of what stands at `word`, or of the end there.
+fn near(word: Option<&&str>) -> String {
+    match word {
+        Some(word) => format!("42601: syntax error at or near \"{word}\""),
+        None => "42601: syntax error at end of input".to_string(),
+    }
+}
+
 pub fn parse_alter_table(sql: &str) -> Result<AlterTable, String> {
     let sql = sql.trim().trim_end_matches(';');
     let upper = sql.to_ascii_uppercase();
@@ -426,7 +650,7 @@ pub fn parse_alter_table(sql: &str) -> Result<AlterTable, String> {
         return Err("not an ALTER TABLE statement".to_string());
     }
 
-    let mut tokens = sql[..].split_whitespace().skip(2).peekable();
+    let mut tokens = words_of(sql).into_iter().skip(2).peekable();
 
     // `ALTER TABLE [IF EXISTS] [ONLY] name`
     let mut table_token = tokens.next().ok_or("ALTER TABLE names no relation")?;
@@ -483,7 +707,7 @@ pub fn parse_alter_table(sql: &str) -> Result<AlterTable, String> {
     } else {
         crate::core::rql::column_default::split_clause(&remainder)
     };
-    let rest: Vec<&str> = remainder.split_whitespace().collect();
+    let rest: Vec<&str> = words_of(&remainder);
     if rest.is_empty() {
         return Err("ALTER TABLE has no action".to_string());
     }
@@ -504,9 +728,10 @@ pub fn parse_alter_table(sql: &str) -> Result<AlterTable, String> {
             // either place): read as a column, it was a column called
             // CONSTRAINT of the type its name spelled ("column type 'C' is
             // not supported yet").
+            // (`UNIQUE(v)` is one word here.)
             let constraint_word = |at: usize| {
                 matches!(
-                    rest_upper.get(at).map(String::as_str),
+                    rest_upper.get(at).and_then(|word| word.split('(').next()),
                     Some("CONSTRAINT") | Some("FOREIGN") | Some("PRIMARY") | Some("UNIQUE") | Some("CHECK") | Some("EXCLUDE")
                 )
             };
@@ -515,14 +740,19 @@ pub fn parse_alter_table(sql: &str) -> Result<AlterTable, String> {
                 && rest_upper.get(i + 1).map(String::as_str) == Some("NOT")
                 && rest_upper.get(i + 2).map(String::as_str) == Some("EXISTS")
                 && constraint_word(i + 3);
-            if constraint_word(i) || if_not_exists_first {
-                return Ok(AlterTable {
-                    table_name,
-                    action: AlterAction::ConstraintClause {
-                        drop: false,
-                        description: rest[i..].join(" "),
-                    },
-                });
+            let not_null = !column_word
+                && rest_upper.get(i).map(String::as_str) == Some("NOT")
+                && rest_upper.get(i + 1).map(String::as_str) == Some("NULL");
+            if constraint_word(i) || if_not_exists_first || not_null {
+                let mut description = rest[i..].join(" ");
+                if let Some(open) = rest[i].find('(') {
+                    description.insert(open, ' ');
+                }
+                // `[CONSTRAINT c] NOT NULL a` is the column's own.
+                if let Some(name) = crate::core::rql::unique_key::not_null_clause(&description)? {
+                    return Ok(AlterTable { table_name, action: AlterAction::AlterColumn { name, detail: "SET NOT NULL".to_string() } });
+                }
+                return Ok(AlterTable { table_name, action: AlterAction::ConstraintClause { drop: false, description } });
             }
 
             let mut if_not_exists = false;
@@ -534,7 +764,7 @@ pub fn parse_alter_table(sql: &str) -> Result<AlterTable, String> {
                 i += 3;
             }
 
-            let name = bare_name(rest.get(i).ok_or("ADD COLUMN names no column")?);
+            let name = bare_name(rest.get(i).ok_or_else(|| near(None))?);
             i += 1;
 
             let type_tokens: Vec<&str> = rest[i..].to_vec();
@@ -552,7 +782,9 @@ pub fn parse_alter_table(sql: &str) -> Result<AlterTable, String> {
             // per document key. A column's kind is read from its schema (a
             // `json_columns` entry or not), so columns added the old way keep
             // reading as they were.
-            let json = crate::json_shadow_tables()
+            // (Nor in a table whose rows go into row groups:
+            // `json_map::shreds_new_columns`.)
+            let json = crate::core::rql::json_map::shreds_new_columns()
                 && type_tokens
                     .first()
                     .map(|t| {
@@ -579,7 +811,11 @@ pub fn parse_alter_table(sql: &str) -> Result<AlterTable, String> {
             } else {
                 parse_column_type(&phrase.split_whitespace().collect::<Vec<_>>())?.0
             };
-            let constraints = rest_upper[i + used..].join(" ");
+            // Without its CHECKs: `CHECK (c IS NOT NULL OR …)` made it NOT NULL.
+            let mut constraints = rest_upper[i + used..].join(" ");
+            while let (left, Some(_)) = crate::core::rql::check::split_clause(&constraints) {
+                constraints = left;
+            }
             let nullable =
                 !(constraints.contains("NOT NULL") || constraints.contains("PRIMARY KEY"));
             let compression = match crate::core::compression::clause_in(&rest[i + used..]) {
@@ -594,8 +830,13 @@ pub fn parse_alter_table(sql: &str) -> Result<AlterTable, String> {
                 ));
             }
             let declared = written;
+            if let Some(reason) = crate::core::rql::type_modifier::array_element_refusal(&declared) {
+                return Err(reason);
+            }
             let text_typmod = match crate::core::rql::type_modifier::parse_text_typmod(&declared)
                 .or_else(|| crate::core::rql::type_modifier::parse_time_precision(&declared))
+                .or_else(|| crate::core::rql::type_modifier::parse_bit_typmod(&declared))
+                .or_else(|| crate::core::rql::type_modifier::parse_catalogue_type(&declared).map(Ok))
                 .or_else(|| crate::core::rql::type_modifier::parse_array_element(&declared).map(Ok))
             {
                 Some(Ok(t)) if !json => Some(t),
@@ -653,7 +894,8 @@ pub fn parse_alter_table(sql: &str) -> Result<AlterTable, String> {
             }
 
             let name = bare_name(rest.get(i).ok_or("DROP COLUMN names no column")?);
-            AlterAction::DropColumn { name, if_exists }
+            let cascade = rest_upper.get(i + 1).map(String::as_str) == Some("CASCADE");
+            AlterAction::DropColumn { name, if_exists, cascade }
         }
         "RENAME" => {
             let mut i = 1usize;
@@ -738,6 +980,19 @@ pub fn parse_alter_table(sql: &str) -> Result<AlterTable, String> {
             } else {
                 detail
             };
+            // Any other word was taken for a change that asks for nothing.
+            let words: Vec<&str> = detail.split_whitespace().collect();
+            let known = |i: usize, of: &[&str]| words.get(i).is_some_and(|w| w.starts_with('(') || of.iter().any(|k| w.eq_ignore_ascii_case(k)));
+            if !known(0, &["TYPE", "ADD", "DROP", "SET", "RESET", "RESTART"]) || words[0].starts_with('(') {
+                return Err(near(words.first()));
+            }
+            const SET: [&str; 19] = [
+                "NOT", "DATA", "DEFAULT", "EXPRESSION", "STATISTICS", "STORAGE", "COMPRESSION", "GENERATED", "INCREMENT", "START", "MINVALUE", "MAXVALUE",
+                "NO", "CACHE", "CYCLE", "RESTART", "SEQUENCE", "AS", "OWNED",
+            ];
+            if words[0].eq_ignore_ascii_case("SET") && !known(1, &SET) && !words.get(1).is_some_and(|w| w.to_ascii_uppercase().ends_with("LOGGED")) {
+                return Err(near(words.get(1)));
+            }
             AlterAction::AlterColumn { name, detail }
         }
         // Storage tuning and constraint validation: accepted, not acted on.
@@ -751,6 +1006,9 @@ pub fn parse_alter_table(sql: &str) -> Result<AlterTable, String> {
             let inner = inner.strip_prefix('(').and_then(|g| g.strip_suffix(')')).ok_or_else(|| {
                 format!("syntax error at or near \"{}\": a storage option list is parenthesised", rest[1])
             })?;
+            if asks_inline_json(inner, rest_upper[0] == "SET")? {
+                return Ok(AlterTable { table_name, action: AlterAction::InlineJson });
+            }
             match crate::core::compression::row_compression_option(inner)? {
                 Some(level) if rest_upper[0] == "SET" => AlterAction::SetRowCompression { level },
                 Some(_) => AlterAction::SetRowCompression { level: None },
@@ -774,6 +1032,9 @@ pub fn parse_alter_table(sql: &str) -> Result<AlterTable, String> {
             };
             AlterAction::SetAccessMethod { kind }
         }
+        "SET" if !matches!(rest_upper.get(1).map(String::as_str), Some("LOGGED" | "UNLOGGED" | "SCHEMA" | "TABLESPACE" | "WITHOUT")) => {
+            return Err(near(rest.get(1)));
+        }
         "SET" => AlterAction::NoOp {
             reason: "table storage options: RasterizedDB manages its own storage",
         },
@@ -789,10 +1050,18 @@ pub fn parse_alter_table(sql: &str) -> Result<AlterTable, String> {
                 (None, _) => return Err("VALIDATE CONSTRAINT names no constraint".to_string()),
             }
         }
-        "CLUSTER" | "OWNER" | "ENABLE" | "DISABLE" | "INHERIT" | "NO" => AlterAction::NoOp {
+        "INHERIT" => return Err("0A000: ALTER TABLE ... INHERIT is not supported: RasterizedDB has no table inheritance".to_string()),
+        "CLUSTER" | "OWNER" | "ENABLE" | "DISABLE" | "NO" => AlterAction::NoOp {
             reason: "PostgreSQL table machinery RasterizedDB does not have",
         },
-        other => return Err(format!("ALTER TABLE ... {} is not supported yet", other)),
+        "REPLICA" if rest_upper.get(1).map(String::as_str) == Some("IDENTITY") => {
+            let to = crate::core::rql::replica_identity::parse(&rest[2..]).map_err(|at| near(rest.get(2 + at)))?;
+            AlterAction::ReplicaIdentity { to }
+        }
+        other @ ("OF" | "NOT" | "IN" | "ATTACH" | "DETACH" | "SPLIT" | "MERGE" | "FORCE" | "RECOMPRESS" | "EXPORT" | "IMPORT") => {
+            return Err(format!("ALTER TABLE ... {} is not supported yet", other));
+        }
+        _ => return Err(near(rest.first())),
     };
 
     Ok(AlterTable { table_name, action })
@@ -921,6 +1190,14 @@ pub fn parse_column_type(tokens: &[&str]) -> Result<(DbType, usize), String> {
         // bigint, which every value fits. Liquibase maps a BLOB to it on
         // PostgreSQL (Keycloak's CLUSTER_EVENT.EVENT_DATA).
         "OID" => DbType::I64,
+        // The oid of a named object (`rql::reg_columns`).
+        "REGCLASS" | "REGTYPE" | "REGPROC" | "REGPROCEDURE" | "REGROLE" | "REGNAMESPACE" if !tokens[0].contains(['[', '(']) => DbType::I64,
+        "REGCLASS" | "REGTYPE" | "REGPROC" | "REGPROCEDURE" | "REGROLE" | "REGNAMESPACE" => {
+            return Err(format!("a column of {}[] is not supported: a column of text[] holds the names, one of oid[] the oids", one.to_ascii_lowercase()));
+        }
+        "REGOPER" | "REGOPERATOR" | "REGCOLLATION" | "REGCONFIG" | "REGDICTIONARY" => {
+            return Err(format!("a column of {} is not supported: a text column holds the name", one.to_ascii_lowercase()));
+        }
         "INT" | "INTEGER" | "INT4" | "INT32" | "SERIAL" | "SERIAL4" => DbType::I32,
         "SMALLINT" | "INT2" | "INT16" | "SMALLSERIAL" | "SERIAL2" => DbType::I16,
         "TINYINT" | "INT1" | "INT8S" => DbType::I8,
@@ -947,6 +1224,8 @@ pub fn parse_column_type(tokens: &[&str]) -> Result<(DbType, usize), String> {
         // `'ABCD'`, and `'x '` in a bare `CHAR` was stored as the codepoint
         // its two bytes spell (`⁸`). Columns created that way keep it.
         "CHARACTER" | "BPCHAR" | "CHAR" | "NCHAR" => DbType::STRING,
+        // One byte, the type of the catalogues' flags.
+        "\"CHAR\"" => DbType::STRING,
         "NUMERIC" | "DECIMAL" | "MONEY" => DbType::DECIMAL,
         "BOOL" | "BOOLEAN" => DbType::BOOL,
         "UUID" => DbType::UUID,
@@ -967,7 +1246,8 @@ pub fn parse_column_type(tokens: &[&str]) -> Result<(DbType, usize), String> {
         "INTERVAL" => DbType::INTERVAL,
         "MACADDR" => DbType::MACADDR,
         "MACADDR8" => DbType::MACADDR8,
-        "BIT" => DbType::BIT,
+        // Quoted, as `format_type` writes a `bit` with no length.
+        "BIT" | "\"BIT\"" => DbType::BIT,
         "VARBIT" => DbType::VARBIT,
         "POINT" => DbType::POINT,
         "LINE" => DbType::LINE,
@@ -978,6 +1258,8 @@ pub fn parse_column_type(tokens: &[&str]) -> Result<(DbType, usize), String> {
         "HALFVEC" => DbType::HALFVEC,
         "SPARSEVEC" => DbType::SPARSEVEC,
         "TSVECTOR" => DbType::TSVECTOR,
+        // (No client may write this name: a table's column is never one.)
+        crate::core::rql::records::TYPE_NAME => DbType::RECORD,
         "POLYGON" => DbType::POLYGON,
         "CIRCLE" => DbType::CIRCLE,
         "INT4RANGE" => DbType::INT4RANGE,
@@ -1064,6 +1346,17 @@ pub fn expand_multi_drop(sql: &str) -> Option<Vec<String>> {
 
 /// The relation a `DROP TABLE` names, or `None` when the statement is malformed.
 pub fn parse_drop_table(sql: &str) -> Result<(String, bool), String> {
+    drop_table_parts(sql).map(|(name, if_exists, _)| (name, if_exists))
+}
+
+/// Whether a `DROP TABLE` of one table ends in `FORCE`: the table goes though
+/// it is not open (`Database::drop_unopened`).
+pub(crate) fn drop_is_forced(sql: &str) -> bool {
+    drop_table_parts(sql).is_ok_and(|(_, _, forced)| forced)
+}
+
+/// [`parse_drop_table`], and whether the statement ends in `FORCE`.
+fn drop_table_parts(sql: &str) -> Result<(String, bool, bool), String> {
     let sql = sql.trim().trim_end_matches(';');
     let upper = sql.to_ascii_uppercase();
     if !upper.starts_with("DROP TABLE") {
@@ -1096,7 +1389,8 @@ pub fn parse_drop_table(sql: &str) -> Result<(String, bool), String> {
     }
 
     // The name runs to the first space outside quotes: `"my table"` and
-    // `"s"."t"` whole. After it only `CASCADE` or `RESTRICT` may stand.
+    // `"s"."t"` whole. After it only `CASCADE` or `RESTRICT` may stand, and
+    // `FORCE` last.
     // Anything else was ignored, and `DROP TABLE t junk` dropped `t` where
     // PostgreSQL answers a syntax error (protocheck's wire fuzzer).
     let bytes = rest.as_bytes();
@@ -1131,7 +1425,9 @@ pub fn parse_drop_table(sql: &str) -> Result<(String, bool), String> {
         }
     }
     let tail = rest[end..].trim();
-    if !(tail.is_empty() || tail.eq_ignore_ascii_case("CASCADE") || tail.eq_ignore_ascii_case("RESTRICT")) {
+    let mut words: Vec<&str> = tail.split_whitespace().collect();
+    let forced = words.pop_if(|last| last.eq_ignore_ascii_case("FORCE")).is_some();
+    if !(words.is_empty() || matches!(words[..], [w] if w.eq_ignore_ascii_case("CASCADE") || w.eq_ignore_ascii_case("RESTRICT"))) {
         return Err(syntax_error_near(tail));
     }
     // An unquoted name cannot start with a digit: `1_pg` is a number and a
@@ -1141,7 +1437,7 @@ pub fn parse_drop_table(sql: &str) -> Result<(String, bool), String> {
         return Err(syntax_error_near(last));
     }
 
-    Ok((bare_name(name), if_exists))
+    Ok((bare_name(name), if_exists, forced))
 }
 
 /// PostgreSQL's wording for a statement that goes wrong at `text`.
@@ -1191,11 +1487,11 @@ pub fn using_index_constraint(sql: &str) -> Option<(String, Option<String>, Vec<
         return None;
     }
     let mut i = 2;
-    if is(i, "ONLY") {
-        i += 1;
-    }
     if is(i, "IF") && is(i + 1, "EXISTS") {
         i += 2;
+    }
+    if is(i, "ONLY") {
+        i += 1;
     }
     let unquote = |w: &str| -> String {
         let last = w.rsplit('.').next().unwrap_or(w);
@@ -1204,7 +1500,8 @@ pub fn using_index_constraint(sql: &str) -> Option<(String, Option<String>, Vec<
     let table_word = *words.get(i)?;
     let table = unquote(table_word);
     // The actions: the text after the table's name.
-    let at = text.find(table_word)? + table_word.len();
+    // (Counted, not searched for: a table `t` is in the word `ALTER` too.)
+    let at = (0..=i).try_fold(0, |at, _| token_at(text, at).map(|(_, next)| next))?;
     let head = &text[..at];
     let mut others = Vec::new();
     let mut constraints = Vec::new();
@@ -1249,73 +1546,83 @@ pub fn using_index_constraint(sql: &str) -> Option<(String, Option<String>, Vec<
     Some((table, rest, constraints))
 }
 
-pub fn serial_add_column(sql: &str) -> Option<(String, String)> {
-    let trimmed = sql.trim().trim_end_matches(';').trim();
-    // Asked of every statement: a 100 KB `INSERT` is not split into words
-    // to learn that it is not an `ALTER`.
-    if !crate::core::sql_scan::starts_with_keyword(trimmed, "ALTER") {
+/// What is written behind the columns of a `CREATE [UNIQUE] INDEX` and is
+/// none of its clauses, or is not where that clause goes (`(a) DEFERRABLE`).
+/// What reads the statement looks for the clauses it knows and passes over
+/// the rest, so an index was made that is not the one asked for.
+pub fn misplaced_in_index(sql: &str) -> Option<String> {
+    use crate::core::rql::lock_set::{Tok, is_kw, tokens_spanned};
+    if !crate::core::sql_scan::starts_with_keyword(crate::core::sql_scan::after_leading_comments(sql).trim_start(), "CREATE") {
         return None;
     }
-    let words: Vec<&str> = trimmed.split_whitespace().collect();
-    let upper: Vec<String> = words.iter().map(|w| w.to_ascii_uppercase()).collect();
-    if upper.first().map(String::as_str) != Some("ALTER") || upper.get(1).map(String::as_str) != Some("TABLE") {
-        return None;
-    }
-    if crate::core::sql_scan::split_top_level(trimmed, b',').len() != 1 {
-        return None;
-    }
-    let mut i = 2;
-    let mut head = vec!["ALTER", "TABLE"];
-    for w in ["IF", "EXISTS", "ONLY"] {
-        if upper.get(i).map(String::as_str) == Some(w) {
-            head.push(words[i]);
-            i += 1;
-        }
-    }
-    let table = *words.get(i)?;
-    head.push(table);
-    i += 1;
-    if upper.get(i).map(String::as_str) != Some("ADD") {
-        return None;
-    }
-    i += 1;
-    if upper.get(i).map(String::as_str) == Some("COLUMN") {
-        i += 1;
-    }
-    let mut if_not_exists = "";
-    if upper.get(i).map(String::as_str) == Some("IF") && upper.get(i + 1).map(String::as_str) == Some("NOT") {
-        if_not_exists = "IF NOT EXISTS ";
-        i += 3;
-    }
-    let column = *words.get(i)?;
-    let kind = crate::core::rql::sequence::serial_type(words.get(i + 1)?)?;
-    let int = match kind {
-        DbType::I16 => "smallint",
-        DbType::I64 => "bigint",
-        _ => "integer",
+    let (toks, spans) = tokens_spanned(sql);
+    let kw = |i: usize, w: &str| toks.get(i).is_some_and(|t| is_kw(t, w));
+    let open = |i: usize| matches!(toks.get(i), Some(Tok::Punct('(')));
+    // Behind the group that opens at `i`.
+    let behind = |i: usize| {
+        let mut depth = 0usize;
+        (i..toks.len()).find_map(|k| {
+            match &toks[k] {
+                Tok::Punct('(') => depth += 1,
+                Tok::Punct(')') => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            (depth == 0).then_some(k + 1)
+        })
     };
-    let rest = words[i + 2..].join(" ");
-    let sequence = crate::core::rql::sequence::sequence_name(&bare_name(table), &bare_name(column));
-    Some((
-        format!("CREATE SEQUENCE IF NOT EXISTS {sequence}"),
-        format!(
-            "{} ADD COLUMN {if_not_exists}{column} {int} NOT NULL DEFAULT nextval('{sequence}'){}{}",
-            head.join(" "),
-            if rest.is_empty() { "" } else { " " },
-            rest
-        ),
-    ))
+    if !(kw(1, "INDEX") || (kw(1, "UNIQUE") && kw(2, "INDEX"))) {
+        return None;
+    }
+    let on = (2..toks.len()).find(|&i| kw(i, "ON"))?;
+    let columns = (on..toks.len()).find(|&i| open(i))?;
+    // A conversion to a partitioned table, which reads its own words.
+    if kw(columns - 1, "PARTITION") {
+        return None;
+    }
+    let mut i = behind(columns)?;
+    if kw(i, "INCLUDE") && open(i + 1) {
+        i = behind(i + 1)?;
+    }
+    if kw(i, "NULLS") {
+        i += match (kw(i + 1, "DISTINCT"), kw(i + 1, "NOT") && kw(i + 2, "DISTINCT")) {
+            (true, _) => 2,
+            (_, true) => 3,
+            _ => 0,
+        };
+    }
+    if kw(i, "WITH") && open(i + 1) {
+        i = behind(i + 1)?;
+    }
+    if kw(i, "TABLESPACE") && matches!(toks.get(i + 1), Some(Tok::Word { .. })) {
+        i += 2;
+    }
+    if kw(i, "WHERE") || matches!(toks.get(i), Some(Tok::Punct(';'))) {
+        return None;
+    }
+    let word = sql.get(spans.get(i)?.clone())?;
+    Some(format!("syntax error at or near \"{word}\""))
 }
 
 /// `None` when the statement is not one.
 pub fn unique_index_as_constraint(sql: &str) -> Option<String> {
-    let trimmed = sql.trim().trim_end_matches(';');
-    let upper = trimmed.to_ascii_uppercase();
-    if !upper.starts_with("CREATE UNIQUE INDEX") {
+    use crate::core::sql_scan::starts_with_keyword;
+    if !starts_with_keyword(sql.trim_start(), "CREATE") {
         return None;
     }
-
-    let after = &trimmed["CREATE UNIQUE INDEX".len()..];
+    // `CREATE /* … */ UNIQUE INDEX`: a comment is blanks.
+    let plain = match sql.contains("/*") || sql.contains("--") {
+        true => std::borrow::Cow::Owned(crate::core::rql::lexer_s1::strip_sql_comments(sql)),
+        false => std::borrow::Cow::Borrowed(sql),
+    };
+    let trimmed = plain.trim().trim_end_matches(';');
+    let mut after = trimmed;
+    for word in ["CREATE", "UNIQUE", "INDEX"] {
+        after = after.trim_start();
+        if !starts_with_keyword(after, word) {
+            return None;
+        }
+        after = &after[word.len()..];
+    }
     // `CONCURRENTLY` changes how PostgreSQL builds the index, not what it
     // enforces.
     let after = {
@@ -1401,8 +1708,7 @@ pub fn unique_index_as_constraint(sql: &str) -> Option<String> {
         Some(at) => Some(tail[at + "WHERE".len()..].trim()).filter(|p| !p.is_empty()),
         None => None,
     };
-    // `… (cols) NULLS NOT DISTINCT` is carried for the constraint to refuse:
-    // dropped here, the index enforced NULLs as distinct.
+    // `… (cols) NULLS NOT DISTINCT` is carried into the constraint.
     let nulls = tail[..where_at.unwrap_or(tail.len())]
         .split_whitespace()
         .map(|w| w.to_ascii_uppercase())
@@ -1453,7 +1759,7 @@ fn matching_close(text: &str) -> Option<usize> {
     None
 }
 
-/// PostgreSQL's `ANALYZE [VERBOSE | (options)] [table [(columns)], …]`
+/// PostgreSQL's `ANALYZE [VERBOSE | (options)] [[ONLY] table [*] [(columns)], …]`
 /// (or `ANALYSE`), which the engine accepts without acting on: `None` for
 /// any other statement, `Some(Ok(tables))` for the tables it names, as
 /// written (unquoted names folded to lower case, quoted ones kept), and
@@ -1495,6 +1801,20 @@ pub fn parse_analyze(sql: &str) -> Option<Result<Vec<String>, String>> {
     ];
     let mut tables = Vec::new();
     while !rest.is_empty() {
+        // `ONLY t` and `ONLY (t)`: the partitions of `t` are left out, which
+        // asks nothing here.
+        let only = crate::core::sql_scan::starts_with_keyword(rest, "ONLY");
+        let mut bracketed = false;
+        if only {
+            rest = rest["ONLY".len()..].trim_start();
+            if let Some(inner) = rest.strip_prefix('(') {
+                bracketed = true;
+                rest = inner.trim_start();
+            }
+            if rest.is_empty() {
+                return Some(Err("syntax error at end of input".into()));
+            }
+        }
         // One name, possibly qualified, each part quoted or not.
         let mut name = String::new();
         loop {
@@ -1551,6 +1871,15 @@ pub fn parse_analyze(sql: &str) -> Option<Result<Vec<String>, String>> {
             }
         }
         rest = rest.trim_start();
+        if bracketed {
+            let Some(after) = rest.strip_prefix(')') else {
+                let near = rest.split_whitespace().next().unwrap_or("end of input");
+                return Some(Err(format!("syntax error at or near \"{near}\"")));
+            };
+            rest = after.trim_start();
+        } else if !only && let Some(after) = rest.strip_prefix('*') {
+            rest = after.trim_start();
+        }
         // A column list, which names columns of that table.
         if let Some(inner) = rest.strip_prefix('(') {
             let Some(close) = inner.find(')') else {
@@ -1646,6 +1975,71 @@ pub fn no_op_reason(sql: &str) -> Option<&'static str> {
 
 #[cfg(test)]
 mod tests {
+    /// `USING` reads the rows of before the statement: refused where it would
+    /// read what an action before it wrote.
+    #[test]
+    fn a_using_does_not_read_what_the_statement_changed() {
+        for (actions, taken) in [
+            ("ALTER v TYPE INT USING w, ALTER w TYPE INT USING v", false),
+            ("ALTER v TYPE BIGINT, ALTER w TYPE INT USING w + v", false),
+            ("ALTER v TYPE BIGINT, ALTER v TYPE INT", false),
+            ("ALTER w TYPE INT USING w + v, ALTER v TYPE BIGINT", true),
+            ("ALTER v TYPE INT USING v + 1, ALTER w TYPE TEXT USING 'v' || w", true),
+            ("ALTER v SET NOT NULL, ALTER w TYPE INT USING v", true),
+        ] {
+            let parsed = super::parse_alter_table_actions(&format!("ALTER TABLE t {actions}"));
+            assert_eq!(parsed.is_ok(), taken, "{actions}: {parsed:?}");
+            assert!(taken || parsed.unwrap_err().starts_with("0A000"), "{actions}");
+        }
+    }
+
+    /// The words of a `CHECK` say nothing about the column itself.
+    #[test]
+    fn a_check_does_not_make_an_added_column_not_null() {
+        for (sql, want) in [
+            ("ALTER TABLE t ADD COLUMN u INT CHECK (u IS NOT NULL OR id = 1)", true),
+            ("ALTER TABLE t ADD COLUMN u INT CONSTRAINT c CHECK (u IS NOT NULL) CHECK (u > 0)", true),
+            ("ALTER TABLE t ADD COLUMN u INT CHECK (u > 0) NOT NULL", false),
+        ] {
+            let a = parse_alter_table(sql).unwrap();
+            assert!(matches!(a.action, AlterAction::AddColumn { nullable, .. } if nullable == want), "{sql}");
+        }
+    }
+
+    /// What a column-only table is asked under.
+    #[test]
+    fn a_column_only_table_is_asked_clause_by_clause() {
+        let label = |sql: &str| parse_alter_table(sql).unwrap().action.column_only_label(&[]);
+        for (clause, want) in [
+            ("ALTER COLUMN v SET NOT NULL", "SET NOT NULL"),
+            ("ALTER v DROP NOT NULL", "DROP NOT NULL"),
+            ("ALTER COLUMN v SET STATISTICS 100", "ALTER COLUMN SETTING"),
+            ("ALTER COLUMN v SET (n_distinct = 5)", "ALTER COLUMN SETTING"),
+            ("ALTER COLUMN v ADD GENERATED ALWAYS AS IDENTITY", "ALTER COLUMN IDENTITY"),
+            ("ALTER COLUMN v TYPE BIGINT", "ALTER COLUMN TYPE"),
+            ("ALTER COLUMN v SET DATA TYPE BIGINT", "ALTER COLUMN TYPE"),
+            ("ALTER COLUMN v DROP EXPRESSION", "DROP EXPRESSION"),
+            ("ALTER COLUMN v SET EXPRESSION AS (id + 1)", "SET EXPRESSION"),
+            ("ADD CONSTRAINT i UNIQUE (v) AS INDEX", "UNIQUE INDEX"),
+            ("ADD CONSTRAINT i UNIQUE (v) AS INDEX WHERE v > 0", "UNIQUE INDEX"),
+            ("ADD CONSTRAINT i UNIQUE (v)", "ADD KEY"),
+            ("ADD CHECK (v > 0)", "ADD CHECK"),
+            ("ADD CHECK(v > 0)", "ADD CHECK"),
+            ("ADD unique(v)", "ADD KEY"),
+            ("ADD PRIMARY KEY(v)", "ADD KEY"),
+            ("ADD CONSTRAINT \"my check\" CHECK (v > 0)", "ADD CHECK"),
+            ("ADD CONSTRAINT \"check\" UNIQUE (v)", "ADD KEY"),
+            ("ADD CONSTRAINT IF NOT EXISTS k PRIMARY KEY (v)", "ADD KEY"),
+            ("ADD CONSTRAINT k UNIQUE USING INDEX i", "CONSTRAINT"),
+            ("ADD FOREIGN KEY (v) REFERENCES p", "ADD FOREIGN KEY"),
+            ("ADD CONSTRAINT \"foreign\" FOREIGN KEY (v) REFERENCES p (id) NOT VALID", "ADD FOREIGN KEY"),
+            ("DROP CONSTRAINT c", "DROP CONSTRAINT"),
+            ("DROP COLUMN v", "DROP COLUMN"),
+        ] {
+            assert_eq!(label(&format!("ALTER TABLE t {clause}")), want, "{clause}");
+        }
+    }
+
     /// `SET NOT NULL` is the nullability arm, never `SET DEFAULT`: matched as
     /// the bare `SET` that `SET DEFAULT` leaves, it dropped the column's
     /// default and enforced nothing.
@@ -1728,6 +2122,13 @@ mod tests {
             assert!(message.contains("EXPLAIN ANALYZE"), "{sql:?}: {message}");
         }
         assert!(matches!(parse_analyze("ANALYZE t u"), Some(Err(_))));
+        assert_eq!(
+            parse_analyze("ANALYZE VERBOSE ONLY a (x), only (public.b), c *, \"only\""),
+            Some(Ok(["a", "b", "c", "only"].map(String::from).to_vec()))
+        );
+        for sql in ["ANALYZE ONLY", "ANALYZE ONLY (a", "ANALYZE ONLY a *"] {
+            assert!(matches!(parse_analyze(sql), Some(Err(_))), "{sql}");
+        }
         assert_eq!(parse_analyze("ANALYZED"), None);
         assert_eq!(parse_analyze("EXPLAIN ANALYZE SELECT 1"), None);
         // Still the no-op, so the PostgreSQL listener answers it, and only it.
@@ -1785,12 +2186,44 @@ mod tests {
         assert_eq!(actions.len(), 1);
     }
 
+    /// Breaks when the words of a literal are cut at the spaces in it.
+    #[test]
+    fn the_spaces_of_a_literal_are_kept() {
+        let actions = parse_alter_table_actions(
+            "ALTER TABLE t  ALTER s\n TYPE text USING replace(s, 'a  b',  'it''s\n\tc'), ALTER s SET DEFAULT 'x   y'",
+        )
+        .unwrap();
+        assert!(
+            matches!(&actions[0].action, AlterAction::AlterColumn { name, detail }
+                if name == "s" && detail == "TYPE text USING replace(s, 'a  b', 'it''s\n\tc')"),
+            "{actions:?}"
+        );
+        assert!(
+            matches!(&actions[1].action, AlterAction::SetDefault { expression: Some(e), .. } if e == "'x   y'"),
+            "{actions:?}"
+        );
+    }
+
     #[test]
     fn a_single_action_still_parses() {
         let actions =
             parse_alter_table_actions(r#"ALTER TABLE "users" ADD COLUMN "nickname" TEXT"#).unwrap();
         assert_eq!(actions.len(), 1);
         assert_eq!(actions[0].table_name, "users");
+    }
+
+    #[test]
+    fn a_rename_is_not_one_of_several_changes() {
+        for (actions, near) in [
+            ("RENAME TO u, ADD COLUMN c INT", ","),
+            ("RENAME a TO z, RENAME b TO y", ","),
+            ("ADD COLUMN c INT, rename a to z", "rename"),
+            ("ADD COLUMN c INT, RENAME CONSTRAINT k TO l", "RENAME"),
+        ] {
+            let told = parse_alter_table_actions(&format!("ALTER TABLE t {actions}")).unwrap_err();
+            assert_eq!(told, format!("42601: syntax error at or near \"{near}\""), "{actions}");
+        }
+        assert_eq!(parse_alter_table_actions("ALTER TABLE t RENAME a TO z").unwrap().len(), 1);
     }
 
     #[test]
@@ -1962,7 +2395,16 @@ mod tests {
                 .action,
             AlterAction::DropColumn {
                 name: "c".into(),
-                if_exists: false
+                if_exists: false,
+                cascade: false
+            }
+        );
+        assert_eq!(
+            parse_alter_table("ALTER TABLE t DROP c CASCADE").unwrap().action,
+            AlterAction::DropColumn {
+                name: "c".into(),
+                if_exists: false,
+                cascade: true
             }
         );
         assert_eq!(
@@ -1971,7 +2413,8 @@ mod tests {
                 .action,
             AlterAction::DropColumn {
                 name: "c".into(),
-                if_exists: true
+                if_exists: true,
+                cascade: false
             }
         );
         assert_eq!(
@@ -2044,6 +2487,17 @@ mod tests {
         // Trailing words were ignored and the table dropped.
         assert!(parse_drop_table("DROP TABLE t junk").is_err());
         assert!(parse_drop_table("DROP TABLE IF EXISTS t1  at").is_err());
+        for (sql, forced) in [
+            ("DROP TABLE t FORCE", Some(true)),
+            ("drop table if exists t cascade force;", Some(true)),
+            ("DROP TABLE t CASCADE", Some(false)),
+            ("DROP TABLE force", Some(false)),
+            ("DROP TABLE t FORCE CASCADE", None),
+            ("DROP TABLE t FORCE FORCE", None),
+        ] {
+            assert_eq!(parse_drop_table(sql).is_ok(), forced.is_some(), "{sql}");
+            assert_eq!(drop_is_forced(sql), forced == Some(true), "{sql}");
+        }
         assert!(parse_drop_table("DROP TABLE IF EXISTS 1_pg").is_err());
         assert!(parse_drop_table("DROP TABLE IF t").is_err());
         // A control byte or symbol inside an unquoted name: the lock set
@@ -2101,15 +2555,6 @@ mod tests {
             unique_index_as_constraint("CREATE UNIQUE INDEX idx ON t (a, b)").as_deref(),
             Some("ALTER TABLE t ADD CONSTRAINT idx UNIQUE (a, b) AS INDEX")
         );
-        assert_eq!(
-            serial_add_column("alter TABLE seed_assignment add COLUMN id serial PRIMARY key"),
-            Some((
-                "CREATE SEQUENCE IF NOT EXISTS seed_assignment_id_seq".to_string(),
-                "ALTER TABLE seed_assignment ADD COLUMN id integer NOT NULL DEFAULT nextval('seed_assignment_id_seq') PRIMARY key".to_string()
-            ))
-        );
-        assert_eq!(serial_add_column("ALTER TABLE t ADD COLUMN n bigint"), None);
-        assert_eq!(serial_add_column("ALTER TABLE t ADD COLUMN a serial, ADD COLUMN b int"), None);
         // pg_dump's qualified, quoted table.
         assert_eq!(
             unique_index_as_constraint("CREATE UNIQUE INDEX \"UQE_user_email\" ON public.\"user\" USING btree (email)").as_deref(),
@@ -2143,6 +2588,31 @@ mod tests {
         );
     }
 
+    /// Breaks when an index is made with words behind its columns that say
+    /// nothing of an index.
+    #[test]
+    fn what_is_behind_an_index_is_its_clauses() {
+        for (behind, word) in [
+            ("", None),
+            (";", None),
+            (" include (b) nulls not distinct with (fillfactor = 70) tablespace pg_default where a > 0", None),
+            (" NULLS DISTINCT /* x */ WHERE (a > 0) IS TRUE", None),
+            (" deferrable", Some("deferrable")),
+            (" nulls first", Some("nulls")),
+            (" with (fillfactor = 70) include (b)", Some("include")),
+            (" (b)", Some("(")),
+            (" \"x\"", Some("\"x\"")),
+        ] {
+            for head in ["CREATE UNIQUE INDEX i ON t (a, lower(b))", "create index concurrently on only s.t using btree (a)"] {
+                let said = word.map(|w| format!("syntax error at or near \"{w}\""));
+                assert_eq!(misplaced_in_index(&format!("{head}{behind}")), said, "{head}{behind}");
+            }
+        }
+        for other in ["CREATE INDEX p ON t USING partition (a) WITH (partitions = 4)", "CREATE TABLE t (a int) x", "DROP INDEX i"] {
+            assert_eq!(misplaced_in_index(other), None, "{other}");
+        }
+    }
+
     #[test]
     fn a_partial_unique_index_keeps_its_predicate() {
         // It used to be a declared no-op, so duplicates PostgreSQL rejects
@@ -2174,10 +2644,9 @@ mod tests {
             ["CONSTRAINT \"e_u\" UNIQUE (\"e\")"]
         );
         assert_eq!(keys("ALTER TABLE t ADD f INT PRIMARY KEY"), ["PRIMARY KEY (\"f\")"]);
-        assert!(
-            parse_alter_table_actions("ALTER TABLE t ADD COLUMN a INT, ADD COLUMN b TEXT UNIQUE NULLS NOT DISTINCT")
-                .unwrap_err()
-                .contains("not supported")
+        assert_eq!(
+            keys("ALTER TABLE t ADD COLUMN a INT, ADD COLUMN b TEXT CONSTRAINT u UNIQUE NULLS NOT DISTINCT"),
+            ["CONSTRAINT \"u\" UNIQUE NULLS NOT DISTINCT (\"b\")"]
         );
         assert_eq!(
             keys("ALTER TABLE t ADD COLUMN p INT REFERENCES par (id) ON DELETE CASCADE UNIQUE CHECK (p > 0)"),
@@ -2205,8 +2674,7 @@ mod tests {
         // Written both ways, it is the one key.
         assert_eq!(keys("ALTER TABLE t ADD COLUMN k INT PRIMARY KEY UNIQUE"), ["PRIMARY KEY (\"k\")"]);
         assert!(keys("ALTER TABLE t ADD COLUMN unique_id INT").is_empty());
-        // `NULLS NOT DISTINCT` travels to the constraint, which refuses it;
-        // dropped here, the index enforced NULLs as distinct.
+        // `NULLS NOT DISTINCT` travels to the constraint.
         assert_eq!(
             unique_index_as_constraint("CREATE UNIQUE INDEX i ON t (a, b) nulls not distinct WHERE c").as_deref(),
             Some("ALTER TABLE t ADD CONSTRAINT i UNIQUE (a, b) AS INDEX NULLS NOT DISTINCT WHERE c")

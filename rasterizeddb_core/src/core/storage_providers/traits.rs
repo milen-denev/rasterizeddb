@@ -214,6 +214,14 @@ pub trait StorageIO: Clone + Sync + Send + 'static {
         async move { (self.append_data_returning_offset(buffer, true).await, 0) }
     }
 
+    /// The failure a write already made in `txn` left for its commit to
+    /// report, if one did, without taking it. For a writer about to name what
+    /// it wrote in another file: a pointer to a refused row need not be written
+    /// at all.
+    fn refused_in_txn(&self, _txn: u64) -> Option<std::io::Error> {
+        None
+    }
+
     /// Whether [`StorageIO::write_data_txn`] holds its bytes back until its
     /// transaction commits (`true`), so an abort or a failure before the
     /// commit leaves the old bytes; or applies them at once (`false`), where
@@ -229,7 +237,8 @@ pub trait StorageIO: Clone + Sync + Send + 'static {
     /// spot. Only for an overwrite a power cut cannot tear and whose bytes
     /// mean nothing until their transaction's outcome is recorded: a row
     /// pointer's `xmax` stamp lying inside one disk sector
-    /// (`RowPointer::stamps_ahead`). Storage with no such path writes as
+    /// (`RowPointer::stamps_ahead`), or one of bytes nothing reads any more
+    /// (`RowPointer::fill_extent`). Storage with no such path writes as
     /// `write_data_txn` does.
     fn write_data_txn_ahead(
         &self,
@@ -238,6 +247,25 @@ pub trait StorageIO: Clone + Sync + Send + 'static {
         buffer: &[u8],
     ) -> impl Future<Output = u64> + Send + Sync {
         self.write_data_txn(txn, position, buffer)
+    }
+
+    /// [`StorageIO::write_data_txn_ahead`] of several writes, each an offset
+    /// and a length, whose bytes follow one another in `bytes`. Storage that
+    /// can logs and applies them together.
+    fn write_run_txn_ahead(
+        &self,
+        txn: u64,
+        writes: &[(u64, u32)],
+        bytes: &[u8],
+    ) -> impl Future<Output = ()> + Send + Sync {
+        async move {
+            let mut from = 0usize;
+            for (position, len) in writes {
+                let to = from + *len as usize;
+                self.write_data_txn_ahead(txn, *position, &bytes[from..to]).await;
+                from = to;
+            }
+        }
     }
 
     /// [`StorageIO::write_data_txn_ahead`] for a write that may also lie
@@ -340,6 +368,14 @@ pub trait StorageIO: Clone + Sync + Send + 'static {
     }
 
     fn get_len(&self) -> impl Future<Output = u64> + Send + Sync;
+
+    /// Stretches of the file, as (start, length), that hold bytes nothing
+    /// accounts for: found past the counted end since the server started. No
+    /// row is written there and no compaction runs over them, so that they
+    /// can be looked at.
+    fn unaccounted(&self) -> Vec<(u64, u64)> {
+        Vec::new()
+    }
 
     fn exists(location: &str, table_name: &str) -> bool;
 

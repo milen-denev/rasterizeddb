@@ -138,8 +138,51 @@ pub fn take_refusal() -> Option<String> {
     REFUSAL.with(|r| r.borrow_mut().take())
 }
 
+/// PostgreSQL's 42804 for `value`, a constant no string, where its own type
+/// has no assignment to the column's: `true` for an integer, `5` for a date.
+/// (`None` for a MySQL or SQL Server client, whose servers convert.)
+pub(super) fn constant_mismatch(field: &SchemaField, value: &str) -> Option<String> {
+    let value = value.trim();
+    let number = value.strip_prefix(['-', '+']).unwrap_or(value);
+    let from = if value.eq_ignore_ascii_case("TRUE") || value.eq_ignore_ascii_case("FALSE") {
+        "boolean"
+    } else if !number.starts_with(|c: char| c.is_ascii_digit()) || number.parse::<f64>().is_err() {
+        return None;
+    } else {
+        match number.parse::<i64>() {
+            Ok(n) if n <= i64::from(i32::MAX) => "integer",
+            Ok(_) => "bigint",
+            Err(_) => "numeric",
+        }
+    };
+    let takes = match field.db_type {
+        DbType::BOOL => from == "boolean",
+        DbType::DATE | DbType::DATETIME | DbType::TIME | DbType::TIMETZ | DbType::INTERVAL | DbType::UUID | DbType::BYTEA => false,
+        _ => !is_number(&field.db_type) || from != "boolean",
+    };
+    (!takes && !crate::core::statement_clock::front_end()).then(|| of_type(field, from))
+}
+
+fn of_type(field: &SchemaField, from: &str) -> String {
+    let to = match field.literal_type() {
+        DbType::DATETIME => "timestamp with time zone",
+        DbType::TIMESTAMP => "timestamp without time zone",
+        DbType::TIME => "time without time zone",
+        other => crate::core::value_codec::pg_input_type_name(&other),
+    };
+    format!("column \"{}\" is of type {to} but expression is of type {from}", field.name)
+}
+
+fn is_number(db_type: &DbType) -> bool {
+    matches!(
+        db_type,
+        DbType::I8 | DbType::I16 | DbType::I32 | DbType::I64 | DbType::I128 | DbType::U8 | DbType::U16 | DbType::U32
+            | DbType::U64 | DbType::U128 | DbType::F32 | DbType::F64 | DbType::DECIMAL
+    )
+}
+
 fn note_refusal(field: &SchemaField, value: &str) {
-    let message = crate::core::value_codec::refusal_for_column(field, value);
+    let message = constant_mismatch(field, value).unwrap_or_else(|| crate::core::value_codec::refusal_for_column(field, value));
     REFUSAL.with(|r| *r.borrow_mut() = Some(message));
 }
 
@@ -198,14 +241,7 @@ fn value_to_mb(value_str: &str, db_type: &DbType) -> Option<MemoryBlock> {
 
     #[inline(always)]
     fn parse_postgres_bool(s: &str) -> Option<u8> {
-        // PostgreSQL accepts many inputs for bool:
-        // https://www.postgresql.org/docs/current/datatype-boolean.html
-        let lower = s.trim().to_ascii_lowercase();
-        match lower.as_str() {
-            "true" | "t" | "yes" | "y" | "on" | "1" => Some(1),
-            "false" | "f" | "no" | "n" | "off" | "0" => Some(0),
-            _ => None,
-        }
+        crate::core::value_codec::parse_bool(s).map(u8::from)
     }
 
     // An unquoted NULL is the keyword; `'NULL'` is a four-character string.
@@ -320,6 +356,7 @@ fn value_to_mb(value_str: &str, db_type: &DbType) -> Option<MemoryBlock> {
         // what they accept. An unparsable literal yields an empty block rather
         // than a plausible-looking zero value.
         // `TIMESTAMP` is a `timestamp` column's literal: its zone is discarded.
+        // Without quotes a number is a count of microseconds.
         DbType::DATETIME | DbType::TIMESTAMP | DbType::UUID | DbType::INET | DbType::CIDR | DbType::DECIMAL => {
             match crate::core::value_codec::encode_written_literal(db_type, value_str) {
                 Some(bytes) => {
@@ -431,6 +468,7 @@ fn value_to_mb(value_str: &str, db_type: &DbType) -> Option<MemoryBlock> {
         | DbType::HALFVEC
         | DbType::SPARSEVEC
         | DbType::TSVECTOR
+        | DbType::RECORD
         | DbType::POLYGON
         | DbType::CIRCLE
         | DbType::INT4RANGE
@@ -439,6 +477,9 @@ fn value_to_mb(value_str: &str, db_type: &DbType) -> Option<MemoryBlock> {
         | DbType::TSRANGE
         | DbType::TSTZRANGE
         | DbType::DATERANGE => {
+            if crate::core::value_codec::number_for_a_date(db_type, value_str) {
+                return None;
+            }
             // `unquote_sql`, exactly as `STRING` above uses it, and for the
             // same reason: a quote inside the literal is written doubled and
             // has to be collapsed back to one. Merely stripping the outer pair
@@ -593,9 +634,9 @@ pub fn assignments_of_insert(sql: &str) -> Option<Vec<(String, String)>> {
 
     let columns_open = sql.find('(')?;
     let columns_close = matching_paren(sql, columns_open)?;
-    let columns: Vec<String> = sql[columns_open + 1..columns_close]
-        .split(',')
-        .map(|c| c.trim().trim_matches('"').to_string())
+    let columns: Vec<String> = column_items(&sql[columns_open + 1..columns_close])
+        .into_iter()
+        .map(|c| c.trim_matches('"').to_string())
         .filter(|c| !c.is_empty())
         .collect();
 
@@ -665,7 +706,7 @@ pub fn without_insert_assignments(sql: &str, names: &[String]) -> Option<String>
     let values_at = find_word(head, "VALUES", columns_close)?;
     let values_open = head[values_at..].find('(')? + values_at;
     let values_close = matching_paren(head, values_open)?;
-    let columns: Vec<&str> = head[columns_open + 1..columns_close].split(',').map(str::trim).collect();
+    let columns = column_items(&head[columns_open + 1..columns_close]);
     let values = split_values(&head[values_open + 1..values_close]);
     if columns.len() != values.len() {
         return None;
@@ -689,6 +730,61 @@ pub fn without_insert_assignments(sql: &str, names: &[String]) -> Option<String>
         out.push_str(returning);
     }
     Some(out)
+}
+
+/// The one-row `INSERT` with each of `supplied` as the value of its column:
+/// in place of what is written for it, or added at the end; `None` when it
+/// does not have the shape [`assignments_of_insert`] reads.
+pub(crate) fn with_insert_values(sql: &str, supplied: &[(String, String)]) -> Option<String> {
+    let (head, returning) = match returning_split(sql) {
+        Some((head, tail)) => (head, Some(tail)),
+        None => (sql, None),
+    };
+    let columns_open = head.find('(')?;
+    let columns_close = matching_paren(head, columns_open)?;
+    let values_at = find_word(head, "VALUES", columns_close)?;
+    let values_open = head[values_at..].find('(')? + values_at;
+    let values_close = matching_paren(head, values_open)?;
+    let mut columns: Vec<String> = column_items(&head[columns_open + 1..columns_close]).into_iter().map(str::to_string).collect();
+    let mut values = split_values(&head[values_open + 1..values_close]);
+    if columns.len() != values.len() {
+        return None;
+    }
+    for (name, value) in supplied {
+        match columns.iter().position(|c| c.trim_matches('"').eq_ignore_ascii_case(name)) {
+            Some(at) => values[at] = value.clone(),
+            None => {
+                columns.push(quote_identifier(name));
+                values.push(value.clone());
+            }
+        }
+    }
+    let mut out = String::with_capacity(sql.len() + 32 * supplied.len());
+    out.push_str(&head[..=columns_open]);
+    out.push_str(&columns.join(", "));
+    out.push_str(&head[columns_close..=values_open]);
+    out.push_str(&values.join(", "));
+    out.push_str(&head[values_close..]);
+    if let Some(returning) = returning {
+        out.push_str(" RETURNING ");
+        out.push_str(returning);
+    }
+    Some(out)
+}
+
+/// The `INSERT … VALUES` `sql`, which names its columns, with `OVERRIDING
+/// SYSTEM VALUE`; `None` where it does not read so.
+pub(crate) fn overriding_system_value(sql: &str) -> Option<String> {
+    let columns_close = matching_paren(sql, sql.find('(')?)?;
+    let values_at = find_word(sql, "VALUES", columns_close)?;
+    Some(format!("{} OVERRIDING SYSTEM VALUE {}", sql[..values_at].trim_end(), &sql[values_at..]))
+}
+
+/// The names of a column list, each as written and trimmed. A comma in
+/// quotes is part of a name (`"sel,ect"`): split at it, the name was two
+/// columns the table does not have.
+fn column_items(list: &str) -> Vec<&str> {
+    crate::core::sql_scan::split_top_level(list, b',')
 }
 
 /// Index of the parenthesis closing the one at `open`, ignoring quoted text
@@ -769,8 +865,9 @@ pub fn named_columns(sql: &str) -> Option<Vec<String>> {
         return None;
     }
     Some(
-        list.split(',')
-            .map(|s| s.trim().trim_matches('"').trim_matches('\'').to_string())
+        column_items(list)
+            .into_iter()
+            .map(|s| s.trim_matches('"').trim_matches('\'').to_string())
             .filter(|s| !s.is_empty())
             .collect(),
     )
@@ -797,11 +894,8 @@ pub fn canonical_column_list(sql: &str, schema: &[SchemaField]) -> Option<String
     let live = || schema.iter().filter(|f| !f.is_deleted);
     let mut out = String::new();
     let mut from = 0usize;
-    let mut at = open + 1;
-    for item in trimmed[open + 1..close].split(',') {
-        let span_start = at + (item.len() - item.trim_start().len());
-        let name = item.trim();
-        at += item.len() + 1;
+    for name in column_items(&trimmed[open + 1..close]) {
+        let span_start = name.as_ptr() as usize - trimmed.as_ptr() as usize;
         let bare = name.trim_matches('"').trim_matches('\'');
         if bare.is_empty() || live().any(|f| f.name == bare) {
             continue;
@@ -1213,7 +1307,8 @@ pub fn returning_items(
     // write (`UPDATE … FROM`, `DELETE … USING`) checks its own, across its
     // relations.
     let mut star = false;
-    if let Some(allowed) = write_target_qualifiers(head) {
+    let qualifiers = write_target_qualifiers(head);
+    if let Some(allowed) = &qualifiers {
         let allowed: Vec<&str> = allowed.iter().map(String::as_str).collect();
         if let Some(q) = crate::core::sql_scan::unknown_qualifier(list, &allowed) {
             return Some(Err(crate::core::sql_scan::missing_from_entry(&q)));
@@ -1221,15 +1316,20 @@ pub fn returning_items(
         star = crate::core::sql_scan::is_qualified_star(list, &allowed);
     }
     if list == "*" || star {
-        let mut fields: Vec<SchemaField> = schema
-            .iter()
-            .filter(|f| !f.is_deleted && !crate::core::rql::nullable::is_hidden(&f.name))
-            .cloned()
-            .collect();
-        fields.sort_by_key(|f| f.write_order);
-        return Some(Ok(fields.into_iter().map(ReturningItem::Column).collect()));
+        return Some(Ok(every_column(schema).collect()));
     }
-    Some(parse_items(list, schema))
+    Some(parse_items(list, schema, qualifiers.as_deref()))
+}
+
+/// The columns `*` gives, in their order.
+fn every_column(schema: &[SchemaField]) -> impl Iterator<Item = ReturningItem> {
+    let mut fields: Vec<SchemaField> = schema
+        .iter()
+        .filter(|f| !f.is_deleted && !crate::core::rql::nullable::is_hidden(&f.name))
+        .cloned()
+        .collect();
+    fields.sort_by_key(|f| f.write_order);
+    fields.into_iter().map(ReturningItem::Column)
 }
 
 /// The qualifiers the target of a one-relation `INSERT`, `UPDATE` or
@@ -1262,12 +1362,22 @@ fn write_target_qualifiers(head: &str) -> Option<Vec<String>> {
     Some(crate::core::sql_scan::relation_qualifiers(name, alias))
 }
 
-fn parse_items(list: &str, schema: &[SchemaField]) -> Result<Vec<ReturningItem>, String> {
+/// `of` is what the one relation written is known by; `None` for a write that
+/// joins others.
+fn parse_items(list: &str, schema: &[SchemaField], of: Option<&[String]>) -> Result<Vec<ReturningItem>, String> {
     let mut out = Vec::new();
     // Top-level commas only: `(a - 1) AS x, COALESCE(b, 0)` holds commas of
     // its own.
     for item in crate::core::rql::join::split_top_level_commas(list) {
         let item = item.trim();
+        // `RETURNING t.*, id + 1`.
+        if item.ends_with('*')
+            && let Some(of) = of
+            && (item == "*" || crate::core::sql_scan::is_qualified_star(item, &of.iter().map(String::as_str).collect::<Vec<_>>()))
+        {
+            out.extend(every_column(schema));
+            continue;
+        }
         let (expr_text, alias) = crate::core::rql::lexer_query::split_alias(item);
         let expr_text = expr_text.trim();
 
@@ -1319,7 +1429,7 @@ fn parse_items(list: &str, schema: &[SchemaField]) -> Result<Vec<ReturningItem>,
                 out.push(ReturningItem::Computed {
                     expr,
                     db_type,
-                    alias: alias.unwrap_or_else(|| "?column?".to_string()),
+                    alias: alias.unwrap_or_else(|| unaliased_name(expr_text)),
                 });
             }
             Err(_) => {
@@ -1328,6 +1438,17 @@ fn parse_items(list: &str, schema: &[SchemaField]) -> Result<Vec<ReturningItem>,
         }
     }
     Ok(out)
+}
+
+/// The name of a computed item written without one: PostgreSQL's, which the
+/// other front ends do not give.
+fn unaliased_name(expr_text: &str) -> String {
+    if crate::core::statement_clock::front_end() {
+        return "?column?".to_string();
+    }
+    let name = crate::core::rql::join::pg_column_name(expr_text);
+    // A call this engine wrote for the item.
+    if name.starts_with("__") { "?column?".to_string() } else { name }
 }
 
 /// Splits a `VALUES` tuple's contents into its values, each trimmed and
@@ -1447,6 +1568,14 @@ pub(crate) fn encode_column_value(
                 None => value,
             }
         }
+        // `'10.0.0.1'::inet` is stored as its cast to text is: `10.0.0.1/32`.
+        DbType::STRING | DbType::CHAR => match crate::core::value_codec::address_constant_text(value) {
+            Some(text) => {
+                rendered_constant = crate::core::value_codec::quote_sql(&text);
+                &rendered_constant
+            }
+            None => value,
+        },
         _ => value,
     };
     // Arithmetic counts as well as a call: `VALUES (2147483647 + 1)` has
@@ -1466,6 +1595,15 @@ pub(crate) fn encode_column_value(
             REFUSAL.with(|r| *r.borrow_mut() = Some(e));
         };
         let expr = crate::core::rql::expr::parse(value, &[]).map_err(refuse).ok()?;
+        // `(true)`, `(a > b)`: no number takes a boolean, which was counted
+        // as 1. (A MySQL client's is.)
+        if is_number(&schema_field.db_type)
+            && crate::core::rql::expr::static_type(&expr) == DbType::BOOL
+            && !crate::core::statement_clock::front_end()
+        {
+            refuse(of_type(schema_field, "boolean"));
+            return None;
+        }
         let empty = crate::core::row::row::Row {
             position: 0,
             length: 0,
@@ -1492,7 +1630,11 @@ pub(crate) fn encode_column_value(
                 target.scale = scale;
                 crate::core::rql::expr::eval_into(&expr, &empty, &[], &target)
             }
+            DbType::F64 | DbType::F32 => crate::core::rql::expr::computed_as_float(&expr, &empty, &[])
+                .and_then(|v| v.map_or_else(|| crate::core::rql::expr::eval(&expr, &empty, &[]), Ok)),
+            // A timestamp of the other kind, as its assignment cast makes it.
             _ => crate::core::rql::expr::eval(&expr, &empty, &[])
+                .and_then(|v| crate::core::rql::zoned::assigned(v, &expr, &schema_field.literal_type()))
                 .and_then(|v| crate::core::rql::expr::to_integer_column(v, &schema_field.db_type)),
         }
         .map_err(refuse)
@@ -1541,6 +1683,8 @@ pub(crate) fn encode_column_value(
         value
     };
 
+    let in_fields = crate::core::rql::type_modifier::in_declared_fields(value, schema_field);
+    let value = in_fields.as_ref();
     let encoded = value_to_mb_scaled(
         value,
         // A `timestamp` column's literal keeps its wall-clock time.
@@ -1750,10 +1894,8 @@ pub(crate) fn insert_row_text(
         };
         let values_str = &sql[val_start + 1..val_end];
 
-        // Parse columns (simple split since column names shouldn't contain commas)
-        let columns: SmallVec<[&str; 32]> = columns_str
-            .split(',')
-            .map(|s| s.trim())
+        let columns: SmallVec<[&str; 32]> = column_items(columns_str)
+            .into_iter()
             .filter(|s| !s.is_empty())
             .map(|s| s.trim_matches('"').trim_matches('\''))
             .collect();
@@ -1775,6 +1917,50 @@ pub(crate) fn insert_row_text(
 
         insert_row_parts(&columns, &values, &[], schema, defaults, modifiers, database)
     }
+}
+
+/// What `field`'s default gives the row being built, `None` for NULL and for
+/// a column without one: evaluated on the first ask and remembered in
+/// `given`, since the column and its nullability companion both read it and a
+/// sequence, or a volatile function, must not be asked twice.
+///
+/// `None` as a whole refuses the row, the reason in [`REFUSAL`]: a default
+/// that fails fails the statement, as in PostgreSQL. It used to be taken for
+/// "no value", and the column held its type's zero.
+fn default_of(
+    field: &SchemaField,
+    schema: &[SchemaField],
+    defaults: &[crate::core::rql::column_default::ColumnDefault],
+    database: u64,
+    given: &mut SmallVec<[(u64, Option<String>); 4]>,
+) -> Option<Option<String>> {
+    use crate::core::rql::column_default;
+    if let Some((_, value)) = given.iter().find(|(write_order, _)| *write_order == field.write_order) {
+        return Some(value.clone());
+    }
+    let refuse = |reason: String| REFUSAL.with(|r| *r.borrow_mut() = Some(reason));
+    let mut value = None;
+    if let Some(default) = column_default::declared_for(&field.name, defaults) {
+        match column_default::value_for_row(default, &field.db_type, database) {
+            Ok(literal) if literal != "NULL" => value = Some(literal),
+            // NULL for a column that cannot hold it (it has no companion);
+            // `DEFAULT NULL` as written is the statement's own check.
+            Ok(_) => {
+                if crate::core::rql::nullable::flag_field(&field.name, schema).is_none()
+                    && !default.expression.trim().eq_ignore_ascii_case("NULL")
+                {
+                    refuse(format!("null value in column \"{}\" violates not-null constraint", field.name));
+                    return None;
+                }
+            }
+            Err(e) => {
+                refuse(e);
+                return None;
+            }
+        }
+    }
+    given.push((field.write_order, value.clone()));
+    Some(value)
 }
 
 /// The row a one-row `INSERT` writes, from its column names (unquoted, as
@@ -1799,6 +1985,8 @@ pub(crate) fn insert_row_parts(
 ) -> Option<RowWrite> {
     REFUSAL.with(|r| *r.borrow_mut() = None);
     let mut columns_writing_data = SmallVec::<[ColumnWritePayload; 32]>::new();
+    // What the row's defaults came to, each evaluated once.
+    let mut given = SmallVec::<[(u64, Option<String>); 4]>::new();
 
     for (index, (col_name, value)) in columns.iter().zip(values.iter()).enumerate() {
         // Find schema field
@@ -1847,17 +2035,8 @@ pub(crate) fn insert_row_parts(
         }
         let default_owned;
         let value: &str = if value.trim().eq_ignore_ascii_case("DEFAULT") {
-            let evaluated = match crate::core::rql::column_default::expression_for(col_name, defaults) {
-                Some(e) => crate::core::rql::column_default::evaluate_for_row(e, &schema_field.db_type, database),
-                None => Ok(None),
-            };
-            default_owned = match evaluated {
-                Ok(literal) => literal.unwrap_or_else(|| "NULL".to_string()),
-                Err(e) => {
-                    REFUSAL.with(|r| *r.borrow_mut() = Some(e));
-                    return None;
-                }
-            };
+            default_owned = default_of(schema_field, schema, defaults, database, &mut given)?
+                .unwrap_or_else(|| "NULL".to_string());
             &default_owned
         } else {
             value
@@ -1909,20 +2088,24 @@ pub(crate) fn insert_row_parts(
             }
         } else if nullable::is_flag(&field.name) {
             // Set when the column it tracks was not supplied and has no
-            // default, or was supplied as NULL.
+            // default, or was supplied as NULL. A default is NULL when its
+            // value is (`DEFAULT NULLIF(1, 1)`, a function that returned
+            // none), not only when it is written so: such a column held its
+            // type's zero, said to be a value.
             let tracked = &field.name[nullable::NULL_FLAG_PREFIX.len()..];
-            let defaulted_to_null = || {
-                crate::core::rql::column_default::expression_for(tracked, defaults)
-                    .map(|e| e.trim().eq_ignore_ascii_case("NULL"))
-                    .unwrap_or(true)
+            let mut defaulted_to_null = || {
+                match schema.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(tracked)) {
+                    Some(tracked) => default_of(tracked, schema, defaults, database, &mut given).map(|value| value.is_none()),
+                    None => Some(true),
+                }
             };
             let is_null = match columns.iter().position(|c| c.eq_ignore_ascii_case(tracked)) {
-                None => defaulted_to_null(),
+                None => defaulted_to_null()?,
                 // `DEFAULT` is what leaving the column out is: NULL when
                 // the column has no default. Read as a value, the flag
                 // said not-NULL and the slot held its empty or zero
                 // filler: `''`, `0`, the epoch, reported as stored.
-                Some(i) if values[i].trim().eq_ignore_ascii_case("DEFAULT") => defaulted_to_null(),
+                Some(i) if values[i].trim().eq_ignore_ascii_case("DEFAULT") => defaulted_to_null()?,
                 Some(i) => written_null(&values[i]),
             };
             let bytes = nullable::flag_bytes(is_null);
@@ -1930,25 +2113,14 @@ pub(crate) fn insert_row_parts(
             mb.into_slice_mut().copy_from_slice(&bytes);
             mb
         } else if let Some(data) =
-            match match crate::core::rql::column_default::expression_for(&field.name, defaults) {
-                Some(e) => match crate::core::rql::column_default::evaluate_for_row(e, &field.db_type, database) {
-                    Ok(literal) => literal,
-                    Err(e) => {
-                        REFUSAL.with(|r| *r.borrow_mut() = Some(e));
-                        return None;
-                    }
-                },
-                None => None,
-            }
-            .filter(|literal| literal != "NULL")
-            {
+            match default_of(field, schema, defaults, database, &mut given)? {
                 None => None,
                 // A default the column cannot hold refuses the row, as the
                 // same value written in VALUES does. It fell through to the
                 // filler below: `INT DEFAULT 1.5` stored 0, reported as an
                 // insert.
                 Some(literal) => match value_to_mb_scaled(
-                    &literal,
+                    &crate::core::rql::type_modifier::in_declared_fields(&literal, field),
                     &literal_type_for(&literal, field),
                     declared_scale(&field.name, modifiers),
                     crate::core::rql::type_modifier::precision_of(&field.name, modifiers),

@@ -283,7 +283,8 @@ pub fn surface_of_verb(verb: &str) -> Option<ProcessSurface> {
         // Role management, and a table placed on a location or store the
         // server already has (`STORAGE PLACE|MOVE TABLE`), administer only the
         // session's own database.
-        "CREATE ROLE" | "ALTER ROLE" | "DROP ROLE" | "STORAGE PLACE" => return None,
+        // So do the settings its sessions start with.
+        "CREATE ROLE" | "ALTER ROLE" | "DROP ROLE" | "STORAGE PLACE" | "ALTER DATABASE" => return None,
         "SET CONFIG" | "SET FILTER" | "KV CONFIG" | "KV SAVE" => ProcessSurface::SetConfig,
         "STORAGE" | "BACKUP" | "RESTORE" | "STANDBY" | "KV FLUSHALL" => ProcessSurface::StoragePaths,
         "IMPORT DATABASE" | "IMPORT" => ProcessSurface::Import,
@@ -336,8 +337,9 @@ pub fn surface_of_show(stmt: &str) -> Option<ProcessSurface> {
         // for the process, and its reader takes any word that starts so.
         ["SHOW", word, ..] if word.starts_with("FILTER") => Some(ProcessSurface::Show),
         ["SHOW", "BACKUP", ..]
-        // Every database's backups, by key.
+        // Every database's backups, by key; the marks of the whole server's.
         | ["SHOW", "BACKUPS", ..]
+        | ["SHOW", "CLUSTER", ..]
         | ["SHOW", "STANDBY", ..]
         | ["SHOW", "REPLICATION", ..]
         | ["SHOW", "STORAGE", ..]
@@ -523,6 +525,8 @@ mod tests {
             "SHOW STANDBY",
             "SHOW CONFIG;",
             "SHOW BACKUP STATUS",
+            "SHOW CLUSTER MARKS",
+            "SHOW CLUSTER PREPARED",
             "SHOW STORAGE",
             "SHOW STORAGE LOCATIONS",
         ] {

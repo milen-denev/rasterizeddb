@@ -31,11 +31,15 @@ internal sealed class ConnectionSettings
     public readonly long IdleLifetimeMs;
     public readonly long KeepaliveMs;
     public readonly long IdleReconnectMs;
+    public readonly bool CheckConnection;
     public readonly int MaxMessageSize;
     public readonly bool Notices;
 
     /// <summary>The setup request that names the database or role of a connection that runs no exchange, if any.</summary>
     public readonly byte[]? SelectionRequest;
+
+    /// <summary>The setup request that names the application, if the connection string does.</summary>
+    public readonly byte[]? ApplicationRequest;
 
     public bool IsUnix => SocketPath is not null;
 
@@ -99,8 +103,13 @@ internal sealed class ConnectionSettings
         IdleLifetimeMs = Math.Max(1, b.ConnectionIdleLifetime) * 1000L;
         KeepaliveMs = Math.Max(0, b.Keepalive) * 1000L;
         IdleReconnectMs = Math.Max(0, b.IdleReconnect) * 1000L;
+        CheckConnection = b.CheckConnection;
         MaxMessageSize = Math.Max(1024, b.MaxMessageSize);
         Notices = b.Notices;
+        if (b.ApplicationName?.Trim() is { Length: > 0 } application)
+        {
+            ApplicationRequest = [.. "\u0001APPLICATION;"u8, .. Encoding.UTF8.GetBytes(application)];
+        }
 
         Login = b.Login;
         if (Login == RasterizedDbLogin.Auto)

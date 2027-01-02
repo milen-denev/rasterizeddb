@@ -18,7 +18,7 @@
 // exactly, so a one-line change to any statement path stopped the crate
 // compiling (E0275, "overflow evaluating the requirement … Send"). A
 // compile-time limit only; nothing at run time depends on it.
-#![recursion_limit = "256"]
+#![recursion_limit = "512"]
 
 use cacheguard::CacheGuard;
 use std::sync::OnceLock;
@@ -626,9 +626,10 @@ pub fn set_auto_compact_time_share_pct(pct: u64) {
 }
 
 /// How long an automatic compaction keeps retrying the log checkpoint (with
-/// its table stopped) before it keeps the file tails instead of giving them
-/// back, in milliseconds. Default: 250. 0 never checkpoints: the tails are
-/// always kept (the space stays reusable) and no flush runs under the lock.
+/// its table stopped) before it cuts the files without one, in milliseconds.
+/// Default: 250. 0 never checkpoints and never cuts: no flush runs under the
+/// lock, and the tails are always kept (the rows' space stays reusable, the
+/// pointer file only grows).
 /// An operator's `VACUUM FULL` is not bounded by it.
 #[inline]
 pub fn auto_compact_checkpoint_wait_ms() -> u64 {
@@ -741,6 +742,11 @@ pub mod replication;
 pub mod ops_http;
 /// Named start-up profiles (`--profile`), and their descriptions.
 pub mod profiles;
+pub mod handover;
+/// The work of a stop done ahead of it, while the server still serves.
+pub mod prepare;
+/// `--update-running`: replaces a running server from the command line.
+pub mod update_running;
 pub mod shutdown;
 pub mod simds;
 

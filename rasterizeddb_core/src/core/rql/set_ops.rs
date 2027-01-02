@@ -72,8 +72,12 @@ pub fn constant_branch(branch: &str) -> Option<Vec<(Option<DbType>, u32)>> {
                     Some(at) => item[..at].trim(),
                     None => item,
                 };
-                if value.eq_ignore_ascii_case("NULL") || is_cast_null(value) {
+                if value.eq_ignore_ascii_case("NULL") {
                     (Some(DbType::NULL), 0)
+                } else if is_cast_null(value) {
+                    // Of its type: `SELECT NULL::bigint UNION ALL SELECT 15`
+                    // is a `bigint`, and the 15 is widened to it.
+                    (Some(cast_null_type(value)), 0)
                 } else if value.eq_ignore_ascii_case("TRUE") || value.eq_ignore_ascii_case("FALSE") {
                     (Some(DbType::BOOL), 0)
                 } else if value.len() >= 2 && value.starts_with('\'') && value.ends_with('\'') {
@@ -115,10 +119,9 @@ pub fn constant_branch(branch: &str) -> Option<Vec<(Option<DbType>, u32)>> {
 }
 
 /// Whether `value` is a NULL with a type written on it: `NULL::numeric`,
-/// `NULL::numeric(10,2)`, `CAST(NULL AS text)`. Its cells are NULL whatever
-/// the type, so beside a NUMERIC column it is the NULL branch a bare `NULL`
-/// is. It was an expression of unknown type, and `SELECT id, v FROM t EXCEPT
-/// SELECT 3, NULL::numeric` was refused for it.
+/// `NULL::numeric(10,2)`, `CAST(NULL AS text)`: it is of that type
+/// ([`cast_null_type`]). It was an expression of unknown type, and `SELECT
+/// id, v FROM t EXCEPT SELECT 3, NULL::numeric` was refused for it.
 fn is_cast_null(value: &str) -> bool {
     let value = value.trim();
     let type_name = |text: &str| {
@@ -144,6 +147,24 @@ fn is_cast_null(value: &str) -> bool {
     }
 }
 
+/// The type of `value`, a NULL with a type written on it ([`is_cast_null`]);
+/// `NULL` where the type is not one this knows by its name (a user's own), or
+/// one of the `reg…` types, which stand beside an `oid`.
+fn cast_null_type(value: &str) -> DbType {
+    let of_reg_type = value
+        .rsplit("::")
+        .next()
+        .and_then(|name| name.trim_start().get(..3))
+        .is_some_and(|start| start.eq_ignore_ascii_case("reg"));
+    if of_reg_type {
+        return DbType::NULL;
+    }
+    match crate::core::rql::no_from::parse(&format!("SELECT {value}")) {
+        Some(Ok(select)) => select.columns().first().map_or(DbType::NULL, |(_, t)| t.clone()),
+        _ => DbType::NULL,
+    }
+}
+
 /// Each output column's type in `branch`: as declared, else as its select
 /// list types it, else as its constants are typed (`constant_branch`).
 pub fn branch_types(
@@ -152,10 +173,18 @@ pub fn branch_types(
     relations: &[(String, crate::core::rql::cte::ScratchFields)],
     in_later_branch: bool,
 ) -> Vec<Option<DbType>> {
+    // A branch that is a set operation of its own.
+    let whole = crate::core::sql_scan::without_outer_parentheses(branch);
+    if let Some((inner, ops)) = crate::core::rql::join::union_operands(whole) {
+        return resolved_types(&inner, &ops, database, relations);
+    }
     if let Some(constants) = constant_branch(branch) {
         return constants.into_iter().map(|(t, _)| t).collect();
     }
-    let mut types = crate::core::rql::cte::declared_item_types_among(branch, database, relations);
+    let mut types: Vec<Option<DbType>> = crate::core::rql::cte::declared_item_fields_among(branch, database, relations)
+        .into_iter()
+        .map(|f| f.map(|f| f.declared_type()))
+        .collect();
     if let Some(own) = crate::core::rql::executor::of_select_list(branch, |p| {
         crate::core::rql::executor::query_output_types(p, database, in_later_branch)
     }) {
@@ -166,7 +195,327 @@ pub fn branch_types(
             }
         }
     }
+    // A `NULL` item is a NULL over a join or a grouped query too.
+    if (types.is_empty() || types.iter().any(Option::is_none))
+        && let Some((_, list, _)) = branch_list(whole)
+    {
+        let items = crate::core::rql::lexer_ct::split_definitions(list);
+        let null = |item: &String| {
+            let value = crate::core::rql::lexer_query::split_alias(item.trim()).0;
+            crate::core::sql_scan::without_outer_parentheses(value).eq_ignore_ascii_case("NULL")
+        };
+        if items.iter().any(null) && !items.iter().any(|item| item.trim_end().ends_with('*')) {
+            types.resize(types.len().max(items.len()), None);
+            for (held, item) in types.iter_mut().zip(&items) {
+                if held.is_none() && null(item) {
+                    *held = Some(DbType::NULL);
+                }
+            }
+        }
+    }
     types
+}
+
+/// What a branch gives one column of a set operation.
+#[derive(Debug, Clone, PartialEq)]
+enum Side {
+    /// A bare `NULL`: of any type.
+    Null,
+    /// A quoted constant, `'1'`, which has no type of its own yet.
+    Constant,
+    /// Constants alone so far: `text`, as PostgreSQL resolves two of them.
+    Text,
+    Of(DbType),
+    /// Of a type its text does not tell.
+    Open,
+}
+
+/// The select list of `branch` past its `DISTINCT` or `ALL`, where it is in
+/// `branch`, and whether it has a `DISTINCT`.
+fn branch_list(branch: &str) -> Option<(usize, &str, bool)> {
+    let list = crate::core::rql::cte::select_list_of(branch)?;
+    let items = crate::core::rql::cte::without_set_quantifier(list);
+    let distinct = crate::core::sql_scan::starts_with_keyword(list.trim_start(), "DISTINCT");
+    Some((items.as_ptr() as usize - branch.as_ptr() as usize, items, distinct))
+}
+
+/// Whether `value` is one quoted constant: `'it''s'`.
+fn is_quoted_constant(value: &str) -> bool {
+    value.len() >= 2
+        && value.starts_with('\'')
+        && value.ends_with('\'')
+        && !value[1..value.len() - 1].replace("''", "").contains('\'')
+}
+
+/// `branch` with each item that is a quoted constant or a `NULL` in
+/// parentheses, `('5')`, written without them; `None` when it has none.
+/// PostgreSQL reads the two alike: the constant takes its type from the
+/// other branches. In parentheses it was text beside a number, and a
+/// `(NULL)` described the column as text over the others' integers.
+pub(crate) fn bare_constants(branch: &str) -> Option<String> {
+    let bytes = branch.as_bytes();
+    // `((NULL))` or `(('5'))`: what follows the last parenthesis.
+    let may_be = memchr::memchr_iter(b'(', bytes).any(|at| {
+        let inner = branch[at + 1..].trim_start();
+        inner.starts_with('\'') || crate::core::sql_scan::starts_with_keyword(inner, "NULL")
+    });
+    if !may_be {
+        return None;
+    }
+    let (start, list, _) = branch_list(branch)?;
+    let mut items = crate::core::rql::lexer_ct::split_definitions(list);
+    let mut changed = false;
+    for item in &mut items {
+        let text = item.trim();
+        if !text.starts_with('(') {
+            continue;
+        }
+        let Some(close) = crate::core::sql_scan::matching_close(text, 0) else { continue };
+        let value = crate::core::sql_scan::without_outer_parentheses(&text[..=close]);
+        if !is_quoted_constant(value) && !value.eq_ignore_ascii_case("NULL") {
+            continue;
+        }
+        // An alias may follow. A cast or an operator is of the constant as
+        // it stands.
+        let rest = &text[close + 1..];
+        if crate::core::rql::lexer_query::trailing_alias(rest).is_err() {
+            continue;
+        }
+        *item = format!("{value} {}", rest.trim_start()).trim_end().to_string();
+        changed = true;
+    }
+    let tail = branch[start + list.len()..].trim_start();
+    changed.then(|| format!("{} {} {tail}", branch[..start].trim_end(), items.join(", ")).trim_end().to_string())
+}
+
+/// True when an item of `branch` is a quoted constant with no cast: one
+/// under a cast has its type, and is refused as a column of it is.
+fn has_quoted_item(branch: &str) -> bool {
+    let Some((_, list, _)) = branch_list(branch) else { return true };
+    crate::core::rql::lexer_ct::split_definitions(list)
+        .iter()
+        .any(|item| is_quoted_constant(crate::core::rql::lexer_query::split_alias(item.trim()).0.trim()))
+}
+
+/// Each output column of `branch` as the set operation takes it, `types`
+/// being its [`branch_types`].
+fn branch_sides(branch: &str, types: &[Option<DbType>]) -> Vec<Side> {
+    let mut sides: Vec<Side> = types
+        .iter()
+        .map(|t| match t {
+            Some(DbType::NULL) => Side::Null,
+            Some(t) => Side::Of(t.clone()),
+            None => Side::Open,
+        })
+        .collect();
+    // A `DISTINCT` or an `ORDER BY` of the branch's own has made its
+    // constants text.
+    let Some((_, list, false)) = branch_list(branch) else { return sides };
+    // (`NULL::date`: nothing separates the word from its type.)
+    if !(list.contains('\'') || crate::core::sql_scan::contains_ignore_ascii_case(list, b"NULL"))
+        || crate::core::rql::join::find_phrase(branch, &["ORDER", "BY"], 0).is_some()
+    {
+        return sides;
+    }
+    // A set operation in parentheses has the types it came to, not those of
+    // its first branch.
+    if crate::core::rql::join::union_branches(crate::core::sql_scan::without_outer_parentheses(branch)).is_some() {
+        return sides;
+    }
+    for (at, item) in crate::core::rql::lexer_ct::split_definitions(list).iter().enumerate() {
+        let item = item.trim();
+        if item == "*" || item.ends_with(".*") {
+            break;
+        }
+        let value = crate::core::rql::lexer_query::split_alias(item).0.trim();
+        let side = if value.eq_ignore_ascii_case("NULL") {
+            Side::Null
+        } else if is_quoted_constant(value) {
+            Side::Constant
+        } else if is_cast_null(value) {
+            // `NULL::int` has its type.
+            match cast_null_type(value) {
+                DbType::NULL => Side::Null,
+                t => Side::Of(t),
+            }
+        } else {
+            continue;
+        };
+        if sides.len() <= at {
+            sides.resize(at + 1, Side::Open);
+        }
+        sides[at] = side;
+    }
+    sides
+}
+
+/// The one type two types have in a set operation, as far as the engine
+/// converts them: numbers to the wider, a date to a timestamp, arrays by
+/// their elements. `None` when they are left as they are.
+fn common_type(a: &DbType, b: &DbType) -> Option<DbType> {
+    let width = |t: &DbType| {
+        Some(match t {
+            DbType::I8 => 1,
+            DbType::I16 | DbType::U8 => 2,
+            DbType::I32 | DbType::U16 => 4,
+            DbType::I64 | DbType::U32 => 8,
+            _ => return None,
+        })
+    };
+    if a == b {
+        return Some(a.clone());
+    }
+    let number = |t: &DbType| width(t).is_some() || matches!(t, DbType::DECIMAL | DbType::F32 | DbType::F64);
+    if number(a) && number(b) {
+        let either = |t: DbType| *a == t || *b == t;
+        return Some(if either(DbType::F64) {
+            DbType::F64
+        } else if either(DbType::F32) {
+            DbType::F32
+        } else if either(DbType::DECIMAL) {
+            DbType::DECIMAL
+        } else {
+            match width(a).max(width(b)) {
+                Some(1) => DbType::I8,
+                Some(2) => DbType::I16,
+                Some(4) => DbType::I32,
+                _ => DbType::I64,
+            }
+        });
+    }
+    match (a, b) {
+        (DbType::DATE, DbType::TIMESTAMP) | (DbType::TIMESTAMP, DbType::DATE) => Some(DbType::TIMESTAMP),
+        (DbType::DATE | DbType::TIMESTAMP, DbType::DATETIME) | (DbType::DATETIME, DbType::DATE | DbType::TIMESTAMP) => {
+            Some(DbType::DATETIME)
+        }
+        (DbType::ARRAYOF(x), DbType::ARRAYOF(y)) if times_and_intervals(*x, *y) => Some(DbType::ARRAYOF(DbType::INTERVAL.to_byte())),
+        (DbType::ARRAYOF(x), DbType::ARRAYOF(y)) => {
+            common_type(&DbType::from_byte(*x), &DbType::from_byte(*y)).map(|t| DbType::ARRAYOF(t.to_byte()))
+        }
+        _ => None,
+    }
+}
+
+/// Whether arrays of these elements are a `time[]` and an `interval[]`, which
+/// have a common type, the second, where a `time` and an `interval` have none.
+pub(crate) fn times_and_intervals(x: u8, y: u8) -> bool {
+    let (time, interval) = (DbType::TIME.to_byte(), DbType::INTERVAL.to_byte());
+    (x, y) == (time, interval) || (x, y) == (interval, time)
+}
+
+/// PostgreSQL's refusal of `later` in a column, a `CASE` or a call whose
+/// earlier values are a `first`: 42804 where the two are of two categories of
+/// types, 42846 where they are of one and neither becomes the other.
+pub(crate) fn no_common_type(construct: &str, first: &str, later: &str, families: (Option<u8>, Option<u8>)) -> String {
+    // The dates and times, and what PostgreSQL has no category for.
+    const CATEGORIES: [&[u8]; 2] = [&[4, 5, 6], &[7, 8, 12, 13]];
+    match families {
+        (Some(a), Some(b)) if CATEGORIES.iter().any(|c| c.contains(&a) && c.contains(&b)) => {
+            let construct = if construct == "CASE" { "CASE/WHEN" } else { construct };
+            format!("{construct} could not convert type {later} to {first}")
+        }
+        _ => format!("{construct} types {first} and {later} cannot be matched"),
+    }
+}
+
+/// One column of an operand of a set operation: what it is so far, and the
+/// branches whose quoted constant waits for a type.
+type Operand = (Side, Vec<usize>);
+
+/// The operand `a OP b`. `typed` is told the type each waiting constant
+/// takes. An error where PostgreSQL has no type for the two and nothing
+/// later would notice.
+fn combine_sides(a: Operand, b: Operand, op: &str, typed: &mut dyn FnMut(usize, &DbType)) -> Result<Operand, String> {
+    let ((a, mut waiting), (b, more)) = (a, b);
+    let mut settle = |t: &DbType, waiting: Vec<usize>| {
+        for branch in waiting {
+            typed(branch, t);
+        }
+    };
+    waiting.extend(more);
+    let none = Vec::new;
+    Ok(match (a, b) {
+        (Side::Of(a), Side::Of(b)) => {
+            if let (DbType::ARRAYOF(_), DbType::ARRAYOF(_)) = (&a, &b)
+                && common_type(&a, &b).is_none()
+            {
+                return Err(format!("{op} could not convert type {} to {}", type_display(&b), type_display(&a)));
+            }
+            (Side::Of(common_type(&a, &b).unwrap_or(a)), none())
+        }
+        (Side::Of(t), Side::Null | Side::Constant | Side::Open) | (Side::Null | Side::Constant | Side::Open, Side::Of(t)) => {
+            settle(&t, waiting);
+            (Side::Of(t), none())
+        }
+        (Side::Of(t), Side::Text) | (Side::Text, Side::Of(t)) => match t {
+            DbType::STRING | DbType::CHAR | DbType::BPCHAR(_) => (Side::Of(t), none()),
+            t => return Err(format!("{op} types text and {} cannot be matched", type_display(&t))),
+        },
+        (Side::Null, Side::Null) => (Side::Null, none()),
+        // What waits here goes on waiting: the other branch may be told yet.
+        (Side::Open, _) | (_, Side::Open) => (Side::Open, waiting),
+        (Side::Null | Side::Constant | Side::Text, _) => (Side::Text, none()),
+    })
+}
+
+/// The whole column at `at` of a set operation whose branches give it `sides`,
+/// `ops` between them: the `INTERSECT`s first, then from the left. `typed` as
+/// for [`combine_sides`].
+fn combine_column(
+    sides: &[Vec<Side>],
+    ops: &[crate::core::rql::join::SetOp],
+    at: usize,
+    typed: &mut dyn FnMut(usize, &DbType),
+) -> Result<Operand, String> {
+    use crate::core::rql::join::SetKind;
+    let leaf = |branch: usize| -> Operand {
+        let side = sides.get(branch).and_then(|s| s.get(at)).cloned().unwrap_or(Side::Open);
+        let waiting = if side == Side::Constant { vec![branch] } else { Vec::new() };
+        (side, waiting)
+    };
+    let mut terms = vec![leaf(0)];
+    let mut between = Vec::new();
+    for (n, op) in ops.iter().enumerate() {
+        if op.kind == SetKind::Intersect {
+            let left = terms.pop().unwrap_or((Side::Open, Vec::new()));
+            terms.push(combine_sides(left, leaf(n + 1), "INTERSECT", typed)?);
+        } else {
+            between.push(if op.kind == SetKind::Except { "EXCEPT" } else { "UNION" });
+            terms.push(leaf(n + 1));
+        }
+    }
+    let mut terms = terms.into_iter();
+    let mut whole = terms.next().unwrap_or((Side::Open, Vec::new()));
+    for (name, term) in between.into_iter().zip(terms) {
+        whole = combine_sides(whole, term, name, typed)?;
+    }
+    Ok(whole)
+}
+
+/// The type of each output column of a set operation over `branches`, `ops`
+/// between them; a refusal of the types is left to the statement's run.
+fn resolved_types(
+    branches: &[String],
+    ops: &[crate::core::rql::join::SetOp],
+    database: &Arc<Database>,
+    relations: &[(String, crate::core::rql::cte::ScratchFields)],
+) -> Vec<Option<DbType>> {
+    let types: Vec<Vec<Option<DbType>>> =
+        branches.iter().enumerate().map(|(at, b)| branch_types(b, database, relations, at > 0)).collect();
+    let sides: Vec<Vec<Side>> = branches.iter().zip(&types).map(|(b, t)| branch_sides(b, t)).collect();
+    let width = sides.iter().map(Vec::len).max().unwrap_or(0);
+    (0..width).map(|at| resolved_type(&sides, ops, at)).collect()
+}
+
+/// The type of the column at `at`, its branches taken as the statement's run
+/// takes them: `'1' UNION '2' INTERSECT SELECT k` is of `k`'s type, which its
+/// rows were sent as under a description as text.
+fn resolved_type(sides: &[Vec<Side>], ops: &[crate::core::rql::join::SetOp], at: usize) -> Option<DbType> {
+    match combine_column(sides, ops, at, &mut |_, _| {}).ok()?.0 {
+        Side::Of(t) => Some(t),
+        Side::Null | Side::Constant | Side::Text => Some(DbType::STRING),
+        Side::Open => None,
+    }
 }
 
 /// For each output column of a `UNION`, the integer type its values are
@@ -179,7 +528,7 @@ pub fn branch_types(
 /// The executor widens the rows by this and the wire layer the description,
 /// so both read it from here.
 pub fn widened_integers(parts: &UnionParts, database: &Arc<Database>) -> Vec<Option<DbType>> {
-    widened_branch_integers(&parts.branches, database, &[])
+    widened_branch_integers(&parts.branches, &parts.ops, database, &[])
 }
 
 /// [`widened_integers`] over the branches alone, where a branch may also read
@@ -188,6 +537,7 @@ pub fn widened_integers(parts: &UnionParts, database: &Arc<Database>) -> Vec<Opt
 /// so the describe has to type them the same way to reach the same answer.
 pub fn widened_branch_integers(
     branches: &[String],
+    ops: &[crate::core::rql::join::SetOp],
     database: &Arc<Database>,
     relations: &[(String, crate::core::rql::cte::ScratchFields)],
 ) -> Vec<Option<DbType>> {
@@ -197,7 +547,31 @@ pub fn widened_branch_integers(
     // rendered empty.
     let declared: Vec<Vec<Option<DbType>>> =
         branches.iter().map(|branch| branch_types(branch, database, relations, false)).collect();
+    widened_told_types(branches, ops, database, declared)
+}
+
+/// [`widened_branch_integers`] of branches whose [`branch_types`] are
+/// `declared`.
+pub(crate) fn widened_told_types(
+    branches: &[String],
+    ops: &[crate::core::rql::join::SetOp],
+    database: &Arc<Database>,
+    declared: Vec<Vec<Option<DbType>>>,
+) -> Vec<Option<DbType>> {
     let width = declared.iter().map(Vec::len).min().unwrap_or(0);
+    let sides: Vec<Vec<Side>> = branches.iter().zip(&declared).map(|(b, t)| branch_sides(b, t)).collect();
+    // The column's type where the first branch, which describes it, has none
+    // (a `NULL`, a constant that takes its type) or one the others make
+    // another (a `timestamp` beside a `timestamptz`, a date, an array).
+    let told = |at: usize| -> Option<DbType> {
+        let own = sides.first()?.get(at)?;
+        let whole = resolved_type(&sides, ops, at).filter(|t| !matches!(t, DbType::STRING | DbType::CHAR | DbType::BPCHAR(_)))?;
+        match own {
+            Side::Null | Side::Constant => Some(whole),
+            Side::Of(own) if *own != whole && matches!(whole, DbType::TIMESTAMP | DbType::DATETIME | DbType::ARRAYOF(_)) => Some(whole),
+            _ => None,
+        }
+    };
     // `character(n)` in the first branch and text in another: PostgreSQL
     // resolves the column to `bpchar` (the first branch's type wins where each
     // casts to the other), so the text values are read without trailing
@@ -208,8 +582,7 @@ pub fn widened_branch_integers(
     } else {
         Vec::new()
     };
-    (0..width)
-        .map(|at| {
+    let widened = |at: usize| -> Option<DbType> {
             if let Some(first) = padded.first().and_then(|w| w.get(at).copied().flatten()) {
                 let others: Vec<Option<u32>> = padded[1..].iter().map(|w| w.get(at).copied().flatten()).collect();
                 let text_beside = declared[1..].iter().zip(&others).any(|(b, w)| {
@@ -218,12 +591,28 @@ pub fn widened_branch_integers(
                 if text_beside {
                     return Some(DbType::bpchar(0));
                 }
+                // Of no length in every branch: the values, not the column,
+                // may have their blanks (`char_blanks`), which tell no two
+                // apart.
+                if first == 0 && others.iter().all(|w| *w == Some(0)) {
+                    return Some(DbType::bpchar(0));
+                }
+                // Lengths that differ: a `bpchar` of none, as PostgreSQL
+                // resolves them, its values one with or without blanks.
+                if others.iter().all(Option::is_some) && others.iter().any(|w| *w != Some(first)) {
+                    return Some(DbType::bpchar(0));
+                }
                 if others.iter().any(|w| *w != Some(first)) {
                     return None;
                 }
             }
-            let types: Vec<&DbType> =
-                declared.iter().map(|b| b[at].as_ref()).collect::<Option<Vec<_>>>()?;
+            // A constant is of the column's type: only the others say it.
+            let types: Vec<&DbType> = declared
+                .iter()
+                .zip(&sides)
+                .filter(|(_, s)| s.get(at) != Some(&Side::Constant))
+                .map(|(b, _)| b[at].as_ref())
+                .collect::<Option<Vec<_>>>()?;
             // NUMERIC beside integers (or NULLs): PostgreSQL resolves the
             // column to `numeric`, and each cell is carried as one at its own
             // scale (`union_decimal_scales`). Described so whichever branch
@@ -247,6 +636,8 @@ pub fn widened_branch_integers(
             {
                 return Some(DbType::DECIMAL);
             }
+            // A NULL is of any type.
+            let types: Vec<&DbType> = types.into_iter().filter(|t| **t != DbType::NULL).collect();
             if types.windows(2).all(|w| w[0] == w[1]) {
                 return None;
             }
@@ -271,9 +662,13 @@ pub fn widened_branch_integers(
                 8 => DbType::I64,
                 _ => DbType::I128,
             })
-        })
-        .collect()
+    };
+    let whole = sides.iter().map(Vec::len).max().unwrap_or(0);
+    (0..whole).map(|at| (at < width).then(|| widened(at)).flatten().or_else(|| told(at))).collect()
 }
+
+/// The call [`crate::core::rql::char_blanks`] writes around an item.
+const SHOWN: &str = "__rdb_shown(";
 
 /// The `character(n)` length of each output column of `branch`, a `SELECT`
 /// of one relation, where the column yields `character(n)` (`0` for a bare
@@ -282,15 +677,29 @@ pub fn widened_branch_integers(
 pub fn branch_bpchar_widths(branch: &str, database: &Arc<Database>) -> Vec<Option<u32>> {
     use crate::core::rql::aggregate::{AggFunc, SelectItem};
     use crate::core::rql::type_modifier::TextTypmod;
-    let Some(purpose) = crate::core::rql::lexer_s1::recognize_query_purpose(branch) else { return Vec::new() };
+    // Of a branch not read below, the items `char_blanks` wrote.
+    let shown = || -> Vec<Option<u32>> {
+        if !branch.contains(SHOWN) {
+            return Vec::new();
+        }
+        let Some((_, list, _)) = branch_list(branch) else { return Vec::new() };
+        crate::core::sql_scan::split_top_level(list, b',').iter().map(|item| item.trim_start().starts_with(SHOWN).then_some(0)).collect()
+    };
+    let Some(purpose) = crate::core::rql::lexer_s1::recognize_query_purpose(branch) else {
+        // One with no `FROM`: `SELECT NULL::char(4)`.
+        return match crate::core::rql::no_from::parse(crate::core::sql_scan::without_outer_parentheses(branch)) {
+            Some(Ok(select)) => select.bpchar_widths(),
+            _ => Vec::new(),
+        };
+    };
     let crate::core::rql::lexer_s1::QueryPurpose::QueryRows(qr) = &purpose else { return Vec::new() };
     if crate::core::rql::join::statement_has_join(&qr.query) {
-        return Vec::new();
+        return shown();
     }
-    let Some(view) = database.schema_view(&qr.table_name) else { return Vec::new() };
+    let Some(view) = database.schema_view(&qr.table_name) else { return shown() };
     let schema = view.schema();
     let Ok(parsed) = crate::core::rql::lexer_query::row_fetch_from_select_query(&purpose, &schema.fields) else {
-        return Vec::new();
+        return shown();
     };
     let of_field = |f: &crate::core::row::schema::SchemaField| match (f.db_type == DbType::STRING, f.text_typmod()) {
         (true, Some(TextTypmod::Bpchar(n))) => Some(n),
@@ -336,11 +745,6 @@ fn integer_bytes(v: i128, ty: &DbType) -> Option<Vec<u8>> {
     })
 }
 
-#[cfg(feature = "enable_long_row")]
-fn push_row_length(out: &mut Vec<u8>, payload: usize) {
-    out.extend_from_slice(&(payload as u64).to_le_bytes());
-}
-#[cfg(not(feature = "enable_long_row"))]
 fn push_row_length(out: &mut Vec<u8>, payload: usize) {
     out.extend_from_slice(&(payload as u32).to_le_bytes());
 }
@@ -454,6 +858,7 @@ fn push_widened(
     row: &[u8],
     widen: &[Option<DbType>],
     rescale: Option<&[Option<u32>]>,
+    blanks: bool,
     out: &mut Vec<u8>,
 ) -> std::io::Result<()> {
     let start = out.len();
@@ -474,8 +879,9 @@ fn push_widened(
             Some((DbType::DECIMAL, crate::core::value_codec::decimal_cell_with_scale(m, scale)))
         });
         // A text cell of a column resolved to `bpchar` (`widened_branch_integers`)
-        // is read as one: without its trailing spaces.
-        if matches!(widen.get(position), Some(Some(DbType::BPCHAR(_)))) && cell.column_type == DbType::STRING {
+        // is read as one: without its trailing spaces, but for the rows a
+        // client is sent, whose blanks are its own (`blanks`).
+        if !blanks && matches!(widen.get(position), Some(Some(DbType::BPCHAR(_)))) && cell.column_type == DbType::STRING {
             let end = cell.data.iter().rposition(|b| *b != b' ').map_or(0, |at| at + 1);
             let data = &cell.data[..end];
             out.extend_from_slice(&(data.len() as u64).to_le_bytes());
@@ -547,7 +953,7 @@ struct SortKey {
 /// document, a bit string, `character(n)`, `bytea` and an array of a
 /// declared element type may each be carried as text, so there they are
 /// text. A column's declared type (`stored` false) tells them apart.
-fn type_family(t: &DbType, stored: bool) -> Option<u8> {
+pub(crate) fn type_family(t: &DbType, stored: bool) -> Option<u8> {
     Some(match t {
         DbType::I8 | DbType::I16 | DbType::I32 | DbType::I64 | DbType::I128 => 1,
         DbType::U8 | DbType::U16 | DbType::U32 | DbType::U64 | DbType::U128 => 1,
@@ -578,39 +984,276 @@ fn operator_name(ops: &[crate::core::rql::join::SetKind], branch: usize) -> &'st
     }
 }
 
+/// How many columns `branch` gives, where its text tells: not of a `*`.
+pub(crate) fn column_count(branch: &str) -> Option<usize> {
+    use crate::core::rql::lexer_ct::split_definitions;
+    let whole = crate::core::sql_scan::without_outer_parentheses(branch);
+    if let Some((inner, _)) = crate::core::rql::join::union_operands(whole) {
+        return inner.first().and_then(|first| column_count(first));
+    }
+    if crate::core::sql_scan::starts_with_keyword(whole, "VALUES") {
+        let open = whole.find('(')?;
+        let close = crate::core::sql_scan::matching_close(whole, open)?;
+        return Some(split_definitions(&whole[open + 1..close]).len());
+    }
+    let (_, list, _) = branch_list(whole)?;
+    let items = split_definitions(list);
+    (!items.is_empty() && !items.iter().any(|item| item.trim_end().ends_with('*'))).then_some(items.len())
+}
+
+pub(crate) fn unlike_counts(op: &str) -> String {
+    format!("42601: each {op} query must have the same number of columns")
+}
+
+/// Refuses branches of unlike numbers of columns (42601). `counted` has those
+/// whose text does not tell it (`executor::star_counts`); one that is not there
+/// either is counted in its rows ([`Combined::same_families`]).
+pub fn refuse_unlike_counts(parts: &UnionParts, counted: &[Option<usize>]) -> Result<(), String> {
+    let mut first = None;
+    for (branch, text) in parts.branches.iter().enumerate() {
+        let Some(count) = column_count(text).or(counted.get(branch).copied().flatten()) else { continue };
+        if *first.get_or_insert(count) != count {
+            let ops: Vec<crate::core::rql::join::SetKind> = parts.ops.iter().map(|op| op.kind).collect();
+            return Err(unlike_counts(operator_name(&ops, branch)));
+        }
+    }
+    Ok(())
+}
+
+/// The type of each item of `branch` that is a NULL with a type written on it
+/// (`NULL::text`, `true`), or a constant that has one (`15`, `'a'::text`):
+/// what the cells of the first never tell, being NULL. A quoted constant
+/// takes the other branch's.
+fn written_types(branch: &str) -> Vec<Option<(DbType, bool)>> {
+    let branch = crate::core::sql_scan::without_outer_parentheses(branch);
+    let Some((_, list, _)) = branch_list(branch) else { return Vec::new() };
+    if crate::core::rql::join::union_operands(branch).is_some() {
+        return Vec::new();
+    }
+    let constants = constant_branch(branch);
+    let items = crate::core::rql::lexer_ct::split_definitions(list);
+    let of = |(at, item): (usize, &String)| {
+        let value = crate::core::rql::lexer_query::split_alias(item.trim()).0.trim();
+        if is_cast_null(value) {
+            return Some((cast_null_type(value), true));
+        }
+        // (A `regclass` stands beside an `oid`, and is held as text.)
+        if is_quoted_constant(value) || crate::core::sql_scan::contains_ignore_ascii_case(value, b"reg") {
+            return None;
+        }
+        Some((constants.as_ref()?.get(at)?.0.clone()?, false))
+    };
+    if items.iter().any(|item| item.trim() == "*" || item.trim().ends_with(".*")) {
+        return Vec::new();
+    }
+    items.iter().enumerate().map(of).collect()
+}
+
 /// Refuses a set operation whose branches read columns of different
 /// families at one position, before a row is read: PostgreSQL's 42804,
 /// `UNION types text and bigint cannot be matched`. Only columns are judged
 /// here, by their declared types, which tell a `bytea`, a document and an
-/// array from text where their cells do not; everything else a branch can
-/// yield is judged on its cells ([`Combined::same_families`]).
+/// array from text where their cells do not, and a NULL with a type beside a
+/// column or a constant, whose cell has none (`NULL::boolean` beside `15` was
+/// true); everything else a branch can yield is judged on its cells
+/// ([`Combined::same_families`]).
 pub fn refuse_mismatched_columns(parts: &UnionParts, database: &Arc<Database>) -> Result<(), String> {
     let declared: Vec<Vec<Option<DbType>>> =
         parts.branches.iter().map(|b| crate::core::rql::cte::declared_item_types(b, database)).collect();
+    // (Not in a MySQL or SQL Server session, whose own rules these are not.)
+    let casts = |b: &String| {
+        let has = |word: &[u8]| crate::core::sql_scan::contains_ignore_ascii_case(b, word);
+        has(b"NULL") && (b.contains("::") || has(b"CAST"))
+    };
+    let written: Vec<Vec<Option<(DbType, bool)>>> =
+        if parts.branches.iter().any(casts) && !crate::core::statement_clock::front_end() {
+            parts.branches.iter().map(|b| written_types(b)).collect()
+        } else {
+            Vec::new()
+        };
     let ops: Vec<crate::core::rql::join::SetKind> = parts.ops.iter().map(|op| op.kind).collect();
-    let width = declared.iter().map(Vec::len).max().unwrap_or(0);
+    // An array column's type with its elements', for the message.
+    let shown = |branch: usize, position: usize, t: &DbType| {
+        let whole = (*t == DbType::ARRAY)
+            .then(|| crate::core::rql::cte::declared_item_fields_among(&parts.branches[branch], database, &[]))
+            .and_then(|fields| fields.into_iter().nth(position).flatten());
+        match whole.as_ref().and_then(|f| crate::core::rql::type_modifier::text_array_name(f.text_typmod())) {
+            Some(name) => name.to_string(),
+            None => type_display(whole.map(|f| f.declared_type()).as_ref().unwrap_or(t)),
+        }
+    };
+    let width = declared.iter().map(Vec::len).chain(written.iter().map(Vec::len)).max().unwrap_or(0);
     for position in 0..width {
+        // Its family and type, whether it is a column's, and a typed NULL's.
         let mut held: Option<(u8, &DbType)> = None;
+        let mut held_in = 0;
+        let mut held_by = (false, false);
         for (branch, types) in declared.iter().enumerate() {
-            let Some(t) = types.get(position).and_then(Option::as_ref) else {
+            let own = written.get(branch).and_then(|w| w.get(position)).and_then(Option::as_ref);
+            let column = types.get(position).and_then(Option::as_ref);
+            let by = (column.is_some(), column.is_none() && own.is_some_and(|(_, null)| *null));
+            let Some(t) = column.or(own.map(|(t, _)| t)) else {
                 continue;
             };
             let Some(family) = type_family(t, false) else {
                 continue;
             };
             match held {
-                None => held = Some((family, t)),
+                None => (held, held_by, held_in) = (Some((family, t)), by, branch),
                 Some((first_family, _)) if first_family == family => {}
+                // The cells of the two tell it.
+                Some(_) if !(by.0 && held_by.0 || by.1 || held_by.1) => {}
                 // A date beside a timestamp is one family to PostgreSQL;
                 // said in its own words where the rows meet.
                 Some((4, _)) if family == 5 => {}
                 Some((5, _)) if family == 4 => {}
                 Some((_, first)) => {
-                    return Err(format!(
-                        "{} types {} and {} cannot be matched",
+                    return Err(no_common_type(
                         operator_name(&ops, branch),
-                        type_display(first),
-                        type_display(t)
+                        &shown(held_in, position, first),
+                        &shown(branch, position, t),
+                        (type_family(first, false), type_family(t, false)),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Whether the declared types of the branches have a `json` or an array in a
+/// column that another type of the kind stands in too: what
+/// [`refuse_unlike_kinds`] judges.
+fn holds_unlike_kinds(t: &DbType) -> bool {
+    matches!(t, DbType::JSONTEXT | DbType::JSON | DbType::JSONB | DbType::ARRAYOF(_))
+}
+
+/// The branches with a column of no known type (`None` in `declared`) in the
+/// place of another branch's `json`, `jsonb` or array.
+pub(crate) fn branches_beside_a_kind(declared: &[Vec<Option<DbType>>]) -> Vec<usize> {
+    let width = declared.iter().map(Vec::len).max().unwrap_or(0);
+    let judged: Vec<usize> = (0..width)
+        .filter(|&at| declared.iter().any(|d| d.get(at).is_some_and(|t| t.as_ref().is_some_and(holds_unlike_kinds))))
+        .collect();
+    if judged.is_empty() {
+        return Vec::new();
+    }
+    (0..declared.len()).filter(|&b| judged.iter().any(|&at| declared[b].get(at).is_none_or(Option::is_none))).collect()
+}
+
+/// Which of the `width` columns of `branch` are a `text[]` for certain: a
+/// table's column declared so (as every array a `*` alone gives is), and an
+/// item cast to it. [`DbType::ARRAY`] alone also stands for an array whose
+/// elements nobody has told.
+fn text_arrays(branch: &str, width: usize, database: &Arc<Database>) -> Vec<bool> {
+    let branch = crate::core::sql_scan::without_outer_parentheses(branch);
+    let Some((_, list, _)) = branch_list(branch) else { return Vec::new() };
+    if crate::core::rql::join::union_operands(branch).is_some() {
+        return Vec::new();
+    }
+    // (A relation made for the statement holds what its rows told.)
+    let made = ["__cte_", "__cat_", "__rdb_"].iter().any(|name| crate::core::sql_scan::contains_ignore_ascii_case(branch, name.as_bytes()));
+    let every = list.trim() == "*" || list.trim().ends_with(".*") && !list.contains(',');
+    let mut of: Vec<bool> = if made {
+        Vec::new()
+    } else if every {
+        vec![true; width]
+    } else {
+        crate::core::rql::cte::declared_item_fields_among(branch, database, &[])
+            .iter()
+            .map(|f| f.as_ref().is_some_and(|f| f.declared_type() == DbType::ARRAY))
+            .collect()
+    };
+    for (at, item) in crate::core::rql::lexer_ct::split_definitions(list).iter().enumerate() {
+        let item = item.trim();
+        if item == "*" || item.ends_with(".*") {
+            break;
+        }
+        let value = crate::core::rql::lexer_query::split_alias(item).0.trim().trim_end_matches(')').to_ascii_lowercase();
+        let cast = value.strip_suffix("[]").map(str::trim_end).and_then(|v| v.strip_suffix("text")).map(str::trim_end);
+        if cast.is_some_and(|v| v.ends_with("::") || v.ends_with(" as")) {
+            if of.len() <= at {
+                of.resize(at + 1, false);
+            }
+            of[at] = true;
+        }
+    }
+    of
+}
+
+/// The family of the elements of an array of the type `code`
+/// ([`type_family`]): arrays of two families are no one column or `CASE`.
+pub(crate) fn element_family(code: u8) -> Option<u8> {
+    match DbType::from_byte(code) {
+        DbType::JSONTEXT => Some(100),
+        // A date and a timestamp are one family.
+        element => type_family(&element, false).map(|f| if f == 5 { 4 } else { f }),
+    }
+}
+
+/// Refuses a `json` beside a `jsonb`, and arrays whose elements are of two
+/// families: PostgreSQL's 42846, `UNION could not convert type jsonb to
+/// json`. Their cells are one kind of bytes to [`Combined::same_families`],
+/// and a `jsonb` came out as its stored bytes under `json`.
+pub(crate) fn refuse_unlike_kinds(
+    parts: &UnionParts,
+    declared: &[Vec<Option<DbType>>],
+    database: &Arc<Database>,
+) -> Result<(), String> {
+    // (A `NULL::json` declares nothing.)
+    let written = |b: &String| crate::core::sql_scan::contains_ignore_ascii_case(b, b"json") || b.contains("[]");
+    if !declared.iter().flatten().flatten().any(holds_unlike_kinds) && !parts.branches.iter().any(written) {
+        return Ok(());
+    }
+    let ops: Vec<crate::core::rql::join::SetKind> = parts.ops.iter().map(|op| op.kind).collect();
+    let mut sides: Vec<Vec<Side>> = parts.branches.iter().zip(declared).map(|(b, t)| branch_sides(b, t)).collect();
+    let array = |side: &Side| matches!(side, Side::Of(DbType::ARRAYOF(_)));
+    if sides.iter().flatten().any(array) {
+        for (own, branch) in sides.iter_mut().zip(&parts.branches) {
+            if !own.iter().any(|side| matches!(side, Side::Of(DbType::ARRAY))) {
+                continue;
+            }
+            let of_text = text_arrays(branch, own.len(), database);
+            for (side, of_text) in own.iter_mut().zip(of_text) {
+                if of_text && matches!(side, Side::Of(DbType::ARRAY)) {
+                    *side = Side::Of(DbType::ARRAYOF(DbType::STRING.to_byte()));
+                }
+            }
+        }
+    }
+    // What each is read as here: a json, a jsonb, or an array of a family.
+    let kind = |t: &DbType| match t {
+        DbType::JSONTEXT => Some((0, 0)),
+        DbType::JSON | DbType::JSONB => Some((1, 0)),
+        DbType::ARRAYOF(code) => element_family(*code).map(|family| (2, family)),
+        _ => None,
+    };
+    for at in 0..sides.iter().map(Vec::len).max().unwrap_or(0) {
+        let mut held: Option<((u8, u8), &DbType)> = None;
+        let mut held_in = 0;
+        for (branch, own) in sides.iter().enumerate() {
+            let Some(Side::Of(t)) = own.get(at) else { continue };
+            let Some(kind) = kind(t) else { continue };
+            match held {
+                None => (held, held_in) = (Some((kind, t)), branch),
+                Some((first, _)) if first == kind => {}
+                Some((_, DbType::ARRAYOF(x))) if matches!(t, DbType::ARRAYOF(y) if times_and_intervals(*x, *y)) => {}
+                // (A document beside an array is of two families.)
+                Some((first, _)) if (first.0 == 2) != (kind.0 == 2) => {}
+                Some((_, first)) => {
+                    let shown = |branch: usize, t: &DbType| {
+                        crate::core::rql::cte::declared_item_fields_among(&parts.branches[branch], database, &[])
+                            .into_iter()
+                            .nth(at)
+                            .flatten()
+                            .and_then(|f| crate::core::rql::type_modifier::text_array_name(f.text_typmod()))
+                            .map_or_else(|| type_display(t), str::to_string)
+                    };
+                    return Err(format!(
+                        "{} could not convert type {} to {}",
+                        operator_name(&ops, branch),
+                        shown(branch, t),
+                        shown(held_in, first)
                     ));
                 }
             }
@@ -620,7 +1263,7 @@ pub fn refuse_mismatched_columns(parts: &UnionParts, database: &Arc<Database>) -
 }
 
 /// A type's name as PostgreSQL writes it in "types … cannot be matched".
-fn type_display(t: &DbType) -> String {
+pub(crate) fn type_display(t: &DbType) -> String {
     crate::core::rql::catalog_model::format_type(i64::from(t.pg_oid()), None).unwrap_or_else(|| format!("{t}"))
 }
 
@@ -651,6 +1294,14 @@ fn constant_cast(t: &DbType) -> Option<String> {
             DbType::JSON | DbType::JSONB => "jsonb",
             DbType::JSONTEXT => "json",
             DbType::TSVECTOR => "tsvector",
+            // (Of any length: `bit` alone is one of 1.)
+            DbType::BIT | DbType::VARBIT => "bit varying",
+            DbType::INT4RANGE => "int4range",
+            DbType::INT8RANGE => "int8range",
+            DbType::NUMRANGE => "numrange",
+            DbType::TSRANGE => "tsrange",
+            DbType::TSTZRANGE => "tstzrange",
+            DbType::DATERANGE => "daterange",
             DbType::ARRAY => "text[]",
             // An array of a declared element type, when the element has a
             // name here.
@@ -666,61 +1317,102 @@ fn constant_cast(t: &DbType) -> Option<String> {
     )
 }
 
-/// A string constant in a branch's select list, beside a column the
-/// branches before it type as something other than text, written with that
-/// type: `SELECT d FROM t UNION ALL SELECT '2026-05-05'` reads the constant
-/// as a date, as PostgreSQL resolves an untyped constant to its column's
-/// type. Read as text it was a date of garbage, `'false'` was true, and a
-/// uuid or a timestamp was NULL, each with no error.
+/// Gives each column of the set operation the one type PostgreSQL gives it,
+/// where a branch's item has to be written with it.
 ///
-/// Only a branch after the first: the first one's types are what the
-/// statement is described by.
-pub fn type_string_constants(parts: &mut UnionParts, database: &Arc<Database>) {
-    use crate::core::rql::join::find_keyword;
+/// A quoted constant takes the type of the other operand: `SELECT '{1}' UNION
+/// SELECT ia FROM t` reads it as an `integer[]`, and `'x' UNION SELECT k` is
+/// refused as an integer. Read as text it was a date of garbage, `'false'`
+/// was true, and a uuid or an array was blank, each with no error. Two
+/// constants together are text, `INTERSECT` taken first. A date beside a
+/// timestamp, and arrays of two number types, are cast to the common type.
+///
+/// The names of the first branch's items stay: an item written anew keeps its
+/// alias, or gets the name it had. Returns the positions where a constant
+/// stands beside a branch this cannot type, whose rows decide.
+pub fn type_string_constants(parts: &mut UnionParts, database: &Arc<Database>) -> Result<Vec<usize>, String> {
     let types: Vec<Vec<Option<DbType>>> =
         parts.branches.iter().enumerate().map(|(at, b)| branch_types(b, database, &[], at > 0)).collect();
-    for at in 1..parts.branches.len() {
-        // The branch's select list, and where it is in the branch.
-        let branch = parts.branches[at].as_str();
-        let Some(list) = crate::core::rql::cte::select_list_of(branch) else {
-            continue;
-        };
-        if !list.contains('\'') {
-            continue;
+    let sides: Vec<Vec<Side>> = parts.branches.iter().zip(&types).map(|(b, t)| branch_sides(b, t)).collect();
+    let width = sides.iter().map(Vec::len).max().unwrap_or(0);
+    let mut open = Vec::new();
+    let mut casts: Vec<Vec<(usize, DbType)>> = vec![Vec::new(); parts.branches.len()];
+    for at in 0..width {
+        let whole = combine_column(&sides, &parts.ops, at, &mut |branch, t| casts[branch].push((at, t.clone())))?;
+        if !whole.1.is_empty() {
+            open.push(at);
         }
-        let start = list.as_ptr() as usize - branch.as_ptr() as usize;
-        let mut changed = false;
-        let items: Vec<String> = crate::core::rql::lexer_ct::split_definitions(list)
-            .iter()
-            .enumerate()
-            .map(|(position, item)| {
-                let item = item.trim();
-                let (value, alias) = match find_keyword(item, "AS", 0) {
-                    Some(as_at) => (item[..as_at].trim(), &item[as_at..]),
-                    None => (item, ""),
-                };
-                let constant = value.len() >= 2
-                    && value.starts_with('\'')
-                    && value.ends_with('\'')
-                    && !value[1..value.len() - 1].replace("''", "").contains('\'');
-                // The column's type: the first branch before this one that
-                // knows it.
-                let target = types[..at].iter().find_map(|b| b.get(position).cloned().flatten().filter(|t| *t != DbType::NULL));
-                match target.as_ref().filter(|_| constant).and_then(constant_cast) {
-                    Some(name) => {
-                        changed = true;
-                        format!("{value}::{name} {alias}").trim_end().to_string()
-                    }
-                    None => item.to_string(),
+        // What is not of the column's type, and is not made so as the rows
+        // are combined.
+        if let Side::Of(whole) = &whole.0 {
+            for (branch, sides) in sides.iter().enumerate() {
+                let Some(Side::Of(own)) = sides.get(at) else { continue };
+                let cast = matches!(own, DbType::DATE) && matches!(whole, DbType::TIMESTAMP | DbType::DATETIME)
+                    || matches!((own, whole), (DbType::ARRAYOF(a), DbType::ARRAYOF(b)) if a != b);
+                if cast {
+                    casts[branch].push((at, whole.clone()));
                 }
-            })
-            .collect();
-        if changed {
-            parts.branches[at] = format!("{} {} {}", &branch[..start].trim_end(), items.join(", "), branch[start + list.len()..].trim_start())
-                .trim_end()
-                .to_string();
+            }
         }
     }
+    for (branch, casts) in parts.branches.iter_mut().zip(&casts) {
+        if !casts.is_empty()
+            && let Some(text) = with_item_types(branch, casts)
+        {
+            *branch = text;
+        }
+    }
+    Ok(open)
+}
+
+/// The refusal of a string constant at one of the positions `open`
+/// ([`type_string_constants`]) beside a branch described as `columns`, one of
+/// another type than text there.
+pub fn refuse_open_constants(open: &[usize], columns: &[(String, DbType)]) -> Option<String> {
+    open.iter().filter_map(|at| columns.get(*at)).find_map(|(_, t)| {
+        (!matches!(t, DbType::STRING | DbType::CHAR | DbType::BPCHAR(_) | DbType::NULL)).then(|| {
+            format!(
+                "a string constant in a set operation, beside a column of type {}, is not supported here: write it with \
+                 its type ('…'::{})",
+                type_display(t),
+                constant_cast(t).unwrap_or_else(|| "type".to_string())
+            )
+        })
+    })
+}
+
+/// PostgreSQL's refusal of what tells `json` values apart: a set operation
+/// but `UNION ALL`, `DISTINCT`, `GROUP BY` (42883).
+pub const NO_JSON_EQUALITY: &str = "could not identify an equality operator for type json";
+
+/// Its refusal of an `ORDER BY` a `json` value (42883).
+pub const NO_JSON_ORDER: &str = "could not identify an ordering operator for type json";
+
+/// `branch` with the items at the positions of `casts` cast to the types
+/// there; `None` when it needs none written.
+fn with_item_types(branch: &str, casts: &[(usize, DbType)]) -> Option<String> {
+    let (start, list, _) = branch_list(branch)?;
+    let mut items = crate::core::rql::lexer_ct::split_definitions(list);
+    let mut changed = false;
+    for (at, t) in casts {
+        // Past a `*` a position is no item's.
+        if items.iter().take(at + 1).any(|item| item.trim() == "*" || item.trim().ends_with(".*")) {
+            continue;
+        }
+        let (Some(name), Some(written)) = (constant_cast(t), items.get(*at)) else { continue };
+        let written = written.trim();
+        let value = crate::core::rql::lexer_query::split_alias(written).0.trim();
+        let alias = match written.get(value.len()..).map(str::trim) {
+            Some(alias) if crate::core::sql_scan::starts_with_keyword(alias, "AS") => alias.to_string(),
+            Some(alias) if !alias.is_empty() => format!("AS {alias}"),
+            _ => format!("AS \"{}\"", crate::core::rql::distinct_on::figure_name(value).replace('"', "\"\"")),
+        };
+        let cast = if is_quoted_constant(value) { format!("{value}::{name}") } else { format!("({value})::{name}") };
+        items[*at] = format!("{cast} {alias}");
+        changed = true;
+    }
+    let tail = branch[start + list.len()..].trim_start();
+    changed.then(|| format!("{} {} {tail}", branch[..start].trim_end(), items.join(", ")).trim_end().to_string())
 }
 
 /// The rows of a `UNION` as its branches arrive.
@@ -731,8 +1423,9 @@ pub struct Combined {
     /// Where each kept row starts in `out`.
     starts: Vec<usize>,
     /// The duplicate keys of the rows kept from distinct branches, back to
-    /// back, and where each one starts. Only the distinct prefix has them,
-    /// and it comes first, so key `i` belongs to row `i`.
+    /// back, and where each one starts. Only the distinct prefix has them. A
+    /// row dropped from the page ([`Combined::drop_past_page`]) leaves its
+    /// key, which its duplicates are still told by.
     keys: Vec<u8>,
     key_starts: Vec<usize>,
     seen: hashbrown::HashTable<u32>,
@@ -742,14 +1435,24 @@ pub struct Combined {
     /// Each output column's nondeterministic collation: its rows are told
     /// apart by the key (`collation::set_op_collations`).
     collations: Vec<Option<crate::core::rql::collation::Strength>>,
+    /// The declared type of each output column whose stored cells are tagged
+    /// as text ([`stored_as_text`]).
+    kinds: Vec<Option<DbType>>,
     /// The integer type each output column is widened to, if any.
     widen: Vec<Option<DbType>>,
+    /// Whether the branches' `bpchar` values have their blanks, which the
+    /// rows keep and no comparison counts ([`SHOWN`]).
+    blanks: bool,
     /// Per branch, the scale each rescaled column's cells are at
     /// ([`union_decimal_scales`]).
     rescale: Option<Vec<Vec<Option<u32>>>>,
     sort: Vec<SortKey>,
     limit: Option<u64>,
     offset: u64,
+    /// Which output columns are text in every branch ([`Combined::set_text`]).
+    text: Vec<bool>,
+    /// How many rows are held before those past the page are dropped.
+    drop_at: usize,
     /// The operator before each branch after the first, for its name.
     ops: Vec<crate::core::rql::join::SetKind>,
     /// Which branches have no `FROM`.
@@ -757,6 +1460,10 @@ pub struct Combined {
     /// Each output column's family, the type that set it, and whether that
     /// was a string constant ([`Combined::same_families`]).
     families: Vec<Option<(u8, DbType, bool)>>,
+    /// How many columns the first branch with a row has.
+    width: Option<usize>,
+    /// The memory the kept rows and keys take.
+    room: crate::core::large_memory::Growth,
 }
 
 impl Combined {
@@ -768,6 +1475,34 @@ impl Combined {
     /// rows apart by key (`collation::set_op_collations`).
     pub fn set_collations(&mut self, collations: Vec<Option<crate::core::rql::collation::Strength>>) {
         self.collations = collations;
+    }
+
+    /// Each output column's type, as far as its branches tell one: what a
+    /// stored cell of it, tagged as text, is compared by.
+    pub fn set_types(&mut self, types: &[Option<DbType>]) {
+        if self.documents.len() < types.len() {
+            self.documents.resize(types.len(), false);
+        }
+        for (document, t) in self.documents.iter_mut().zip(types) {
+            *document |= *t == Some(DbType::JSONB);
+        }
+        // (An array's cells say their elements' type themselves.)
+        let kind = |t: &DbType| if matches!(t, DbType::ARRAYOF(_)) { DbType::ARRAY } else { t.clone() };
+        self.kinds = types.iter().map(|t| t.as_ref().filter(|t| stored_as_text(t)).map(kind)).collect();
+    }
+
+    /// Which output columns every branch declares as text, `declared` being
+    /// each branch's types: no cell of such a column is of another type, so
+    /// its rows are compared alike whatever branches come after.
+    pub fn set_text(&mut self, declared: &[Vec<Option<DbType>>]) {
+        let width = declared.iter().map(Vec::len).min().unwrap_or(0);
+        self.text = (0..width).map(|at| declared.iter().all(|branch| branch[at] == Some(DbType::STRING))).collect();
+    }
+
+    /// Whether the trailing `ORDER BY` sorts a column of type `json`, `types`
+    /// being the columns' types: PostgreSQL has no order for one.
+    pub fn sorts_json(&self, types: &[Option<DbType>]) -> bool {
+        self.sort.iter().any(|key| types.get(key.position) == Some(&Some(DbType::JSONTEXT)))
     }
 
     pub fn new(
@@ -790,14 +1525,20 @@ impl Combined {
             state: ahash::RandomState::new(),
             documents,
             collations: Vec::new(),
+            kinds: Vec::new(),
             widen,
+            blanks: parts.branches.iter().any(|b| b.contains(SHOWN)),
             rescale: None,
             sort,
             limit: parts.limit,
             offset: parts.offset,
+            text: Vec::new(),
+            drop_at: 0,
             ops: parts.ops.iter().map(|op| op.kind).collect(),
-            constant: parts.branches.iter().map(|b| constant_branch(b).is_some()).collect(),
+            constant: parts.branches.iter().map(|b| constant_branch(b).is_some() && has_quoted_item(b)).collect(),
             families: Vec::new(),
+            width: None,
+            room: crate::core::large_memory::Growth::in_engine(),
         })
     }
 
@@ -819,6 +1560,13 @@ impl Combined {
         let mut shown: Vec<bool> = Vec::new();
         for row in serialized_rows(rows) {
             let row = row.map_err(read)?;
+            crate::core::cancel::turn(crate::core::cancel::A_ROW)?;
+            if shown.is_empty() {
+                let count = serialized_cells(row).map_err(read)?.count();
+                if *self.width.get_or_insert(count) != count {
+                    return Err(unlike_counts(operator_name(&self.ops, branch)));
+                }
+            }
             for (position, cell) in serialized_cells(row).map_err(read)?.enumerate() {
                 let cell = cell.map_err(read)?;
                 if shown.len() <= position {
@@ -861,7 +1609,8 @@ impl Combined {
                         "a {op} of a date and a timestamp is not supported yet: cast the date (d::timestamp) in its branch"
                     ));
                 }
-                return Err(format!("{op} types {} and {} cannot be matched", type_display(&first), type_display(&cell.column_type)));
+                let families = (type_family(&first, false), type_family(&cell.column_type, false));
+                return Err(no_common_type(op, &type_display(&first), &type_display(&cell.column_type), families));
             }
             if !shown.is_empty() && shown.iter().all(|s| *s) {
                 break;
@@ -886,21 +1635,60 @@ impl Combined {
         self.rescale = rescale;
     }
 
+    /// Whether its rows are the union's as they come: none is sorted, left
+    /// out or counted.
+    pub(crate) fn passes_on(&self) -> bool {
+        self.sort.is_empty() && self.limit.is_none() && self.offset == 0
+    }
+
+    /// Whether its rows are the first of the union's, in their order.
+    pub(crate) fn is_unsorted(&self) -> bool {
+        self.sort.is_empty()
+    }
+
+    /// Whether the rows of branch `branch` are kept as they are given.
+    pub(crate) fn leaves(&self, branch: usize) -> bool {
+        !self.widen.iter().any(Option::is_some) && self.rescale.as_ref().and_then(|r| r.get(branch)).is_none()
+    }
+
+    /// Bytes it holds.
+    pub(crate) fn held(&self) -> usize {
+        self.out.len()
+    }
+
+    /// The rows kept so far, which go another way: only where it
+    /// [`Self::passes_on`] them.
+    pub(crate) fn take_rows(&mut self) -> Vec<u8> {
+        let from = self.starts.first().copied().unwrap_or(self.out.len());
+        self.starts.clear();
+        self.out.split_off(from)
+    }
+
+    /// Those rows again, before any is added.
+    pub(crate) fn give_back(&mut self, rows: Vec<u8>) {
+        if !rows.is_empty() {
+            self.starts.push(self.out.len());
+            self.out.extend_from_slice(&rows);
+        }
+    }
+
     /// Adds one branch's serialized rows. `distinct` drops each row equal to
     /// one already kept; the branches for which it is set must come first.
     /// `branch` is its position among the UNION's branches.
     pub fn push(&mut self, rows: &[u8], distinct: bool, branch: usize) -> Result<(), String> {
         self.same_families(rows, branch)?;
-        let rescale = self.rescale.as_ref().and_then(|r| r.get(branch)).map(Vec::as_slice);
+        let rescale: Option<Vec<Option<u32>>> = self.rescale.as_ref().and_then(|r| r.get(branch)).cloned();
+        let rescale = rescale.as_deref();
         let mut key = Vec::new();
         for row in serialized_rows(rows) {
             if self.is_full() {
                 break;
             }
             let row = row.map_err(|e| format!("a UNION branch's rows could not be read: {}", e))?;
+            crate::core::cancel::turn(crate::core::cancel::A_ROW + row.len())?;
             if distinct {
                 key.clear();
-                duplicate_key(row, &self.documents, rescale, &self.widen, &self.collations, &mut key)
+                duplicate_key(row, &self.documents, &self.kinds, rescale, &self.widen, &self.collations, &mut key)
                     .map_err(|e| format!("a UNION branch's rows could not be read: {}", e))?;
                 let hash = self.state.hash_one(&key[..]);
                 let (keys, key_starts) = (&self.keys, &self.key_starts);
@@ -921,13 +1709,121 @@ impl Combined {
             }
             self.starts.push(self.out.len());
             if self.widen.iter().any(Option::is_some) || rescale.is_some() {
-                push_widened(row, &self.widen, rescale, &mut self.out)
+                push_widened(row, &self.widen, rescale, self.blanks, &mut self.out)
                     .map_err(|e| format!("a UNION branch's rows could not be read: {}", e))?;
             } else {
                 self.out.extend_from_slice(row);
             }
+            // With the branch's rows, which are read meanwhile.
+            self.room.reach((rows.len() + self.out.capacity() + self.keys.capacity()) as u64)?;
+            if !self.sort.is_empty() && self.starts.len() >= self.drop_at {
+                self.drop_past_page()?;
+            }
         }
         Ok(())
+    }
+
+    /// Of a sorted result cut by a `LIMIT`, drops the rows held so far that
+    /// are already past its first `OFFSET + LIMIT`: no later row brings one
+    /// back. The rest keep the order they came in, which ties are left in.
+    ///
+    /// Only where two rows compare the same whatever rows come later: how a
+    /// column's cells compare can depend on all of them ([`sorted_as`]). And
+    /// a sort column no row has is left to [`Combined::finish`] to refuse.
+    fn drop_past_page(&mut self) -> Result<(), String> {
+        const FEWEST: usize = 4096;
+        let keep = self.limit.and_then(|n| usize::try_from(n.saturating_add(self.offset)).ok());
+        let Some(keep) = keep.filter(|n| *n > 0) else {
+            self.drop_at = usize::MAX;
+            return Ok(());
+        };
+        let enough = keep.saturating_mul(2).max(FEWEST);
+        let held = self.starts.len();
+        if held < enough {
+            self.drop_at = enough;
+            return Ok(());
+        }
+        crate::core::rql::join::cancel_reason()?;
+        let Some(kept) = self.page_so_far(keep)? else {
+            // Asked again once there are twice as many.
+            self.drop_at = held.saturating_mul(2);
+            return Ok(());
+        };
+        let mut starts = Vec::with_capacity(enough);
+        let mut to = self.starts[0];
+        for i in kept {
+            let from = self.starts[i];
+            let end = self.starts.get(i + 1).copied().unwrap_or(self.out.len());
+            self.out.copy_within(from..end, to);
+            starts.push(to);
+            to += end - from;
+        }
+        self.out.truncate(to);
+        self.starts = starts;
+        self.drop_at = enough;
+        Ok(())
+    }
+
+    /// The rows held that are among the first `keep` (fewer than are held) in
+    /// the sort's order, by their places, ascending. `None` where that is not
+    /// settled yet.
+    fn page_so_far(&self, keep: usize) -> Result<Option<Vec<usize>>, String> {
+        let width = self.sort.len();
+        let mut cells: Vec<(DbType, &[u8])> = Vec::with_capacity(self.starts.len() * width);
+        // The one type each sort column's values have been of.
+        let mut only: Vec<Option<DbType>> = vec![None; width];
+        let mut row: Vec<(DbType, &[u8])> = Vec::new();
+        for (i, start) in self.starts.iter().enumerate() {
+            let end = self.starts.get(i + 1).copied().unwrap_or(self.out.len());
+            row.clear();
+            for cell in serialized_cells(&self.out[*start..end]).map_err(|e| e.to_string())? {
+                let cell = cell.map_err(|e| e.to_string())?;
+                row.push((cell.column_type, cell.data));
+            }
+            for (key, only) in self.sort.iter().zip(&mut only) {
+                let Some((ty, data)) = row.get(key.position) else { return Ok(None) };
+                if *ty != DbType::NULL {
+                    match only {
+                        Some(held) if held == ty => {}
+                        Some(_) => return Ok(None),
+                        None => *only = Some(ty.clone()),
+                    }
+                }
+                cells.push((ty.clone(), *data));
+            }
+        }
+        let settled = |key: &SortKey, only: &Option<DbType>| {
+            let flag = |flags: &[bool]| flags.get(key.position).copied().unwrap_or(false);
+            flag(&self.documents)
+                || match self.kinds.get(key.position).and_then(Option::as_ref) {
+                    Some(kind) => !matches!(kind, DbType::ARRAY | DbType::ARRAYOF(_)),
+                    None => only.as_ref().is_none_or(|t| t.physical() != DbType::STRING || (flag(&self.text) && *t == DbType::STRING)),
+                }
+        };
+        if !self.sort.iter().zip(&only).all(|(key, only)| settled(key, only)) {
+            return Ok(None);
+        }
+        let compare = |a: &usize, b: &usize| {
+            for (at, key) in self.sort.iter().enumerate() {
+                let ord = compare_cells(
+                    cells.get(a * width + at),
+                    cells.get(b * width + at),
+                    self.documents.get(key.position).copied().unwrap_or(false),
+                    self.kinds.get(key.position).and_then(Option::as_ref),
+                    self.collations.get(key.position).copied().flatten(),
+                    key,
+                );
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+            a.cmp(b)
+        };
+        let mut order: Vec<usize> = (0..self.starts.len()).collect();
+        order.select_nth_unstable_by(keep - 1, compare);
+        order.truncate(keep);
+        order.sort_unstable();
+        Ok(Some(order))
     }
 
     /// Every branch's serialized rows, combined by `parts.ops` where they
@@ -945,13 +1841,19 @@ impl Combined {
             self.same_families(bytes, branch)?;
         }
         let mut sets: Vec<Vec<SetRow<'_>>> = Vec::with_capacity(leaves.len());
+        let mut room = crate::core::large_memory::Growth::in_engine();
+        let mut held = 0u64;
         for (branch, bytes) in leaves.iter().enumerate() {
             let rescale = self.rescale.as_ref().and_then(|r| r.get(branch)).map(Vec::as_slice);
             let mut rows = Vec::new();
             for row in serialized_rows(bytes) {
                 let row = row.map_err(read)?;
+                crate::core::cancel::turn(2 * crate::core::cancel::A_ROW + row.len())?;
                 let mut key = Vec::new();
-                duplicate_key(row, &self.documents, rescale, &self.widen, &self.collations, &mut key).map_err(read)?;
+                duplicate_key(row, &self.documents, &self.kinds, rescale, &self.widen, &self.collations, &mut key).map_err(read)?;
+                // Its key again where it is looked for among the others.
+                held += 2 * key.len() as u64 + 128;
+                room.reach(held)?;
                 rows.push(SetRow { branch, row, key });
             }
             sets.push(rows);
@@ -991,20 +1893,26 @@ impl Combined {
     /// Keeps one row of branch `branch` as it is, widened or rescaled as the
     /// column says.
     fn keep(&mut self, row: &[u8], branch: usize) -> Result<(), String> {
+        crate::core::cancel::turn(crate::core::cancel::A_ROW + row.len())?;
         let rescale: Option<Vec<Option<u32>>> = self.rescale.as_ref().and_then(|r| r.get(branch)).cloned();
         self.starts.push(self.out.len());
         if self.widen.iter().any(Option::is_some) || rescale.is_some() {
-            push_widened(row, &self.widen, rescale.as_deref(), &mut self.out)
+            push_widened(row, &self.widen, rescale.as_deref(), self.blanks, &mut self.out)
                 .map_err(|e| format!("a set operation's rows could not be read: {}", e))?;
         } else {
             self.out.extend_from_slice(row);
         }
-        Ok(())
+        self.room.reach(self.out.capacity() as u64)
     }
 
     /// The combined rows, sorted, offset and limited, after what `out` began
     /// with.
-    pub fn finish(self) -> Result<Vec<u8>, String> {
+    pub fn finish(mut self) -> Result<Vec<u8>, String> {
+        // Each row's cells while it is sorted, and the rows once more.
+        let again = if self.limit.is_some() { 0 } else { self.out.len() };
+        if !self.sort.is_empty() || self.offset > 0 {
+            self.room.reach((self.out.capacity() + self.keys.capacity() + again + 128 * self.starts.len()) as u64)?;
+        }
         let base = self.starts.first().copied().unwrap_or(self.out.len());
         let row_at = |i: usize| -> &[u8] {
             let end = self.starts.get(i + 1).copied().unwrap_or(self.out.len());
@@ -1015,10 +1923,18 @@ impl Combined {
             // Each row's sort cells, read once rather than once per comparison.
             let mut cells: Vec<Vec<Option<(DbType, &[u8])>>> = Vec::with_capacity(order.len());
             for i in 0..self.starts.len() {
+                crate::core::cancel::turn(crate::core::cancel::A_ROW)?;
                 let mut row: Vec<Option<(DbType, &[u8])>> = Vec::new();
-                for cell in serialized_cells(row_at(i)).map_err(|e| e.to_string())? {
+                for (position, cell) in serialized_cells(row_at(i)).map_err(|e| e.to_string())?.enumerate() {
                     let cell = cell.map_err(|e| e.to_string())?;
-                    row.push(Some((cell.column_type, cell.data)));
+                    // A `bpchar` sorts without its blanks.
+                    let data = match self.widen.get(position) {
+                        Some(Some(DbType::BPCHAR(_))) if self.blanks && cell.column_type == DbType::STRING => {
+                            &cell.data[..cell.data.iter().rposition(|b| *b != b' ').map_or(0, |at| at + 1)]
+                        }
+                        _ => cell.data,
+                    };
+                    row.push(Some((cell.column_type, data)));
                 }
                 if let Some(key) = self.sort.iter().find(|k| k.position >= row.len()) {
                     return Err(format!(
@@ -1030,15 +1946,22 @@ impl Combined {
             }
             let documents = &self.documents;
             let collations = &self.collations;
+            let kinds: Vec<Option<DbType>> = self
+                .sort
+                .iter()
+                .map(|key| sorted_as(self.kinds.get(key.position).cloned().flatten(), cells.iter().map(|row| row[key.position].as_ref())))
+                .collect();
             // A stable sort, so rows the keys call equal keep the order the
             // branches produced them in.
             order.sort_by(|&a, &b| {
-                for key in &self.sort {
+                for (key, kind) in self.sort.iter().zip(&kinds) {
+                    crate::core::cancel::must_turn(32);
                     let document = documents.get(key.position).copied().unwrap_or(false);
                     let ord = compare_cells(
                         cells[a][key.position].as_ref(),
                         cells[b][key.position].as_ref(),
                         document,
+                        kind.as_ref(),
                         collations.get(key.position).copied().flatten(),
                         key,
                     );
@@ -1066,7 +1989,9 @@ impl Combined {
         let mut out = Vec::with_capacity(self.out.len());
         out.extend_from_slice(&self.out[..base]);
         for &i in picked {
-            out.extend_from_slice(row_at(i));
+            let row = row_at(i);
+            crate::core::cancel::turn(crate::core::cancel::A_ROW + row.len())?;
+            out.extend_from_slice(row);
         }
         Ok(out)
     }
@@ -1085,10 +2010,18 @@ struct SetRow<'a> {
     key: Vec<u8>,
 }
 
+impl SetRow<'_> {
+    /// One look at this row by its key: a turn of the statement's.
+    fn looked_at(&self) {
+        crate::core::cancel::must_turn(crate::core::cancel::A_ROW + self.key.len());
+    }
+}
+
 /// How many times each key appears in `rows`.
 fn key_counts(rows: &[SetRow<'_>]) -> std::collections::HashMap<Vec<u8>, usize> {
     let mut counts = std::collections::HashMap::with_capacity(rows.len());
     for r in rows {
+        r.looked_at();
         *counts.entry(r.key.clone()).or_insert(0) += 1;
     }
     counts
@@ -1101,7 +2034,12 @@ fn union_rows<'a>(mut a: Vec<SetRow<'a>>, b: Vec<SetRow<'a>>, all: bool) -> Vec<
         return a;
     }
     let mut seen = std::collections::HashSet::with_capacity(a.len());
-    a.into_iter().filter(|r| seen.insert(r.key.clone())).collect()
+    a.into_iter()
+        .filter(|r| {
+            r.looked_at();
+            seen.insert(r.key.clone())
+        })
+        .collect()
 }
 
 /// `a INTERSECT [ALL] b`: each row of `a` that `b` has, once; or as many
@@ -1116,16 +2054,20 @@ fn union_rows<'a>(mut a: Vec<SetRow<'a>>, b: Vec<SetRow<'a>>, all: bool) -> Vec<
 /// 2.2500. Counted here, where PostgreSQL estimates: a VALUES list, which it
 /// has no statistics for, it takes to have as many groups as rows.
 fn intersect_rows<'a>(a: Vec<SetRow<'a>>, b: Vec<SetRow<'a>>, all: bool) -> Vec<SetRow<'a>> {
-    let groups = |rows: &[SetRow<'a>]| rows.iter().map(|r| &r.key).collect::<std::collections::HashSet<_>>().len();
+    let groups = |rows: &[SetRow<'a>]| {
+        rows.iter().inspect(|r| r.looked_at()).map(|r| &r.key).collect::<std::collections::HashSet<_>>().len()
+    };
     if groups(&b) < groups(&a) {
         let mut from_b: std::collections::HashMap<Vec<u8>, std::collections::VecDeque<SetRow<'a>>> =
             std::collections::HashMap::with_capacity(b.len());
         for r in b {
+            r.looked_at();
             from_b.entry(r.key.clone()).or_default().push_back(r);
         }
         return a
             .into_iter()
             .filter_map(|r| {
+                r.looked_at();
                 let rows = from_b.get_mut(&r.key)?;
                 // Without ALL a key is taken once: its entry goes with it.
                 if all { rows.pop_front() } else { from_b.remove(&r.key).and_then(|mut rows| rows.pop_front()) }
@@ -1135,6 +2077,7 @@ fn intersect_rows<'a>(a: Vec<SetRow<'a>>, b: Vec<SetRow<'a>>, all: bool) -> Vec<
     let mut counts = key_counts(&b);
     let mut seen = std::collections::HashSet::new();
     a.into_iter()
+        .inspect(|r| r.looked_at())
         .filter(|r| match counts.get_mut(&r.key) {
             Some(n) if *n > 0 => {
                 if all {
@@ -1155,6 +2098,7 @@ fn except_rows<'a>(a: Vec<SetRow<'a>>, b: Vec<SetRow<'a>>, all: bool) -> Vec<Set
     let mut counts = key_counts(&b);
     let mut seen = std::collections::HashSet::new();
     a.into_iter()
+        .inspect(|r| r.looked_at())
         .filter(|r| match counts.get_mut(&r.key) {
             Some(n) if *n > 0 => {
                 if all {
@@ -1215,6 +2159,7 @@ fn compare_cells(
     a: Option<&(DbType, &[u8])>,
     b: Option<&(DbType, &[u8])>,
     document: bool,
+    kind: Option<&DbType>,
     collation: Option<crate::core::rql::collation::Strength>,
     key: &SortKey,
 ) -> Ordering {
@@ -1232,7 +2177,7 @@ fn compare_cells(
                 Some(strength) if text_like(&a.0) && text_like(&b.0) => {
                     crate::core::rql::collation::compare(a.1, b.1, strength)
                 }
-                _ => compare_values(a, b, document),
+                _ => compare_values(a, b, document, kind),
             }
         }
     };
@@ -1240,7 +2185,7 @@ fn compare_cells(
 }
 
 /// Two non-NULL values of one output column, in PostgreSQL's order.
-fn compare_values(a: &(DbType, &[u8]), b: &(DbType, &[u8]), document: bool) -> Ordering {
+fn compare_values(a: &(DbType, &[u8]), b: &(DbType, &[u8]), document: bool, kind: Option<&DbType>) -> Ordering {
     let ((ta, va), (tb, vb)) = (a, b);
     // A stored document arrives typed as text and a computed one as `jsonb`;
     // both are documents and order as documents.
@@ -1272,15 +2217,25 @@ fn compare_values(a: &(DbType, &[u8]), b: &(DbType, &[u8]), document: bool) -> O
             };
         }
     }
-    // A `cidr` is an `inet`'s bytes: the two compare as one type.
-    let network = |t: &DbType| matches!(t, DbType::INET | DbType::CIDR);
-    if ta == tb || (network(ta) && network(tb)) {
+    // A stored cell is tagged with the type it is stored as, a computed one
+    // with its own (an array, a `timestamp`, a `cidr`): one type, whose order
+    // is the declared one's, or the computed cell's where none is known.
+    let stored = ta.physical();
+    if stored == tb.physical() {
+        let ty = match kind.filter(|_| stored == DbType::STRING) {
+            Some(kind) => kind,
+            None if *ta == DbType::STRING => tb,
+            None => ta,
+        };
+        if let DbType::ARRAYOF(element) = ty {
+            return crate::core::value_codec::array_order_as(va, vb, Some(&DbType::from_byte(*element)));
+        }
         if va.is_empty() || vb.is_empty() {
             // Only text has an empty value, and it sorts first, as its bytes do.
             return va.len().cmp(&vb.len());
         }
         return crate::core::processor::concurrent_processor::compare_bytes_as_type(
-            ta.clone(),
+            ty.clone(),
             va,
             vb,
         );
@@ -1299,6 +2254,99 @@ fn compare_values(a: &(DbType, &[u8]), b: &(DbType, &[u8]), document: bool) -> O
     // Types PostgreSQL would not have put in one column. A fixed order keeps
     // the sort total.
     ta.to_byte().cmp(&tb.to_byte()).then_with(|| va.cmp(vb))
+}
+
+/// Whether a stored cell of `ty` is tagged as text while a computed one has
+/// its own tag: an array, a `bytea`, a bit string, a range and the like. (A
+/// document is told by [`Combined`]'s `documents`.)
+fn stored_as_text(ty: &DbType) -> bool {
+    !matches!(ty, DbType::STRING | DbType::BPCHAR(_) | DbType::JSONB | DbType::JSONTEXT) && ty.physical() == DbType::STRING
+}
+
+/// The one type a sorted column's text-tagged cells are compared by: `kind`,
+/// else a computed cell's own, and for arrays of several element types
+/// (`int[]` beside a constant's `text[]`) the element type they share. By
+/// each pair's own types they had no one order, which a sort may panic on.
+fn sorted_as<'a, 'b: 'a>(kind: Option<DbType>, cells: impl Iterator<Item = Option<&'a (DbType, &'b [u8])>> + Clone) -> Option<DbType> {
+    let kind = kind.or_else(|| {
+        let own = |t: &DbType| *t == DbType::JSONB || stored_as_text(t);
+        cells.clone().flatten().map(|(t, _)| t).find(|t| {
+            crate::core::cancel::must_turn(8);
+            own(t)
+        })
+        .cloned()
+    })?;
+    if !matches!(kind, DbType::ARRAY | DbType::ARRAYOF(_)) {
+        return Some(kind);
+    }
+    let rank = |t: &DbType| [DbType::I16, DbType::I32, DbType::I64, DbType::DECIMAL, DbType::F32, DbType::F64].iter().position(|n| n == t);
+    let (mut last, mut mixed, mut element) = (None, false, None::<DbType>);
+    for (_, data) in cells.flatten() {
+        crate::core::cancel::must_turn(8);
+        // (An empty array may be of no type.)
+        let Some(oid) = data.get(8..12).filter(|_| data[..4] != [0; 4]) else { continue };
+        if last == Some(oid) {
+            continue;
+        }
+        mixed |= last.is_some();
+        last = Some(oid);
+        let Some(t) = <[u8; 4]>::try_from(oid).ok().map(i32::from_be_bytes).and_then(crate::core::value_codec::element_type_of_oid) else {
+            continue;
+        };
+        if element.as_ref().is_none_or(|held| rank(held).zip(rank(&t)).is_some_and(|(held, t)| held < t)) {
+            element = Some(t);
+        }
+    }
+    Some(element.filter(|_| mixed).map_or(DbType::ARRAY, |t| DbType::ARRAYOF(t.to_byte())))
+}
+
+/// What a text-tagged cell of type `ty` is told apart by: its value
+/// (`pg_types::group_key`), and of an array not the element type it is
+/// written under, which a constant's or an `int8[]` beside an `int4[]` is not.
+fn value_key<'a>(ty: &DbType, data: &'a [u8]) -> std::borrow::Cow<'a, [u8]> {
+    let mut key = crate::core::pg_types::group_key(ty, data);
+    if matches!(ty, DbType::ARRAY | DbType::ARRAYOF(_))
+        // (An array's own bytes, which begin with its dimensions.)
+        && matches!(data, [0, 0, 0, 1..=6, ..])
+        && matches!(key, std::borrow::Cow::Borrowed(_))
+        && let Some(oid) = key.to_mut().get_mut(8..12)
+    {
+        oid.fill(0);
+    }
+    key
+}
+
+/// Each output column's type from its branches' (`types`): one stored as
+/// text wins over a constant's `text`, which is read as it. The flag is
+/// whether every column of the result has one.
+pub fn column_types(branches: &[String], types: &[Vec<Option<DbType>>]) -> (Vec<Option<DbType>>, bool) {
+    let mut out: Vec<Option<DbType>> = Vec::new();
+    let mut whole = false;
+    for (branch, types) in branches.iter().zip(types) {
+        if out.len() < types.len() {
+            out.resize(types.len(), None);
+        }
+        for (held, t) in out.iter_mut().zip(types) {
+            let Some(t) = t.as_ref().filter(|t| **t != DbType::NULL) else { continue };
+            if held.as_ref().is_none_or(|h| *h == DbType::STRING && *t != DbType::STRING) {
+                *held = Some(t.clone());
+            }
+        }
+        // A `*` is more columns than its branch's types say.
+        whole |= !types.is_empty() && !has_star(branch);
+    }
+    let whole = whole && out.iter().all(Option::is_some);
+    (out, whole)
+}
+
+/// Whether a `*` or `q.*` is among a branch's select items.
+pub fn has_star(branch: &str) -> bool {
+    crate::core::rql::cte::select_list_of(crate::core::sql_scan::without_outer_parentheses(branch)).is_none_or(|list| {
+        list.contains('*')
+            && crate::core::rql::lexer_ct::split_definitions(crate::core::rql::cte::without_set_quantifier(list))
+                .iter()
+                .any(|item| item.trim() == "*" || item.trim().ends_with(".*"))
+    })
 }
 
 fn text_like(ty: &DbType) -> bool {
@@ -1349,10 +2397,14 @@ fn number(ty: &DbType, v: &[u8]) -> Option<f64> {
 ///   whole number, as `int` and `float8` unify to `float8` and 1 = 1.0; any
 ///   other float is its value as an `f64`, zero and NaN each spelled once.
 /// - Text and a single character are their bytes, so `text` meets `varchar`.
-/// - Anything else keeps its type tag with its bytes, as before.
+/// - What is stored as text (an array, a `bytea`, a range) is keyed as text,
+///   by its value: a stored cell is tagged so, a computed one is not. `kinds`
+///   says the stored one's type.
+/// - Anything else keeps the tag it is stored under with its bytes.
 fn duplicate_key(
     row: &[u8],
     documents: &[bool],
+    kinds: &[Option<DbType>],
     rescale: Option<&[Option<u32>]>,
     widen: &[Option<DbType>],
     collations: &[Option<crate::core::rql::collation::Strength>],
@@ -1441,10 +2493,15 @@ fn duplicate_key(
                 let end = data.iter().rposition(|b| *b != b' ').map_or(0, |at| at + 1);
                 Some(std::borrow::Cow::Borrowed(&data[..end]))
             }
-            DbType::STRING => Some(std::borrow::Cow::Borrowed(data)),
+            DbType::STRING => Some(match kinds.get(position).and_then(Option::as_ref) {
+                Some(kind) => value_key(kind, data),
+                None => std::borrow::Cow::Borrowed(data),
+            }),
             DbType::CHAR => Some(std::borrow::Cow::Borrowed(
                 crate::core::value_codec::legacy_char_text(data).as_bytes(),
             )),
+            // By value: `{1.0}` is `{1}`.
+            t if t.physical() == DbType::STRING => Some(value_key(t, data)),
             _ => None,
         };
         match text {
@@ -1454,10 +2511,14 @@ fn duplicate_key(
                 out.extend_from_slice(&text);
             }
             None => {
+                // An interval by value: 1 day is 24 hours.
+                let data = crate::core::pg_types::group_key(ty, data);
                 out.push(6);
-                out.push(ty.to_byte());
+                // A stored `timestamp` is tagged as the `timestamptz` it is
+                // stored as, a `cidr` as an `inet`.
+                out.push(ty.physical().to_byte());
                 out.extend_from_slice(&(data.len() as u32).to_le_bytes());
-                out.extend_from_slice(data);
+                out.extend_from_slice(&data);
             }
         }
     }
@@ -1478,8 +2539,8 @@ mod tests {
                 (Some(DbType::DECIMAL), 2),
                 (Some(DbType::STRING), 0),
                 (Some(DbType::NULL), 0),
-                (Some(DbType::NULL), 0),
-                (Some(DbType::NULL), 0)
+                (Some(DbType::DECIMAL), 0),
+                (Some(DbType::STRING), 0)
             ])
         );
         // An item that computes its value is typed as the statement types
@@ -1515,8 +2576,94 @@ mod tests {
 
     fn key(columns: Vec<Column>, documents: &[bool]) -> Vec<u8> {
         let mut out = Vec::new();
-        duplicate_key(&serialized(columns), documents, None, &[], &[], &mut out).unwrap();
+        duplicate_key(&serialized(columns), documents, &[], None, &[], &[], &mut out).unwrap();
         out
+    }
+
+    #[test]
+    fn a_stored_cell_and_a_computed_one_are_one_value() {
+        // Every type stored under another's tag.
+        for ty in [
+            DbType::BYTEA,
+            DbType::ARRAY,
+            DbType::BIT,
+            DbType::VARBIT,
+            DbType::TSVECTOR,
+            DbType::INT4RANGE,
+            DbType::NUMRANGE,
+            DbType::JSONTEXT,
+            DbType::TIMESTAMP,
+            DbType::CIDR,
+        ] {
+            let data = [0u8, 0, 0, 3, 7, 1, 9, 9];
+            let stored = (ty.physical(), &data[..]);
+            let computed = (ty.clone(), &data[..]);
+            let kinds = [Some(ty.clone()).filter(stored_as_text)];
+            let keyed = |(ty, data): &(DbType, &[u8])| {
+                let mut out = Vec::new();
+                duplicate_key(&serialized(vec![cell(1, ty.clone(), data)]), &[], &kinds, None, &[], &[], &mut out).unwrap();
+                out
+            };
+            assert_eq!(keyed(&stored), keyed(&computed), "{ty}");
+            assert_eq!(compare_values(&stored, &computed, false, None), Ordering::Equal, "{ty}");
+        }
+        // Two stored ones of a known type, by its order: B'1' after B'0001'.
+        let (short, long) = ([0u8, 0, 0, 1, 0x80], [0u8, 0, 0, 4, 0x10]);
+        let (short, long) = ((DbType::STRING, &short[..]), (DbType::STRING, &long[..]));
+        assert_eq!(compare_values(&short, &long, false, Some(&DbType::VARBIT)), Ordering::Greater);
+        assert_eq!(compare_values(&short, &long, false, None), Ordering::Less);
+    }
+
+    /// Arrays of several element types: equal ones are one row, and they have
+    /// one order.
+    #[test]
+    fn arrays_of_two_element_types_are_compared_by_one() {
+        let array = |oid: i32, element: &str| {
+            let mut out = Vec::new();
+            for n in [1, 0, oid, 1, 1, element.len() as i32] {
+                out.extend_from_slice(&n.to_be_bytes());
+            }
+            out.extend_from_slice(element.as_bytes());
+            out
+        };
+        let (int, long, text) = (array(23, "10"), array(20, "10"), array(25, "10"));
+        let keyed = |ty: DbType, data: &[u8]| {
+            let mut out = Vec::new();
+            duplicate_key(&serialized(vec![cell(1, ty, data)]), &[], &[Some(DbType::ARRAY)], None, &[], &[], &mut out).unwrap();
+            out
+        };
+        assert_eq!(keyed(DbType::STRING, &int), keyed(DbType::ARRAY, &long));
+        assert_eq!(keyed(DbType::STRING, &int), keyed(DbType::ARRAY, &text));
+        assert_ne!(keyed(DbType::STRING, &int), keyed(DbType::STRING, &array(23, "9")));
+
+        let nine = array(25, "9");
+        let cells = [(DbType::STRING, &int[..]), (DbType::ARRAY, &nine[..]), (DbType::ARRAY, &text[..])];
+        let kind = sorted_as(None, cells.iter().map(Some));
+        assert_eq!(kind, Some(DbType::ARRAYOF(DbType::I32.to_byte())));
+        assert_eq!(compare_values(&cells[1], &cells[2], false, kind.as_ref()), Ordering::Less);
+        assert_eq!(compare_values(&cells[1], &cells[0], false, kind.as_ref()), Ordering::Less);
+        assert_eq!(compare_values(&cells[0], &cells[2], false, kind.as_ref()), Ordering::Equal);
+        // Of one type they are read as they say, and text has no kind.
+        assert_eq!(sorted_as(Some(DbType::ARRAY), cells[1..].iter().map(Some)), Some(DbType::ARRAY));
+        assert_eq!(sorted_as(None, [(DbType::STRING, &b"a"[..])].iter().map(Some)), None);
+    }
+
+    #[test]
+    fn a_columns_type_is_told_by_any_branch() {
+        let of = |branches: &[&str], types: &[Vec<Option<DbType>>]| {
+            column_types(&branches.iter().map(|b| b.to_string()).collect::<Vec<_>>(), types)
+        };
+        assert_eq!(
+            of(&["SELECT 'x', b FROM t", "SELECT a, f(b) FROM t"], &[
+                vec![Some(DbType::STRING), Some(DbType::BYTEA)],
+                vec![Some(DbType::ARRAY), None],
+            ]),
+            (vec![Some(DbType::ARRAY), Some(DbType::BYTEA)], true)
+        );
+        // A star is columns nobody counted.
+        assert!(!of(&["SELECT a, t.* FROM t"], &[vec![Some(DbType::ARRAY)]]).1);
+        assert!(!of(&["SELECT * FROM t"], &[vec![]]).1);
+        assert!(of(&["SELECT a * 2 FROM t"], &[vec![Some(DbType::I32)]]).1);
     }
 
     #[test]
@@ -1627,7 +2774,7 @@ mod tests {
             cell(2, DbType::NULL, b""),
         ]);
         let mut out = vec![2u8];
-        push_widened(&row, &[Some(DbType::I64), None, Some(DbType::I64)], None, &mut out).unwrap();
+        push_widened(&row, &[Some(DbType::I64), None, Some(DbType::I64)], None, false, &mut out).unwrap();
         let back = Row::decode(&out[1..]).unwrap();
         assert_eq!(back.columns.len(), 3);
         assert_eq!(back.columns[0].column_type, DbType::I64);
@@ -1637,6 +2784,46 @@ mod tests {
         assert_eq!(back.columns[2].column_type, DbType::NULL);
         // Nothing is left over after the row.
         assert_eq!(serialized_rows(&out[1..]).count(), 1);
+    }
+
+    /// A page of a sorted UNION, whose rows past it are dropped while the
+    /// branches come in, is the slice the whole sorted result has there.
+    #[test]
+    fn a_page_of_a_union_is_a_slice_of_the_whole_order() {
+        // Eleven keys and NULLs, so that most rows tie; the second column
+        // tells them apart.
+        let branch = |from: i32| -> Vec<u8> {
+            (from..from + 9000)
+                .flat_map(|i| {
+                    let key = i.wrapping_mul(7919) % 12;
+                    let key = if key == 11 { cell(0, DbType::NULL, b"") } else { cell(0, DbType::I32, &key.to_le_bytes()) };
+                    serialized(vec![key, cell(1, DbType::I32, &(i % 13_992).to_le_bytes())])
+                })
+                .collect()
+        };
+        for op in ["UNION ALL", "UNION"] {
+            for order in ["a", "a DESC", "a NULLS FIRST", "a DESC NULLS LAST"] {
+                let answer = |tail: &str| -> Vec<Vec<u8>> {
+                    let parts = split(&format!("SELECT a, b FROM x {op} SELECT a, b FROM y ORDER BY {order}{tail}"));
+                    let names = [Some("a".to_string()), Some("b".to_string())];
+                    let mut combined = Combined::new(&parts, Vec::new(), Vec::new(), &names, vec![2u8]).unwrap();
+                    for (at, from) in [0, 9000].into_iter().enumerate() {
+                        combined.push(&branch(from), at < parts.distinct_prefix, at).unwrap();
+                    }
+                    if !tail.is_empty() {
+                        assert!(combined.starts.len() < 9000, "{} rows are held", combined.starts.len());
+                    }
+                    let out = combined.finish().unwrap();
+                    assert_eq!(out[0], 2);
+                    serialized_rows(&out[1..]).map(|r| r.unwrap().to_vec()).collect()
+                };
+                let whole = answer("");
+                for (limit, offset) in [(1usize, 0usize), (10, 5), (100, 2000), (3000, 1)] {
+                    let page = answer(&format!(" LIMIT {limit} OFFSET {offset}"));
+                    assert!(page == whole[offset..offset + limit], "{op} {order} LIMIT {limit} OFFSET {offset}");
+                }
+            }
+        }
     }
 
     #[test]

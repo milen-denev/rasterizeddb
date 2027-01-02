@@ -578,7 +578,7 @@ async fn time_series_statements_are_described() {
     // what its expression is: this text was read as the inet[] `answers`.
     assert_eq!(
         rows(&c, "WITH dn AS (SELECT qname, array_to_string(answers::text[], ' ') AS answers FROM dd) SELECT answers FROM dn WHERE qname = 'evil.example'").await,
-        vec!["203.0.113.7 203.0.113.8"]
+        vec!["203.0.113.7/32 203.0.113.8/32"]
     );
     // An empty array's elements are of the type its cast names: the row
     // whose array is empty refused the whole statement.

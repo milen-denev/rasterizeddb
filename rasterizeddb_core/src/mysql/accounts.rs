@@ -250,7 +250,8 @@ pub(crate) fn translate(tokens: &[Token], database: &str) -> Option<Result<Vec<S
     }
     let mysql_form = tokens.iter().any(|t| matches!(t.tok, Tok::UserVar(_)) || t.is_word("IDENTIFIED") || t.is_word("ACCOUNT"))
         || tokens.get(name_at).is_some_and(|t| matches!(t.tok, Tok::Str(_)));
-    if matches!(head.as_str(), "CREATE" | "ALTER" | "DROP") && matches!(second.as_str(), "USER" | "ROLE") && !mysql_form {
+    // A DROP is the same in both, and the translator knows no DROP USER.
+    if matches!(head.as_str(), "CREATE" | "ALTER") && matches!(second.as_str(), "USER" | "ROLE") && !mysql_form {
         return None;
     }
     Some(match (head.as_str(), second.as_str()) {
@@ -402,6 +403,10 @@ mod tests {
         assert_eq!(ok("DROP USER IF EXISTS 'a'@'%', 'b'"), vec!["DROP ROLE IF EXISTS \"a\"".to_string(), "DROP ROLE IF EXISTS \"b\"".to_string()]);
         assert_eq!(ok("SET PASSWORD = 'n'"), vec![format!("ALTER ROLE {SESSION_USER} PASSWORD 'n'")]);
         assert_eq!(ok("RENAME USER 'a'@'%' TO 'b'@'%'"), vec!["ALTER ROLE \"a\" RENAME TO \"b\"".to_string()]);
+        // Mutation: a name without quotes left to the translator, which
+        // knows no DROP USER.
+        assert_eq!(ok("DROP USER IF EXISTS my_none"), vec!["DROP ROLE IF EXISTS \"my_none\"".to_string()]);
+        assert_eq!(ok("DROP ROLE r"), vec!["DROP ROLE \"r\"".to_string()]);
         // PostgreSQL's own forms pass through untouched.
         assert!(t("CREATE ROLE r LOGIN").is_none());
         assert!(t("ALTER USER u PASSWORD 'x'").is_none());

@@ -86,6 +86,80 @@ fn produce_and_read_back() {
     b.shutdown();
 }
 
+/// A broker that goes (its database was dropped) leaves no topic or
+/// subscription behind, and so no file of theirs open.
+///
+/// Mutation: no `Drop for Broker`.
+#[test]
+fn a_broker_that_goes_takes_its_subscriptions_along() {
+    let dir = tempfile::tempdir().unwrap();
+    for made_now in [true, false] {
+        let b = Broker::open(Some(dir.path()), "t").unwrap();
+        let (topic, sub) = {
+            let t = b.create_topic("jobs", config(1, Durability::Async), true).unwrap();
+            assert_eq!(t.subscription("workers").is_none(), made_now);
+            let s = b.subscription(&t, "workers", SubConfig::default()).unwrap();
+            (Arc::downgrade(&t), Arc::downgrade(&s))
+        };
+        drop(b);
+        // Its threads may hold it for a moment yet.
+        for _ in 0..500 {
+            if topic.strong_count() == 0 && sub.strong_count() == 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!((topic.strong_count(), sub.strong_count()), (0, 0));
+    }
+}
+
+/// One that cannot open its second subscription leaves no file of the first
+/// open.
+///
+/// Mutation: `Broker::open` keeps the topics to itself until the end.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_broker_that_does_not_open_leaves_no_file_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let logs = |of: &str| -> Vec<std::path::PathBuf> {
+        std::fs::read_dir(dir.path().join("t0"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.is_file() && p.file_name().unwrap().to_string_lossy().starts_with(of))
+            .collect()
+    };
+    {
+        let b = Broker::open(Some(dir.path()), "t").unwrap();
+        let t = b.create_topic("jobs", config(1, Durability::Async), true).unwrap();
+        assert_eq!(t.id, 0);
+        for name in ["first", "second"] {
+            b.subscription(&t, name, SubConfig::default()).unwrap();
+        }
+        b.shutdown();
+    }
+    let (first, second) = (logs("s0."), logs("s1."));
+    assert_eq!((first.len(), second.len()), (1, 1), "{first:?} {second:?}");
+    std::fs::remove_file(&second[0]).unwrap();
+    std::fs::create_dir(&second[0]).unwrap();
+    let Err(e) = Broker::open(Some(dir.path()), "t") else { panic!("it opened") };
+    assert!(e.to_string().contains("second"), "{e}");
+    let open = || {
+        std::fs::read_dir("/proc/self/fd")
+            .unwrap()
+            .filter_map(|f| std::fs::read_link(f.ok()?.path()).ok())
+            .filter(|p| p.starts_with(dir.path()))
+            .collect::<Vec<_>>()
+    };
+    // Its threads may hold it for a moment yet.
+    for _ in 0..500 {
+        if open().is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(open(), Vec::<std::path::PathBuf>::new());
+}
+
 #[test]
 fn a_reopened_broker_has_everything_it_acknowledged() {
     let dir = tempfile::tempdir().unwrap();

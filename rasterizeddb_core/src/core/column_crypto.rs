@@ -204,9 +204,6 @@ pub const MARK: &[u8] = b"rdbenc1:";
 /// passed to `each`; what it returns replaces the cell. Anything that is not
 /// a rows response, or does not parse as one, is returned as it was.
 pub fn map_cipher_cells(response: Vec<u8>, mut each: impl FnMut(&[u8]) -> Option<Vec<u8>>) -> Vec<u8> {
-    #[cfg(feature = "enable_long_row")]
-    const LEN_HEADER: usize = 8;
-    #[cfg(not(feature = "enable_long_row"))]
     const LEN_HEADER: usize = 4;
     let string = crate::core::db_type::DbType::STRING.to_byte();
     if response.first() != Some(&2) || !response.windows(MARK.len()).any(|w| w == MARK) {
@@ -236,9 +233,6 @@ pub fn map_cipher_cells(response: Vec<u8>, mut each: impl FnMut(&[u8]) -> Option
             c += 16 + size + 1;
         }
         let new_payload: usize = cols.iter().map(|(_, d, _)| 17 + d.len()).sum();
-        #[cfg(feature = "enable_long_row")]
-        out.extend_from_slice(&(new_payload as u64).to_le_bytes());
-        #[cfg(not(feature = "enable_long_row"))]
         out.extend_from_slice(&(new_payload as u32).to_le_bytes());
         for (id, data, tag) in cols {
             out.extend_from_slice(&(data.len() as u64).to_le_bytes());

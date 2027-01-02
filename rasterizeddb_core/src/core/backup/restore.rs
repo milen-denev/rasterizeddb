@@ -34,7 +34,7 @@ use std::path::{Path, PathBuf};
 use log::{info, warn};
 
 use super::manifest::{Manifest, RecoveryTarget, SnapshotEntry};
-use super::s3::S3Client;
+use super::crypt::BackupClient;
 use super::{BackupConfig, archive, manifest, timeutil};
 
 /// Written into a restored directory, so an operator can tell what it is.
@@ -64,7 +64,7 @@ pub struct RestoreReport {
 /// swapped underneath it, so the in-place path is the CLI's, taken before
 /// anything is opened.
 pub async fn run(
-    client: &S3Client,
+    client: &BackupClient,
     config: &BackupConfig,
     target_dir: &Path,
     target: RecoveryTarget,
@@ -128,7 +128,12 @@ pub async fn run(
     }
     let mut cleanup = CleanupOnDrop::arm(&staging);
 
-    let (report, in_place_locations) = build(client, config, &staging, target, target_dir).await?;
+    let mut pin = None;
+    let built = build(client, config, &staging, target, target_dir, &mut pin).await;
+    if let Some(pin) = pin {
+        pin.release().await;
+    }
+    let (report, in_place_locations) = built?;
 
     // A table restored with a seventeen-byte NUMERIC field gets its fence
     // before the directory appears: the flag is written outside the log, so
@@ -313,28 +318,9 @@ fn restored_location_dir(key: &str) -> String {
     )
 }
 
-/// Assembles the restore in `target_dir`, which is the staging directory.
-///
-/// `final_dir` is only used for messages, so they name the place the operator
-/// asked for rather than the scratch directory they never see — and for the
-/// paths the restored pool files name, which must be true after the rename.
-///
-/// Returns, with the report, the storage locations an in-place restore still
-/// has to copy into place: `(staged directory, destination)`.
-async fn build(
-    client: &S3Client,
-    config: &BackupConfig,
-    target_dir: &Path,
-    target: RecoveryTarget,
-    final_dir: &Path,
-) -> io::Result<(RestoreReport, Vec<(PathBuf, PathBuf)>)> {
-    // One GET decides the whole plan: which snapshot, which segments, where to
-    // stop. This is what the manifest exists for.
-    // Under the gate until the snapshot is chosen, and that one pinned until
-    // this returns: retention removes it, and the bundles it needs, no sooner.
-    let gate = super::retention_gate().read().await;
+async fn read_catalogue(client: &BackupClient, config: &BackupConfig) -> io::Result<Manifest> {
     let manifest_key = config.key(manifest::MANIFEST_KEY);
-    let manifest = Manifest::decode(&client.get_object(&manifest_key).await.map_err(|e| {
+    let stored = client.get_object(&manifest_key).await.map_err(|e| {
         if e.kind() == io::ErrorKind::NotFound {
             io::Error::new(
                 io::ErrorKind::NotFound,
@@ -347,15 +333,58 @@ async fn build(
         } else {
             e
         }
-    })?)?;
+    })?;
+    client.open_catalogue(&stored).await
+}
 
+/// Assembles the restore in `target_dir`, which is the staging directory.
+///
+/// `final_dir` is only used for messages, so they name the place the operator
+/// asked for rather than the scratch directory they never see — and for the
+/// paths the restored pool files name, which must be true after the rename.
+///
+/// Returns, with the report, the storage locations an in-place restore still
+/// has to copy into place: `(staged directory, destination)`.
+async fn build(
+    client: &BackupClient,
+    config: &BackupConfig,
+    target_dir: &Path,
+    target: RecoveryTarget,
+    final_dir: &Path,
+    pin: &mut Option<super::pins::ReadPin>,
+) -> io::Result<(RestoreReport, Vec<(PathBuf, PathBuf)>)> {
+    // One GET decides the whole plan: which snapshot, which segments, where to
+    // stop. This is what the manifest exists for.
+    // Under the gate until the snapshot is chosen, and that one pinned until
+    // this returns: retention removes it, and the bundles it needs, no sooner.
+    // The catalogue used is one read after the pin was there to be seen, which
+    // is what holds off another server's retention (`pins`).
+    let gate = super::retention_gate().read().await;
+    let mut waits = super::pins::PUT_BACK_WAITS_MS.into_iter();
+    let manifest = loop {
+        let manifest = read_catalogue(client, config).await?;
+        let Some(id) = manifest.snapshot_for(&target).map(|s| s.id.clone()) else {
+            // Gone since it was pinned: retention, which sees the pin, is
+            // about to put it back.
+            if pin.is_some()
+                && let Some(ms) = waits.next()
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+                continue;
+            }
+            break manifest;
+        };
+        if pin.as_ref().is_some_and(|pin| pin.is_of(&id)) {
+            break manifest;
+        }
+        *pin = Some(super::pins::ReadPin::new(client, config, &id).await);
+    };
     let snapshot = manifest.snapshot_for(&target).ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::NotFound,
             describe_no_snapshot(&manifest, &target),
         )
     })?;
-    let _pinned = super::PinnedSnapshot::new(config, &snapshot.id);
     drop(gate);
     // Refused before anything is downloaded or deleted: these become paths a
     // restore writes into, copies out of and removes.
@@ -696,6 +725,13 @@ async fn build(
         }
     }
 
+    // The state no log carries, as it was at a mark.
+    if let RecoveryTarget::Mark(name) = &target
+        && let Some(mark) = manifest.mark(name)
+    {
+        super::marks::apply(target_dir, mark, &databases_to_replay(&manifest, snapshot))?;
+    }
+
     let _ = std::fs::remove_dir_all(target_dir.join(super::STAGING_DIR));
     // The restored copy is a distinct database; letting it inherit the source's
     // identity would let it write into the source's backup prefix.
@@ -1001,6 +1037,16 @@ fn describe_no_snapshot(manifest: &Manifest, target: &RecoveryTarget) -> String 
             timeutil::format_rfc3339(*unix)
         ),
         RecoveryTarget::Latest => "the backup catalogue holds no usable snapshot".to_string(),
+        RecoveryTarget::Mark(name) if manifest.mark(name).is_none() => {
+            let known: Vec<&str> = manifest.marks.iter().map(|m| m.name.as_str()).collect();
+            format!(
+                "no backup mark named \"{name}\" in the catalogue{}",
+                if known.is_empty() { String::new() } else { format!("; it holds {}", known.join(", ")) }
+            )
+        }
+        RecoveryTarget::Mark(name) => {
+            format!("no snapshot was finished before the backup mark \"{name}\", so there is nothing to replay onto; {oldest}")
+        }
     }
 }
 
@@ -1010,7 +1056,7 @@ fn describe_no_snapshot(manifest: &Manifest, target: &RecoveryTarget) -> String 
 /// by a bounded channel — the same split the upload path uses, for the same
 /// reason: neither side has to buffer an object that may be larger than memory.
 async fn download_snapshot(
-    client: &S3Client,
+    client: &BackupClient,
     snapshot: &SnapshotEntry,
     target_dir: &Path,
 ) -> io::Result<u64> {
@@ -1020,7 +1066,7 @@ async fn download_snapshot(
 /// [`download_snapshot`], keeping only the entries `select` names a place for
 /// (see [`archive::unpack_selected`]).
 pub(super) async fn download_snapshot_selected(
-    client: &S3Client,
+    client: &BackupClient,
     snapshot: &SnapshotEntry,
     target_dir: &Path,
     select: impl FnMut(&str) -> Option<String> + Send + 'static,
@@ -1057,7 +1103,7 @@ pub(super) async fn download_snapshot_selected(
 
 /// Fetches one file object into `target_dir`, verifying its length and hash.
 async fn download_object(
-    client: &S3Client,
+    client: &BackupClient,
     object: &manifest::FileObject,
     target_dir: &Path,
 ) -> io::Result<u64> {
@@ -1067,7 +1113,7 @@ async fn download_object(
 /// [`download_object`], written under `name` rather than the name the
 /// catalogue gives it.
 pub(super) async fn download_object_as(
-    client: &S3Client,
+    client: &BackupClient,
     object: &manifest::FileObject,
     target_dir: &Path,
     name: &str,
@@ -1132,7 +1178,7 @@ pub(super) async fn download_object_as(
 /// Writes a file stored in pieces to `path`: each piece fetched in order,
 /// appended, and checked against the length and hash the catalogue gives it,
 /// and the whole against the file's length.
-async fn download_pieces(client: &S3Client, object: &manifest::FileObject, path: &Path) -> io::Result<u64> {
+async fn download_pieces(client: &BackupClient, object: &manifest::FileObject, path: &Path) -> io::Result<u64> {
     let out = std::sync::Arc::new(parking_lot::Mutex::new(io::BufWriter::with_capacity(
         256 * 1024,
         std::fs::File::create(path)?,
@@ -1196,7 +1242,7 @@ async fn download_pieces(client: &S3Client, object: &manifest::FileObject, path:
 ///
 /// Returns the number of bundles and the path of the file to replay.
 async fn download_segments(
-    client: &S3Client,
+    client: &BackupClient,
     manifest: &Manifest,
     snapshot: &SnapshotEntry,
     database: &str,
@@ -1263,7 +1309,7 @@ pub(super) fn sidecar_destination(building: &Path, final_store: &Path) -> PathBu
 /// be applied whole is reported, not fatal: the rows are restored either
 /// way, and the report says which ledger or vault file is behind.
 pub(super) async fn restore_sidecars(
-    client: &S3Client,
+    client: &BackupClient,
     manifest: &Manifest,
     snapshot: &SnapshotEntry,
     database: &str,
@@ -1316,7 +1362,7 @@ pub(super) async fn restore_sidecars(
 /// One sidecar shipment's bytes, opened under the database's key when it is
 /// customer-controlled, as [`fetch_bundle`] does a bundle.
 async fn fetch_sidecars(
-    client: &S3Client,
+    client: &BackupClient,
     shipment: &manifest::SidecarShipment,
     #[allow(unused_variables)] records_root: &Path,
 ) -> io::Result<Vec<u8>> {
@@ -1349,7 +1395,7 @@ async fn fetch_sidecars(
 /// database's bundle that is not sealed is refused, not replayed: it is not
 /// one this database's backup wrote.
 pub(super) async fn fetch_bundle(
-    client: &S3Client,
+    client: &BackupClient,
     segment: &manifest::SegmentEntry,
     #[allow(unused_variables)] records_root: &Path,
 ) -> io::Result<Vec<u8>> {
@@ -1377,7 +1423,7 @@ pub(super) async fn fetch_bundle(
 }
 
 /// One segment bundle's log records, decompressed.
-pub(super) async fn fetch_segment(client: &S3Client, key: &str) -> io::Result<Vec<u8>> {
+pub(super) async fn fetch_segment(client: &BackupClient, key: &str) -> io::Result<Vec<u8>> {
     let (tx, rx) = kanal::bounded::<Vec<u8>>(4);
     let decompressed = tokio::task::spawn_blocking(move || -> io::Result<Vec<u8>> {
         let mut decoder = zstd::stream::read::Decoder::new(ChannelReader::new(rx))?;
@@ -1535,14 +1581,14 @@ fn write_marker(target_dir: &Path, report: &RestoreReport) -> io::Result<()> {
 ///
 /// Lets the synchronous zstd decoder consume an asynchronous download without
 /// either side buffering the whole object.
-struct ChannelReader {
+pub(super) struct ChannelReader {
     rx: kanal::Receiver<Vec<u8>>,
     current: Vec<u8>,
     cursor: usize,
 }
 
 impl ChannelReader {
-    fn new(rx: kanal::Receiver<Vec<u8>>) -> Self {
+    pub(super) fn new(rx: kanal::Receiver<Vec<u8>>) -> Self {
         Self {
             rx,
             current: Vec::new(),
@@ -1591,6 +1637,8 @@ mod tests {
 
     fn entry(start_lsn: u64, end_lsn: u64) -> SnapshotEntry {
         SnapshotEntry {
+            incremental_depth: 0,
+            full_at: 0,
             id: "snap-test".to_string(),
             sequence: 0,
             key: "snapshots/snap-test.rdba.zst".to_string(),

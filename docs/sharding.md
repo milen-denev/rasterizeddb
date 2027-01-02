@@ -266,6 +266,9 @@ synchronous_commit, txn_start_time}`; the last is a new executor input, so
     two-phase transaction of the gateway's own: every shard's rows change or
     none do. It needs `unrouted = fan_out`, as a fan-out read does; a
     reference table's write needs nothing;
+  - a block that wrote on several shards and changed the schema on one is
+    refused at its COMMIT with `0A000` (`shard N could not prepare: …`), and
+    every shard rolls back. Send schema changes outside such a block;
   - a multi-row `INSERT … VALUES (…), (…)` is split by the shard each row
     goes to, and each shard's rows are sent to it as one INSERT, in the same
     transaction: a duplicate key in one row inserts none. `RETURNING` rows
@@ -565,6 +568,50 @@ today:
 | Ids below the forgotten horizon read Committed (`status.rs:1090-1091`) | Forgetting never passes a prepared id | an aborted prepared branch never reads Committed *(forget past it)* |
 | A missing settled block reads Committed (`status.rs:1096-1097`) | A prepared id never lands in a settled block | settle while prepared: block stays dense *(settle past it)* |
 
+**As built on one shard** (`core/database/prepared.rs`, 1.3.0):
+
+- `PREPARE TRANSACTION` records every live id of the transaction PREPARED and
+  every rolled-back savepoint Aborted in one write of the status log. A
+  multi-row `UPDATE` or `DELETE` is a savepoint too. The transaction's line in
+  `rdb_prepared` names its savepoints, and the next start builds the family
+  again from it before anything reads an outcome.
+- Its row, referenced-key and table locks stay with it to the outcome, and are
+  kept in `rdb_prepared.<id>` for the next start, which takes them again before
+  the database serves. A statement that needs one waits, up to its
+  `lock_timeout`. `pg_locks` lists them without a `pid`.
+- What `COMMIT` would refuse (a deferred foreign key, a serialization failure)
+  is refused at `PREPARE`. So is what statement replication would refuse, and
+  `COMMIT PREPARED` waits for the replication peers (docs/replication.md §3.3).
+  Where a shard's strict replication answers `08007`, its part is committed: the
+  gateway logs that and still answers `COMMIT`, and `rdb-shard resolve` counts
+  the part as done.
+- What a serializable transaction read and wrote is kept in `rdb_prepared.<id>`
+  as well. After a restart it conflicts with every serializable transaction that
+  reads what it wrote or writes what it read, until it ends (docs/mvcc.md).
+- A block that changed the schema is refused with `0A000`, and rolled back: its
+  undo ends with the session. Temporary tables do not count.
+- A start records a PREPARED id that `rdb_prepared` does not name as Aborted:
+  its `PREPARE` was never answered. It does so only when the file was read, or
+  is not there. A file that cannot be read ends nothing.
+- `COMMIT PREPARED` of a transaction that was rolled back is `40001`, and
+  `ROLLBACK PREPARED` of one that was committed is `55000`.
+- In a Raft group with one leader, an entry of another leader that meets a row
+  written or locked by a transaction prepared here, or waits for a table of it,
+  rolls that one back (`Database::prepared_gives_way`): the group has decided,
+  and this member must apply it. `rdb_prepared.<id>` then says so, and `COMMIT
+  PREPARED` is `40001` after a restart too. Tested by `tools/certified/cluster_test.py --only leader-prepared`.
+- When the answer to a proposed commit is lost, both outcomes are `08007` until
+  the entry has been applied here or never will be: this member leads, and has
+  applied what was committed before it did. A certified group finds out by a
+  second `COMMIT PREPARED`, whose entry it refuses if it has the first; until
+  then `ROLLBACK PREPARED` is refused.
+
+Known limits: in a Raft group the leader alone holds a prepared transaction, so
+a failover loses it: the next leader does not know it, and does not know its
+locks either. In a certified group, a `ROLLBACK PREPARED` after a restart cannot
+tell whether a commit was proposed before it. A replication slot gets a
+transaction prepared before a restart only if it was made before the `PREPARE`.
+
 These rules are built in phase 5, for 2PC only. Phase 3's commit path never
 records PREPARED (§9.2), so it leaves the status-log and vacuum horizons
 untouched. Cross-shard transactions run with `lock_timeout = 10s`; a distributed
@@ -598,7 +645,8 @@ columns run on the leader and replicate as values.
   phase 3 each reservation is a `SeqReserve` entry in the shard's log, committed
   before any value is issued, so no leader, deposed or new, reissues one. Moved
   rows keep their values and the source never reissues its space. Global order
-  is lost, as in Citus.
+  is lost, as in Citus. A column added later (`ADD COLUMN … BIGSERIAL`) has a
+  sequence of its own, held to the same values by `MINVALUE` and `MAXVALUE`.
 - **Row ids are replica-local.** They are drawn inside `RowPointer::new` by
   `last_id.fetch_add` with no way to pass one in (`core/row/row_pointer.rs:946-956`),
   and nothing needs them equal: follower apply and moves address rows by PK,
@@ -654,8 +702,18 @@ DDL is not transactional ("DDL is not transactional"), so a fan-out to 128
 shards can half-apply. It is a resumable procedure.
 
 1. The gateway takes the authority's DDL lock (`55P03` on timeout); the
-   authority appends `SCHEMA{epoch = n+1, ddl_id, sql}`. Physical-rewrite DDL
-   stays refused, as on one node until partitioning phase 6.
+   authority appends `SCHEMA{epoch = n+1, ddl_id, sql}`. DDL that
+   reads or rewrites rows (and `TRUNCATE`, `VACUUM`) runs on every shard over
+   the partitions it holds; a client's statement over all rows stays refused
+   there (`RDB02`). So does any schema change, of rows or not, when a gateway
+   sent it to a shard of its own choice (a `DO` block, a function call, a
+   native request without `route=`): the gateway tells the shard when its
+   client named it by a route key (`SET rdb.shard_named = on`), and only then
+   does the shard run it. Temporary tables and sequences, a map of one shard, a
+   pinned role and a database the shard holds whole are exempt. So is a
+   database that no other shard has: the gateway asks them (`Classify`, which
+   answers `3D000`) and says so (`SET rdb.shard_named = alone`); the shard then
+   refuses only what is about roles or other databases.
 2. Each shard leader applies `DdlApply{ddl_id, epoch, sql}` idempotently, records
    it, and acks a **schema fingerprint** per table: a 128-bit hash of
    `TableSchema` including every `write_order`, the dropped-column history and
@@ -848,6 +906,44 @@ per batch). Clock-based leader leases are phase 6, off by default, behind a
 skew-and-pause simulation. Followers serve no reads before phase 6's closed
 timestamps.
 
+**As built (own Raft, 1.3.0).** Every read of a replicated shard is
+linearizable unless `--raft-reads leader` says otherwise:
+
+| `--raft-reads` | The leader's own reads |
+|---|---|
+| `lease` (default) | Answered at once while the leader holds a lease; without one, as `quorum`. |
+| `quorum` | ReadIndex: one heartbeat round confirms the leadership first. Reads that wait at once share a round. |
+| `leader` | Answered without a check, as before 1.3.0. A leader cut off from its group can answer from an old state until check-quorum steps it down. |
+
+A **lease** is a set of promises. With each heartbeat the leader asks the
+voters not to help elect anyone for 900 ms, and each that agrees answers. Any
+majority that could elect another leader shares a member with the majority
+that promised, so nobody else leads until the promises run out. The leader
+counts each from the moment it *asked*, on the monotonic clock that includes
+suspend time, and shortens it by the drift bound (`--raft-clock-drift`,
+percent, default 5). It serves no read before it has applied the first entry
+of its own term, and takes no lease in the rest of its term once it has told a
+member to take over (the votes of a transfer do not wait for promises). A
+member that restarts has forgotten its promises, so it neither votes nor
+campaigns for its first second.
+
+What a lease does not cover: a clock that runs wrong by more than the bound,
+such as a virtual machine that is paused or moved with its clock stopped. Use
+`quorum` there. A member of an older version makes no promises; while they are
+too few, the leader answers by ReadIndex. Follower reads
+(`rdb.read_from = any`) ask the leader for its read index as before, and the
+leader's answer may rest on its lease. Every protocol asks alike, the native
+one too: on a follower a read waits for the read point, and a write or a
+locking read is refused (`25006`) with the leader's number. An `UPDATE` or
+`DELETE` is confirmed when it commits; one that found no row commits nothing,
+and is not confirmed while the leader has no lease.
+
+`/metrics` reports `rdb_raft_lease_ms` (what is left of the lease),
+`rdb_raft_lease_reads_total` and `rdb_raft_quorum_reads_total`.
+`rasterizeddb_raft/tests/sim.rs` attacks the lease with drifting clocks,
+partitions, held-up nodes, restarts and transfers, and checks that the same
+attack finds stale reads when the bound is broken.
+
 ### 9.4 Follower apply
 
 - **One local transaction per `Commit`, under a fresh follower TxId**, which also
@@ -891,6 +987,9 @@ timestamps.
   index, loudly (`shard_replica_halted`). It never skips or continues. The
   group serves while it has a quorum; the replica is replaced as a learner
   (§10.1).
+- **A leader that cannot finish its own commit halts as well**, once the group
+  has accepted the entry (docs/certified-replication.md §7c): it would lead
+  without rows its followers have. A restart applies the entry.
 - **Followers keep warm indexes for what they write.** The hooks run on every
   partition the follower writes, and partitions written in the last
   `shard_follower_warm_secs` are exempt from idle close. Without
@@ -939,6 +1038,55 @@ Two layers, both alarming on any mismatch (`shard_replica_diff_mismatch`):
   one per shard, which would pin the vacuum and settle horizons
   ("vacuum frees visible versions"), under an I/O token bucket
   (`shard_diff_bandwidth`).
+
+### 9.7 Commit timestamps (1.3.0)
+
+A shard stamps every commit from a hybrid logical clock: 48 bits of
+milliseconds and a 16-bit counter, never going back, across a restart either
+(`rdb_shard_clock`). `--commit-timestamps auto|on|off`; `auto` is on for a
+shard without a Raft group. In a group, turn it `on` once every member runs
+1.3.0: the leader's clock then travels in the log entries, and an older member
+halts at such an entry. `SHOW SHARD CLOCK` reports it.
+
+A prepared transaction keeps its locks until `COMMIT PREPARED` or `ROLLBACK
+PREPARED`, also over a restart of the shard: an `ALTER TABLE` of a table it
+wrote waits for it, as in PostgreSQL.
+
+In a Raft group a transaction is prepared on the leader alone; the other
+members get its rows when it commits. So `COMMIT PREPARED` runs on that member
+while it leads, or leads again: elsewhere it is refused (`25006`) and the
+transaction stays prepared. What it changed is kept with it over a restart. If
+the group has meanwhile committed a change that the prepared transaction stands
+in the way of (a row it changed, or an `ALTER TABLE` of its table), the member
+rolls it back, for that change is every member's already. `COMMIT PREPARED`
+then fails with `40001`, and `ROLLBACK PREPARED` removes the identifier.
+
+A two-phase transaction has **one** timestamp on all its shards. Each part
+answers `PREPARE TRANSACTION 'gid' WITH CLOCK` with its clock, the gateway
+takes the highest, and `COMMIT PREPARED 'gid' AT '<timestamp>'` gives it to
+each part. If one part gives no clock (an older shard, or stamping turned off),
+the transaction commits without a timestamp, and an `hlc` read running at that
+moment is refused with `40001`. `commit_clock = off` in the gateway leaves the
+clock out of every commit.
+
+A fan-out at one timestamp (`rdb.consistent_fanout = hlc`) takes two rounds:
+
+1. every shard opens a read-only block and answers its clock (`SHOW
+   TRANSACTION CLOCK`), and from then on notes the timestamp of each commit;
+2. the highest answer T goes to every shard (`SET TRANSACTION SNAPSHOT
+   'hlc:<T>'`), which moves its clock past T, waits up to 2 s for the
+   transactions prepared there, and reads without the commits above T.
+
+A transaction over several shards is then in the read on all of them or on
+none; the reasoning is in `core/shard/clock.rs`. The **barrier** mode reaches
+the same by holding commit decisions on the anchor for the moment the
+snapshots are taken. `hlc` holds no commit, and needs no anchor.
+
+Neither mode orders two transactions that each ran on one shard only: a client
+that commits on A and then on B exactly while the snapshot is being taken can
+find the second in it without the first. An in-doubt prepared transaction
+makes `hlc` reads of its shard fail with `40001` until it is resolved
+(`rdb-shard resolve`).
 
 ## 10. Moving shards, ranges and tenants
 
@@ -1039,6 +1187,23 @@ moving range and never reach another shard's span. During the last, fenced
 round a gateway holds an autocommit statement refused `57P03 … fenced for a
 move` and retries it (up to `retries`, 200 ms apart) instead of failing it.
 
+**Schema changes during a move, as built.** Finish them before a move, or
+send them after it. What is sent while one runs is done whole on a shard or
+refused whole there; no row is lost or on both shards:
+
+| When | A rewrite, `ADD COLUMN … DEFAULT` or `TRUNCATE` on the source | On the destination |
+|---|---|---|
+| Blocks fenced | `57P03`, nothing changed | done |
+| New map installed, until the source gives the blocks up | `RDB02`, nothing changed | done |
+| After | done | done |
+
+- Send a refused statement to that shard again after the move.
+- A `TRUNCATE` meant for every shard is sent to every shard again: rows the
+  move copied after the destination's `TRUNCATE` are still there.
+- A partitioned table made on the source while a move runs is not among the
+  tables it copies. The move finds it once the source is fenced, fails and is
+  undone; run it again.
+
 **Offline (phase 2), after the span edits of §5.2 exist.**
 
 1. Carve the tenant's block into its own range if needed.
@@ -1094,6 +1259,59 @@ per row), unmeasured; phase 2 measures it on ext4 before any time is promised.
 An average tenant (~800k rows, ~200 MB) moves quickly at any plausible rate; a
 100M-row tenant at an assumed 100k–300k rows/s is 6–17 minutes of copy. Range
 moves are off the capacity-change path, which uses relocation (§11.3).
+
+### 10.2b Splitting a shard by cloning it (1.3.0)
+
+`rdb-shard split --clone` makes the new shard from a replica of the hot one,
+so the split costs a file copy and no row moves:
+
+```
+rasterizeddb_core --role shard --shard-id 3 --raft-id 4 --raft-listen … \
+    --raft-join 1=<member 1> --raft-join 2=<member 2> --raft-clone …      # empty directory
+rdb-shard split --map cluster.map --shard 1 --new-id 3 --new-addr <rshard> \
+    --clone --new-raft <the new node's raft address> --out new.map --state-dir DIR
+```
+
+1. The new node joins the hot shard's Raft group as a learner, takes a
+   snapshot of its files (indexes included) and follows the log. Writes go
+   on. A learner never votes and counts for no commit.
+2. Within 64 entries of the leader, the moved blocks and the reference tables
+   are fenced on the hot shard, and the transactions older than the fence end.
+3. `SHARD SPLIT RANGE lo hi TO 3 AS 'id'` writes a **Split entry**. At that
+   entry the learner stops applying, records the detachment
+   (`raft/detached`), and restarts as a group of one with shard id 3. The
+   record is written before anything is changed and every step after it can be
+   repeated, so a crash at any point ends in the same state.
+4. The moved rows are counted on both sides, in every database.
+5. The map with the new shard goes to every shard, as in a range move, and
+   each side gives up the other's blocks. Their rows are refused from then on
+   (`RDB02`) and their files go at that side's next restart.
+
+The moved blocks take no writes from step 2 to step 5: the restart and
+election of the new node, a few seconds, whatever the size. The tool prints
+the time. Other blocks are not affected.
+
+If a step before the hand-off fails, the tool lifts the fences and nothing has
+moved. A clone that split off by then lacks the writes that follow and is
+refused by its split id: empty its directory and start over. A failure during
+the hand-off is recorded in the state file, and the same command finishes it.
+
+Requirements and limits:
+
+- The hot shard runs a Raft group. One member is enough.
+- **Every member runs 1.3.0 or later.** An older one does not know the Split
+  entry and halts at it.
+- A partition of a table must not cross an edge of the moved blocks. The tool
+  checks this first and names the partition to split.
+- Raft ids are unique over both groups.
+- Prepared transactions of the hot shard are not copied to the clone.
+- Unsharded tables that are not reference tables stay on the clone as copies
+  that nothing reads.
+- The new shard needs an `--s3-prefix` of its own before its first backup.
+- Further members join the new group with `--raft-join`, then
+  `SHARD MEMBER ADD id AT 'address'` and `SHARD MEMBER PROMOTE id`.
+
+`SHOW SHARD SPLIT` and `SHOW SHARD MEMBERS` report the state on either side.
 
 ### 10.3 Rollback and failure
 
@@ -1344,6 +1562,31 @@ lookups belong in a tenant-led index.
   **decisions**, so every decision is before every marker or after every marker,
   and 2PC recovery resolves restored branches consistently from `__dist_txn`,
   which is inside each snapshot.
+- **As built (1.3.0)**, `rdb-shard backup --mark NAME` drives it, with no
+  authority and no entry in a shard's log:
+  1. Commit decisions are held on the anchor and every decided transaction is
+     finished on every shard, as for `rdb-shard backup`.
+  2. Each shard gets `CLUSTER BACKUP MARK 'NAME' EPOCH n NOWAIT`. It reads the
+     commit sequence of every log and the transactions prepared at that
+     moment, syncs the logs, and keeps the mark beside its data. It refuses
+     when it serves another map epoch or has a range fenced.
+  3. The hold is released, and only then are the logs archived. A mark missing
+     on any shard is dropped on all.
+
+  `rdb-shard restore --mark NAME --out MAP` checks that every archive holds
+  the mark under one map, writes that map, and prints what to run. Each shard
+  is restored with `--restore-at-mark NAME`: every log stops at its own
+  sequence, the prepared transactions are those of the mark, the anchor's
+  decisions are dropped (none was open), and the shard refuses to start with a
+  map that gives it other ranges. `rdb-shard resolve` then rolls back what was
+  prepared. `rdb-shard marks` lists marks, `drop-mark` removes one. Retention
+  does not keep a snapshot because of a mark: the mark goes with the last one
+  it can be restored from.
+  Single-shard transactions are not held, so two of them on two shards are not
+  ordered by the mark.
+
+  The rest of this list is the original design; the parts about the authority
+  and a cluster rebuilt from ownership states are not built.
 - No mark during a move's fence; marks during other move phases record the move
   as aborted. `CLUSTER RESTORE AT MARK` rebuilds the map from the restored
   ownership states with `rebuild --from-shards`'s total-and-disjoint check (§15)
@@ -1532,8 +1775,7 @@ compared with the twin.
    not just lazy open and v1; a few large active tenants can outweigh many
    small ones.
 9. **Clone splits** (a learner detaching at a `Split` entry into a new group)
-   would split at byte speed, but openraft has no native split and the detach
-   must be crash-idempotent: phase 6 at the earliest.
+   are built in 1.3.0 on our own Raft (§10.2b).
 10. **2PC weakens fan-out semantics** until phase 6. Proposed: opt-in, documented,
     refused for tables with a fan-out read SLA.
 11. **Mixed versions.** `route_v1` is frozen, but literal coercion must agree

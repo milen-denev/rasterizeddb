@@ -37,8 +37,11 @@ const EXEC: &str = "core/rql/executor.rs";
 /// "<items>" for outside any fn, count)`.
 const MAP_FIELDS: &[(&str, &str, &str, usize)] = &[
     ("table_slots", MOD, "<items>", 1),
-    ("table_slots", MOD, "try_new_named", 5),
+    // A dropped database, with no session left.
+    ("table_slots", MOD, "let_go_of_tables", 1),
+    ("table_slots", MOD, "try_new_named", 6),
     ("partitioned_tables", MOD, "<items>", 1),
+    ("partitioned_tables", MOD, "let_go_of_tables", 1),
     ("partitioned_tables", MOD, "try_new_named", 1),
 ];
 
@@ -92,7 +95,9 @@ const FORMER_ESCAPES: &[(&str, &str, &str)] = &[
     // B5: the lookup moved to its own fn, called twice (before and under
     // the shadow's DDL latch).
     (EXEC, "resolve_shadow_column", "table_for"),
-    (EXEC, "execute_alter_table_action", "table_for"),
+    // `execute_alter_table_action` asks only what a block's snapshot is to
+    // read after the change; the change, and its lock, are this fn's.
+    (EXEC, "alter_table_action", "table_for"),
     (EXEC, "execute_create_index", "table_for"),
     (EXEC, "execute_create_path_index", "table_for"),
     (EXEC, "execute_drop_index", "table_for"),
@@ -117,9 +122,9 @@ const FORMER_ESCAPES: &[(&str, &str, &str)] = &[
     // out of a serializable transaction's read set.
     (EXEC, "referenced_values_now", "relation_for_check"),
     (EXEC, "refuse_write_to_locked_rows", "table_for"),
-    // B5: both rewrites go through `rewrite_rows`, which confirms the
+    // B5: both rewrites go through `rewrite_rows_filling`, which confirms the
     // statement's ACCESS EXCLUSIVE and reads inside the reload.
-    (EXEC, "rewrite_rows", "table_for"),
+    (EXEC, "rewrite_rows_filling", "table_for"),
     (EXEC, "star_output_types", "schema_view"),
     (EXEC, "update_from_join", "table_for"),
     ("core/storage/relocate.rs", "plan", "schema_view"),
@@ -131,7 +136,8 @@ const FORMER_ESCAPES: &[(&str, &str, &str)] = &[
 /// lookup, locking or not, and no escape hatch, so none can drift back to
 /// reading a table of its own.
 const SCHEMA_FROM_CALLER: &[(&str, &str)] = &[
-    (EXEC, "supply_generated_values"),
+    (EXEC, "generated_inputs"),
+    (EXEC, "with_generated_values"),
     (EXEC, "supply_insert_column_list"),
 ];
 
@@ -703,13 +709,17 @@ const ENGINE_STEPS: &[(&str, &str, usize)] = &[
     ("core/rights.rs", "engine_step", 1),
     // The other side of a key.
     ("core/database/table_for.rs", "relation_for_check", 1),
-    (EXEC, "apply_on_delete", 1),
-    (EXEC, "apply_on_update", 1),
+    (EXEC, "on_delete_of_one_column", 1),
+    (EXEC, "on_update_of_one_column", 1),
     ("core/rql/fk_composite.rs", "run_action", 1),
     // The keys a DDL drops, or checks again.
     (EXEC, "drop_keys_depending_on_constraint", 1),
     (EXEC, "drop_dependent_foreign_keys", 1),
     (EXEC, "retype_numeric", 1),
+    // The other table of a key whose side here has a new expression.
+    ("core/rql/set_expression.rs", "keys_hold", 1),
+    // The readers of the emptied table's own sequence: no row is read.
+    (EXEC, "execute_truncate", 1),
     // A JSON column's shadow rows, stored and read by their parent's.
     (EXEC, "execute_join_with", 1),
     (EXEC, "execute_query_rows_body", 1),
@@ -723,6 +733,7 @@ const ENGINE_STEPS: &[(&str, &str, usize)] = &[
     // A ledger statement's, after its own check.
     (EXEC, "execute_ledger_statement", 2),
     // The engine's own catalogues, by the statements it wrote.
+    (EXEC, "refuse_settled", 1),
     ("core/rql/catalog_model.rs", "roles", 1),
     ("core/rql/comments.rs", "run", 2),
     ("core/rql/declared_indexes.rs", "run", 2),
@@ -756,9 +767,12 @@ const UNASKED_LOOKUPS: &[(&str, &str, usize)] = &[
 const FINDS: &[(&str, &str, usize)] = &[
     ("core/rights.rs", "finding_rows_of", 1),
     (EXEC, "apply_conflict_update", 1),
-    (EXEC, "delete_using_join", 1),
+    // (The second of a joined write asks for the kinds of the same cells.)
+    (EXEC, "delete_using_join", 2),
     (EXEC, "refuse_write_to_locked_rows", 1),
-    (EXEC, "update_from_join", 1),
+    (EXEC, "rows_there", 1),
+    (EXEC, "update_from_join", 2),
+    (EXEC, "upserted_key_after", 1),
 ];
 
 /// Where the pgwire front end hands the executor something to run, by the
@@ -768,18 +782,26 @@ const FINDS: &[(&str, &str, usize)] = &[
 const HAND_OVERS: &[(&str, &str, &str, usize)] = &[
     ("execute_in_txn", "pgwire.rs", "execute_prepared", 1),
     ("execute_in_txn", "pgwire.rs", "run_learned_write", 1),
-    ("execute_in_txn", "pgwire.rs", "execute_single_statement_unscoped", 1),
+    ("execute_in_txn", "pgwire.rs", "run_single_statement", 1),
     ("execute_in_txn", "pgwire.rs", "execute_single_statement_inner", 1),
     ("execute_with_sync", "pgwire.rs", "execute_prepared", 1),
     ("execute_with_sync", "pgwire.rs", "run_learned_write", 1),
     ("execute_with_sync", "pgwire.rs", "execute_single_statement_inner", 1),
-    ("block_drop_defer", "pgwire.rs", "guarded_deferral", 1),
-    ("block_drop_defer", "pgwire/view_statements.rs", "run_ddl_held", 1),
-    ("materialize_derived", "pgwire.rs", "execute_single_statement_unscoped", 1),
+    // The locks of a view's `FOR UPDATE`, by a LOCK TABLE the engine wrote: the
+    // view's owner may take what the role may not. The role was asked by then.
+    ("execute_in_txn", "pgwire/view_locks.rs", "lock_whole", 1),
+    // (`defer_drops` notes them for the peers; its callers hold it.)
+    ("block_drop_defer", "pgwire.rs", "defer_drops", 1),
+    ("defer_drops", "pgwire.rs", "defer_drops", 1),
+    ("defer_drops", "pgwire.rs", "guarded_deferral", 1),
+    ("defer_drops", "pgwire/view_statements.rs", "run_ddl_held", 1),
+    ("materialize_derived", "pgwire.rs", "run_single_statement", 1),
     ("substitute_in_subqueries", "pgwire.rs", "execute_single_statement_inner", 1),
-    ("try_run_described", "pgwire.rs", "execute_single_statement_unscoped", 1),
+    ("try_run_described", "pgwire.rs", "run_single_statement", 1),
     // The locks of a statement that runs in parts, taken ahead of them.
-    ("lock_statement_set", "pgwire.rs", "execute_single_statement_unscoped", 1),
+    ("lock_statement_set", "pgwire.rs", "run_single_statement", 1),
+    ("lock_statement_set", "pgwire/declared_partition_statements.rs", "rewrite_once", 2),
+    ("lock_statement_set", "pgwire/view_statements.rs", "expand_and_lock", 1),
     // A DROP TABLE's, taken before what goes with the tables does.
     ("lock_statement_set", "pgwire.rs", "guarded_drop", 1),
     // The rows of a COPY, or of an INSERT … SELECT into a columnar table
@@ -788,29 +810,52 @@ const HAND_OVERS: &[(&str, &str, &str, usize)] = &[
     // The rows moved as a columnar table is read, and the files behind a
     // column file's COPY and partition commands: after the statement's own
     // check, outside any scope.
-    ("relation_for", "pgwire/declared_partition_statements/analytics.rs", "move_waiting", 1),
+    ("relation_for", "pgwire/declared_partition_statements/analytics.rs", "move_waiting_once", 1),
     ("relation_for", "pgwire/declared_partition_statements/crdb.rs", "plain", 1),
+    // The marks of who writes a table; no row is read.
+    ("relation_for", "pgwire/view_locks.rs", "passed", 1),
     // A statement's `WITH` items (held), and the catalogue views it names,
     // which the engine builds.
-    ("materialize", "pgwire.rs", "execute_single_statement_unscoped", 2),
+    ("materialize", "pgwire.rs", "run_single_statement", 2),
     ("materialize", "pgwire.rs", "describe_resolved", 2),
     // A session's temporary tables, emptied and dropped as it or its block
     // ends. (`pgwire.rs` has a function of its own called so.)
     ("run_statement", "pgwire/native_session.rs", "drop", 1),
     ("run_statement", "pgwire/temp_tables.rs", "drop_where", 1),
-    ("run_statement", "pgwire/temp_tables.rs", "end_of_transaction", 1),
+    // (A cursor's: `pgwire.rs`'s own.)
+    ("run_statement", "pgwire/cursors.rs", "run_query", 1),
+    // Literals into a temporary table made for this statement.
+    ("run_statement", "pgwire/declared_partition_statements.rs", "kept_query", 1),
     ("run_statement", "pgwire.rs", "execute_recorded_inner", 3),
     ("run_statement", "pgwire.rs", "run_statement", 1),
     // Describes a statement (`describe_versioned` holds it), and sends none
     // of its rows.
-    ("substitute_in_subqueries", "pgwire.rs", "describe_query", 1),
+    ("substitute_in_subqueries", "pgwire.rs", "describe_query_text", 1),
     // A block's drops, asked about when they were issued (`block_drop_defer`).
     ("execute_in_txn", "pgwire.rs", "run_deferred_drops", 1),
 ];
 
 /// What pgwire calls by none of its files: an open of its own is one of
 /// [`HAND_OVERS`]' `relation_for`.
-const NOT_IN_PGWIRE: &[&str] = &["table_for", "tables_for", "lock_names", "try_run", "matching_rows"];
+const NOT_IN_PGWIRE: &[&str] = &["try_run", "matching_rows"];
+
+/// Where pgwire takes a statement's locks ahead of its parts: the tables that
+/// come of it are not used, and the parts ask for themselves.
+const LOCKS_ALONE: &[(&str, &str, &str, usize)] = &[
+    ("tables_for", "pgwire/declared_partition_statements.rs", "lock_with_partitions", 1),
+    ("tables_for", "pgwire/declared_partition_statements.rs", "rewrite_once", 2),
+    ("tables_for", "pgwire/declared_partition_statements.rs", "route_insert", 1),
+    ("tables_for", "pgwire/view_writes.rs", "rewrite", 1),
+    // (The module, for the name of a lock's mode: no open.)
+    ("table_for", "pgwire/session_values.rs", "statistics_relation", 1),
+    // (After its owner is asked about.)
+    ("lock_names", "pgwire/alter_objects.rs", "switch_triggers", 1),
+    ("lock_names", "pgwire/declared_partition_statements.rs", "lock_with_partitions", 1),
+    ("lock_names", "pgwire/declared_partition_statements.rs", "rewrite_once", 1),
+    ("lock_names", "pgwire/policy_paths.rs", "begin", 1),
+    ("lock_names", "pgwire/rights_in_force.rs", "lock_all", 1),
+    ("lock_names", "pgwire/trigger_exec.rs", "handle_trigger_statement", 1),
+];
 
 /// The same for the native front end, all of it in `core/database/mod.rs`:
 /// `run_native_query_in` holds the two ways a statement is run, and what is
@@ -819,6 +864,10 @@ const NATIVE_HAND_OVERS: &[(&str, &str, &str, usize)] = &[
     ("run_native_query_in", MOD, "process_native_request_plain", 3),
     ("run_native_query_in", MOD, "run_native_query_in", 1),
     ("run_native_query_learning", MOD, "run_native_query_in", 1),
+    // (Held, and looked at again under the locks.)
+    ("run_native_query_learning", MOD, "run_native_in_force", 1),
+    // (Its caller is inside what is held.)
+    ("run_native_query_learning", MOD, "run_native_branch", 1),
     ("run_native_query_learning", MOD, "run_native_query_learning", 1),
     ("run_native_query", MOD, "run_native_query_in", 1),
     ("run_native_query", MOD, "run_native_query_learning", 3),
@@ -839,8 +888,9 @@ const NATIVE_HAND_OVERS: &[(&str, &str, &str, usize)] = &[
 /// held, and the executor's runs inside what was handed to it.
 const COLUMNAR_HAND_OVERS: &[(&str, &str, &str, usize)] = &[
     ("try_run_described", "core/columnar/exec/mod.rs", "try_run_described", 1),
-    ("try_run_described", "pgwire.rs", "execute_single_statement_unscoped", 1),
+    ("try_run_described", "pgwire.rs", "run_single_statement", 1),
     ("try_run", "core/columnar/exec/mod.rs", "try_run", 1),
+    ("try_run", EXEC, "columnar_or_respelled", 1),
     ("try_run", EXEC, "execute_with_need_inner", 1),
 ];
 
@@ -889,20 +939,29 @@ fn every_way_past_the_rights_of_an_open_is_listed() {
         out.sort();
         out
     };
-    assert_eq!(callers("engine_step", ""), owned(ENGINE_STEPS), "a step of the engine's own is asked for no right: say here why it needs none");
-    assert_eq!(callers("relation_for_check", ""), owned(UNASKED_LOOKUPS), "relation_for_check asks for no right: use relation_for");
-    assert_eq!(callers("finding_rows_of", ""), owned(FINDS), "a query that reads by the right to write: only one that finds the write's own rows");
-    for (list, within) in [(HAND_OVERS, "pgwire"), (NATIVE_HAND_OVERS, MOD), (COLUMNAR_HAND_OVERS, "")] {
+    // Every difference at once: one list after another took a build each.
+    let mut wrong = Vec::new();
+    let mut compare = |entry: &str, found: Vec<(String, String, usize)>, listed: Vec<(String, String, usize)>, why: &str| {
+        let more: Vec<_> = found.iter().filter(|f| !listed.contains(f)).collect();
+        let gone: Vec<_> = listed.iter().filter(|l| !found.contains(l)).collect();
+        if !more.is_empty() || !gone.is_empty() {
+            wrong.push(format!("{entry}: {why}\n  not listed: {more:?}\n  listed, not there: {gone:?}"));
+        }
+    };
+    compare("engine_step", callers("engine_step", ""), owned(ENGINE_STEPS), "a step of the engine's own is asked for no right: say here why it needs none");
+    compare("relation_for_check", callers("relation_for_check", ""), owned(UNASKED_LOOKUPS), "asks for no right: use relation_for");
+    compare("finding_rows_of", callers("finding_rows_of", ""), owned(FINDS), "reads by the right to write: only to find the write's own rows");
+    for (list, within) in [(HAND_OVERS, "pgwire"), (LOCKS_ALONE, "pgwire"), (NATIVE_HAND_OVERS, MOD), (COLUMNAR_HAND_OVERS, "")] {
         let entries: std::collections::BTreeSet<&str> = list.iter().map(|(entry, ..)| *entry).collect();
         for entry in entries {
             let listed: Vec<(&str, &str, usize)> = list.iter().filter(|(e, ..)| *e == entry).map(|(_, r, f, n)| (*r, *f, *n)).collect();
-            assert_eq!(callers(entry, within), owned(&listed), "{entry}: hand it over inside `rights::held`, and list it here");
+            compare(entry, callers(entry, within), owned(&listed), "hand it over inside `rights::held`, and list it here");
         }
     }
     for entry in NOT_IN_PGWIRE {
-        let found = callers(entry, "pgwire");
-        assert!(found.is_empty(), "{entry}, {found:?}: hand it over inside `rights::held`, and list it with the others");
+        compare(entry, callers(entry, "pgwire"), Vec::new(), "hand it over inside `rights::held`, and list it with the others");
     }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     // `executor::execute` has too common a name to be told by it alone.
     let mut executes = Vec::new();
     for (rel, text) in sources() {
@@ -914,6 +973,9 @@ fn every_way_past_the_rights_of_an_open_is_listed() {
             executes.push((rel, n));
         }
     }
-    // An autocommit statement of the text path, held.
-    assert_eq!(executes, [("pgwire.rs".to_string(), 1)], "executor::execute: hand it over inside `rights::held`");
+    // (A directory lists its files in any order.)
+    executes.sort();
+    // An autocommit statement of the text path, held; and the engine's own DROP
+    // of a table it made for a front end's session that is gone.
+    assert_eq!(executes, [("pgwire.rs".to_string(), 1), ("pgwire/left_tables.rs".to_string(), 1)], "executor::execute: hand it over inside `rights::held`");
 }

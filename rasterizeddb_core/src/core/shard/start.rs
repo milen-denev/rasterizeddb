@@ -206,17 +206,18 @@ pub fn start(config: &ShardConfig) -> Result<ShardStarted, String> {
     std::fs::create_dir_all(&config.data_dir)
         .map_err(|e| format!("cannot create {}: {e}", config.data_dir.display()))?;
     check_epoch(&config.data_dir, &map)?;
+    #[cfg(feature = "s3_backup")]
+    crate::core::backup::marks::check_first_map(&config.data_dir, &map, config.shard_id)?;
     crate::core::database::incompat::require(&config.data_dir, crate::core::database::incompat::SHARD_V1)
         .map_err(|e| format!("cannot mark {} as a shard: {e}", config.data_dir.display()))?;
     record_epoch(&config.data_dir, map.epoch(), map.digest())?;
-    let (incoming, fenced) = ownership::read_state(&config.data_dir)?;
+    let kept = ownership::read_state(&config.data_dir)?;
     ownership::set_data_dir(config.data_dir.clone());
     ownership::install(Ownership {
         shard_id: config.shard_id,
         map_epoch: map.epoch(),
         owned: map.ranges_of(config.shard_id),
-        incoming,
-        fenced,
+        ..kept
     });
     super::map_state::install(map.clone(), config.shard_id, signature);
     Ok(ShardStarted { map, shard_id: config.shard_id })

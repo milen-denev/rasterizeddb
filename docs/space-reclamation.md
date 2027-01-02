@@ -201,7 +201,7 @@ rows grew the log without bound. It now breaks on the same condition.
 
 ## 5. Fixed: a relocating `UPDATE` erased the row's history
 
-A relocated row got a brand-new pointer, so under `enable_long_row` its `created_at` was set to the time of the
+A relocated row got a brand-new pointer, so under the long-row layout (removed in 1.3.0) its `created_at` was set to the time of the
 *update* and its `version` restarted at zero. `RowPointer::inherit_metadata` now carries `created_at`,
 `cluster` and `version + 1` across.
 
@@ -224,8 +224,7 @@ either way. A client whose insert failed was told it had landed. It now propagat
 
 Related, and **not** fixed: `RowPointer::new` sums column sizes into a `u32` in the short-row layout, so a row
 whose columns total more than 4 GiB wraps (or panics in debug). Not reachable through SQL — the wire protocol
-gives out long before — and the fix is the `enable_long_row` layout, which already widens that field. Flagged
-here rather than half-addressed.
+gives out long before — and a row past the limit is refused since (`RowPointer::MAX_ROW_BYTES`).
 
 ## 7. Fixed: a leaked loan lost a working set per cycle
 
@@ -315,8 +314,8 @@ move is its own transaction, and each leaves the table *valid* rather than merel
 A crash mid-compaction therefore loses only the batch in flight, leaving a table that is partly compacted and
 entirely correct, and the next run continues from there.
 
-Truncation happens last, after the log is checkpointed so no unreplayed record still refers to the range being
-dropped. A provider that cannot truncate reports `truncation_unsupported` and keeps the tail.
+Truncation happens last, after a checkpoint of the log where one gets through, and is itself in the log: a replay
+makes the cut after the records from before it. While a branch copies the files, they are not cut. A provider that cannot truncate reports `truncation_unsupported` and keeps the tail.
 
 Afterwards the filter is rebuilt from storage: every slot address changed, so it now indexes rows by addresses
 they no longer have. `backfill_row` re-*sets* each slot rather than merging into it, so the old bits do not
@@ -373,8 +372,8 @@ same full payload on either path. The fast path needs nothing from it.
 
 It declines, and falls back, whenever it cannot be sure: any assignment to a `STRING` (whose bytes live in the
 variable-length region after the fixed columns, so changing one moves everything behind it), a payload whose
-width does not match its column, a column that would run past the row's end, and the whole `enable_long_row`
-layout, which stores a checksum over the row that this path does not have the bytes to recompute. Declining is
+width does not match its column, a column that would run past the row's end, and a table that keeps row checksums, whose
+entry covers bytes this path does not have. Declining is
 always safe; taking it wrongly is not.
 
 `Table::in_place_column_updates()` counts how often it was taken, which is what
@@ -410,7 +409,7 @@ No bug today, but it is the kind of signature a future mis-wiring hides in; it w
 | `insert_1k_from_free_list` | 1.170 ms | ~1.17 µs |
 | `compact_50k_rows_half_dead` | 53.3 ms | ~2.1 µs per live row |
 
-The same sweep under `enable_long_row`, whose pointer record is 92 bytes against the default 21:
+The same sweep under the long-row layout (removed in 1.3.0), whose pointer record is 92 bytes against the default 21:
 
 | | median |
 |---|---|
@@ -428,7 +427,7 @@ the record from 21 to 37 bytes would cost about **10%**. MVCC then widened it to
 |---|---|
 | 21 bytes (pre-MVCC) | 227 µs |
 | **37 bytes (measured)** | **281 µs** |
-| 92 bytes (`enable_long_row`) | 329 µs |
+| 92 bytes (the long-row layout) | 329 µs |
 
 **+23.8%, not +10%.** Reproducible within 0.5%.
 
@@ -439,7 +438,7 @@ Two things were wrong with the estimate, and the second is the one worth remembe
    end-to-end change, and the width alone accounts for less than that. I cannot separate them from these
    numbers, which is itself a reason not to have quoted a width-only figure.
 
-2. **The two points were not on the same curve.** The 92-byte measurement comes from `enable_long_row`, which
+2. **The two points were not on the same curve.** The 92-byte measurement comes from the long-row layout, which
    is not the same decoder — it reads eleven fields where the short layout reads five. So the "fixed" term I
    derived absorbed decoding work that only exists in one of the two builds, which inflated it and correspondingly
    understated the marginal cost of bytes. Fitting a line through two points from different code paths is not a
@@ -693,6 +692,21 @@ default floor a run takes about 0.4 s. A database that already holds a
 table far past it (472 k slots on the production node) pays one longer run,
 about 10 s for that table, the first time.
 
+No compaction runs while an S3 snapshot uploads or a branch is copied: a
+truncation has no redo record that would mend the copy. The automatic one does
+not wait for that. It skips the table, counted as busy, and comes back at the
+next pass; an operator's `VACUUM FULL` waits before it takes the table's lock,
+so the table is read and written meanwhile. Both hold the leave to compact
+only once they have the table's lock, never while they wait for it
+(`core::vacuum::CompactionPermit`). The compaction after a column-only
+table's rows were moved for a query, or after a `COPY`, does not wait either:
+the query goes on, and the room is given back by a later one.
+
+`VACUUM FULL` ends on `statement_timeout`, a cancel request or a client that
+has gone (57014), and the automatic one when the server stops. It ends where
+the table is valid: before anything moved, or with the batches moved so far
+committed. The next run carries on from there.
+
 A partitioned table is compacted partition by partition
 (`docs/kv-partitions.md` §3). Every partition open at the pass is measured
 by the same rule, and a due one is compacted alone, under the partitioned
@@ -730,7 +744,7 @@ A table or partition is now due when it has at least `min_slots` slots and
 | `auto_compact.dead_fraction_max_slots` | `--auto-compact-dead-fraction-max-slots` | 131 072 | a run of about 1.5–2.5 s (11–20 µs a slot measured): a large plain table is not stopped for seconds because a quarter of it turned over, while a partition stays under it up to 4 M rows over 32 partitions. 0 is no limit |
 | `auto_compact.cooldown_secs` | `--auto-compact-cooldown-secs` | 600 | bounds how often one table or partition is stopped; with `time_share_pct` on, the longest wait after a run |
 | `auto_compact.time_share_pct` | `--auto-compact-time-share-pct` | 2 | the share of its time a table may spend stopped: a run of `d` is followed by a wait of `d × 100 / pct`, at most the cooldown. A table updated all the time that compacts in 40 ms is compacted every pass instead of every ten minutes; under the fixed cooldown, 2 000 bank accounts grew their pointer file from 0.15 MB to 13 MB between two runs and scans slowed with it. 0 waits the cooldown after every run |
-| `auto_compact.checkpoint_wait_ms` | `--auto-compact-checkpoint-wait-ms` | 250 | how long a run retries the log checkpoint, its table still stopped, before keeping the file tails (the space stays reusable; the next run tries again). Writes on the database's other tables keep a checkpoint declining, and the unbounded retry (40 attempts, ~7 s) held a hot table that long: n8n's connection pool timed out behind it. 0 never checkpoints, so no flush runs under the lock. An operator's `VACUUM FULL` keeps the long retry |
+| `auto_compact.checkpoint_wait_ms` | `--auto-compact-checkpoint-wait-ms` | 250 | how long a run retries the log checkpoint, its table still stopped, before it cuts the files without one. The cut is in the log, so a crash replays it after the records from before it; up to 1.2.9 the tails were kept instead, and under writes that never let a checkpoint through the pointer file grew without end. Writes on the database's other tables keep a checkpoint declining, and the unbounded retry (40 attempts, ~7 s) held a hot table that long: n8n's connection pool timed out behind it. 0 never checkpoints and never cuts, so no flush runs under the lock, and the pointer file only grows. An operator's `VACUUM FULL` keeps the long retry |
 
 Every key is hot: `SET CONFIG` writes the same atomics the flags seed, and
 each pass reads them afresh. As with every hot key, a change is not

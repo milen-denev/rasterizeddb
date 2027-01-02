@@ -49,12 +49,47 @@ const PIECES_AT_ONCE: u64 = 4;
 /// What every `.crdb` file begins with.
 pub const MAGIC: &[u8; 8] = b"CRDB\x01\r\n\0";
 
+/// How far a transfer has come: the file's bytes written or sent so far.
+///
+/// Clones share one count, so a caller keeps one and gives the other to
+/// [`Export::progress`] or [`Import::progress`], and reads it while the call
+/// runs.
+#[derive(Debug, Clone, Default)]
+pub struct Progress(std::sync::Arc<std::sync::atomic::AtomicU64>);
+
+impl Progress {
+    /// A count at nothing.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The bytes so far.
+    pub fn bytes(&self) -> u64 {
+        self.0.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn set(&self, bytes: u64) {
+        self.0.store(bytes, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+impl PartialEq for Progress {
+    /// The same count, not merely one that stands at the same number.
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for Progress {}
+
 /// How [`Client::export_crdb`] writes a file.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Export {
     drain: bool,
+    replace: bool,
     meta: Vec<u8>,
     file_id: Option<[u8; 16]>,
+    progress: Option<Progress>,
 }
 
 impl Export {
@@ -65,8 +100,19 @@ impl Export {
 
     /// Deletes the rows the file holds, in the transaction that wrote it,
     /// which commits once the file is durable.
+    ///
+    /// The file may then be the only copy of its rows, so a drain does not
+    /// replace a file already at the path: it fails and deletes nothing.
+    /// [`Export::replace`] allows it.
     pub fn drain(mut self, drain: bool) -> Self {
         self.drain = drain;
+        self
+    }
+
+    /// Lets a [`drain`](Self::drain) replace a file already at the path. An
+    /// export that drains nothing always does.
+    pub fn replace(mut self, replace: bool) -> Self {
+        self.replace = replace;
         self
     }
 
@@ -81,6 +127,12 @@ impl Export {
     /// otherwise.
     pub fn file_id(mut self, id: [u8; 16]) -> Self {
         self.file_id = Some(id);
+        self
+    }
+
+    /// Counts the bytes written to the file here as they are written.
+    pub fn progress(mut self, progress: Progress) -> Self {
+        self.progress = Some(progress);
         self
     }
 }
@@ -104,6 +156,7 @@ pub struct Import {
     once: bool,
     set: Vec<(String, String)>,
     publish_to: Option<String>,
+    progress: Option<Progress>,
 }
 
 impl Import {
@@ -139,6 +192,13 @@ impl Import {
         self.publish_to = Some(topic.to_string());
         self
     }
+
+    /// Counts the file's bytes sent to the server here as they are sent. The
+    /// server still has the import itself to do once they all are.
+    pub fn progress(mut self, progress: Progress) -> Self {
+        self.progress = Some(progress);
+        self
+    }
 }
 
 /// What [`Client::import_crdb`] took.
@@ -172,6 +232,18 @@ pub struct FileInfo {
 
 fn file_error(path: &Path, what: &str, e: impl std::fmt::Display) -> Error {
     Error::File(format!("{}: {what}: {e}", path.display()))
+}
+
+/// Refuses a path something is at: what a drain wrote may be nowhere else.
+fn nothing_at(path: &Path) -> Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(file_error(path, "could not be looked at", e)),
+        Ok(_) => Err(Error::File(format!(
+            "{}: there is a file already, and a drain does not replace one: it may be the only copy of its rows (nothing was deleted; allow it with `replace`)",
+            path.display()
+        ))),
+    }
 }
 
 /// Reads a file's header, checked by the header's own checksum. The rest of
@@ -329,7 +401,8 @@ fn tmp_of(path: &Path) -> PathBuf {
 
 impl Client {
     /// Writes every row of `table` to a `.crdb` file at `path`, replacing a
-    /// file already there. See the [module](crate::crdb).
+    /// file already there unless it drains the table ([`Export::replace`]).
+    /// See the [module](crate::crdb).
     ///
     /// The file is written beside `path` under another name, checked
     /// against the hash it ends with, synced, and renamed into place; only
@@ -341,6 +414,10 @@ impl Client {
     /// made for the call and dropped by it.
     pub async fn export_crdb(&self, table: &str, path: impl AsRef<Path>, options: &Export) -> Result<Exported> {
         let path = path.as_ref();
+        let keep = options.drain && !options.replace;
+        if keep {
+            nothing_at(path)?;
+        }
         let pieces = pieces_name()?;
         let mut sql = format!("EXPORT CRDB FROM {} INTO {pieces}", quote_ident(table)?);
         if options.drain {
@@ -355,7 +432,7 @@ impl Client {
         let session = self.simple_session().await?;
         session.query("BEGIN").await?;
         let tmp = tmp_of(path);
-        let written = self.export_in(&session, &sql, &pieces, path, &tmp).await;
+        let written = self.export_in(&session, &sql, &pieces, path, &tmp, keep, options.progress.as_ref()).await;
         if written.is_err() {
             give_up(&session).await;
             let _ = std::fs::remove_file(&tmp);
@@ -363,7 +440,17 @@ impl Client {
         written
     }
 
-    async fn export_in(&self, session: &SimpleSession, sql: &str, pieces: &str, path: &Path, tmp: &Path) -> Result<Exported> {
+    #[allow(clippy::too_many_arguments)]
+    async fn export_in(
+        &self,
+        session: &SimpleSession,
+        sql: &str,
+        pieces: &str,
+        path: &Path,
+        tmp: &Path,
+        keep: bool,
+        progress: Option<&Progress>,
+    ) -> Result<Exported> {
         let rows = counted(one(session, sql).await?.tag());
         let mut file = std::fs::File::create(tmp).map_err(|e| file_error(tmp, "could not be created", e))?;
         let mut hash = aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA256);
@@ -384,6 +471,9 @@ impl Client {
                 };
                 file.write_all(&piece).map_err(|e| file_error(tmp, "could not be written", e))?;
                 bytes += piece.len() as u64;
+                if let Some(progress) = progress {
+                    progress.set(bytes);
+                }
                 tail.extend_from_slice(&piece);
                 if tail.len() > 32 {
                     let keep = tail.len() - 32;
@@ -403,6 +493,10 @@ impl Client {
         file.sync_all().map_err(|e| file_error(tmp, "could not be synced", e))?;
         drop(file);
         let file_id = info(tmp)?.file_id;
+        if keep {
+            // Again: another export may have put one there meanwhile.
+            nothing_at(path)?;
+        }
         std::fs::rename(tmp, path).map_err(|e| file_error(path, "could not be put in place", e))?;
         // The rename itself, where a directory can be synced.
         if let Some(dir) = path.parent().map(|d| if d.as_os_str().is_empty() { Path::new(".") } else { d })
@@ -441,6 +535,7 @@ impl Client {
             session.query(&format!("CREATE TABLE {pieces} (seq INTEGER PRIMARY KEY, piece BYTEA NOT NULL)")).await?;
             let mut buf = vec![0u8; PIECE];
             let mut seq = 0u64;
+            let mut sent = 0u64;
             loop {
                 let mut n = 0;
                 while n < buf.len() {
@@ -454,6 +549,10 @@ impl Client {
                 }
                 session.query(&format!("INSERT INTO {pieces} (seq, piece) VALUES ({seq}, {})", quote_bytes(&buf[..n]))).await?;
                 seq += 1;
+                sent += n as u64;
+                if let Some(progress) = &options.progress {
+                    progress.set(sent);
+                }
                 if n < buf.len() {
                     break;
                 }
@@ -476,6 +575,20 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What a drain wrote may be nowhere else: only a path with nothing at
+    /// it is taken.
+    #[test]
+    fn a_drain_takes_a_free_path_only() {
+        let dir = std::env::temp_dir().join(format!("rdb_crdb_free_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a.crdb");
+        nothing_at(&path).unwrap();
+        std::fs::write(&path, b"kept").unwrap();
+        let refused = nothing_at(&path).unwrap_err().to_string();
+        assert!(refused.contains("there is a file already"), "{refused}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn the_checksum_is_the_usual_one() {

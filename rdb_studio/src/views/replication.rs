@@ -39,7 +39,7 @@ pub fn view(studio: &Studio) -> Element<'_, Message> {
     let Some(snapshot) = &studio.replication else {
         return framed(
             "REPLICATION",
-            Some(small_button("RELOAD", Some(Message::ReloadReplication))),
+            Some(small_button("REFRESH   F5", Some(Message::ReloadReplication))),
             container(text("Loading…").size(13).color(theme::TEXT_FAINT))
                 .center_x(Fill)
                 .center_y(Fill)
@@ -53,7 +53,7 @@ pub fn view(studio: &Studio) -> Element<'_, Message> {
     if !snapshot.supported {
         return framed(
             "REPLICATION",
-            Some(small_button("RELOAD", Some(Message::ReloadReplication))),
+            Some(small_button("REFRESH   F5", Some(Message::ReloadReplication))),
             unsupported(),
         );
     }
@@ -65,14 +65,15 @@ pub fn view(studio: &Studio) -> Element<'_, Message> {
         check_report(studio),
         peers(studio, snapshot, flavor, manageable),
         slots(snapshot, manageable),
+        publications(studio, snapshot),
         counters(studio, snapshot),
     ]
     .spacing(10);
 
     framed(
         "REPLICATION",
-        Some(small_button("RELOAD", Some(Message::ReloadReplication))),
-        scrollable(body).height(Fill).style(theme::scroller).into(),
+        Some(small_button("REFRESH   F5", Some(Message::ReloadReplication))),
+        scrollable(body).spacing(8).height(Fill).style(theme::scroller).into(),
     )
 }
 
@@ -110,7 +111,19 @@ fn health(snapshot: &ReplicationSnapshot, flavor: Flavor) -> Element<'static, Me
     let mut warnings = column![].spacing(6);
     let mut any = false;
 
-    if snapshot.active() == Some(false) {
+    let alone = snapshot.peers.is_empty() && snapshot.active() == Some(false);
+    if alone {
+        any = true;
+        warnings = warnings.push(
+            text(match flavor {
+                Flavor::Rasterized => "This server has no replicas. Every write is on this machine only.",
+                Flavor::Postgres => "No standby is streaming from this server, and it is not one itself.",
+            })
+            .size(12)
+            .color(theme::TEXT_DIM),
+        );
+    }
+    if snapshot.active() == Some(false) && !alone {
         any = true;
         warnings = warnings.push(banner(
             theme::WARN,
@@ -220,9 +233,10 @@ fn summary(snapshot: &ReplicationSnapshot, flavor: Flavor) -> Element<'static, M
         Flavor::Postgres => (bytes(worst), "bytes of WAL behind"),
     };
 
+    let tile = |label, value, note| super::tile_of(label, value, note, 26.0);
     column![
         row![
-            super::tile(
+            tile(
                 "STATE",
                 match snapshot.active() {
                     Some(true) => "ACTIVE".to_string(),
@@ -237,14 +251,18 @@ fn summary(snapshot: &ReplicationSnapshot, flavor: Flavor) -> Element<'static, M
                     .to_string()
                 ),
             ),
-            super::tile(
+            tile(
                 "PEERS",
                 format!("{} / {}", text_of("peers_connected"), text_of("peers")),
                 Some("connected of configured".to_string()),
             ),
-            super::tile("MAX LAG", lag_value, Some(lag_unit.to_string())),
-            super::tile("MODE", text_of("mode"), Some("how long a commit waits".to_string())),
-            super::tile("LOCAL SEQUENCE", text_of("local_sequence"), None),
+            if snapshot.peers.is_empty() {
+                tile("MAX LAG", "—".to_string(), Some("nobody to lag".to_string()))
+            } else {
+                tile("MAX LAG", lag_value, Some(lag_unit.to_string()))
+            },
+            tile("MODE", text_of("mode"), Some("how long a commit waits".to_string())),
+            tile("LOCAL SEQUENCE", text_of("local_sequence"), None),
         ]
         .spacing(10),
         row![
@@ -296,7 +314,7 @@ fn controls<'a>(
     let active = snapshot.active().unwrap_or(false);
 
     container(
-        row![
+        column![row![
             if active {
                 iced::widget::button(text("DISABLE REPLICATION").size(11).font(theme::MONO))
                     .padding([5, 10])
@@ -322,17 +340,19 @@ fn controls<'a>(
                         .then_some(Message::RunReplicationCheck),
                 ),
             ],
-            Space::new().width(Fill),
-            text(
-                "A change here is not written to disk: it is gone after a restart unless the \
-                 matching --peer or --replication flag is added too.",
-            )
-            .size(10)
-            .color(theme::TEXT_FAINT)
-            .width(Length::Fixed(300.0)),
         ]
         .spacing(8)
         .align_y(iced::alignment::Vertical::Bottom),
+        row![
+            super::pill("NOT SAVED", theme::WARN),
+            text("A change here is gone after a restart unless the matching --peer or --replication flag is added too.")
+                .size(12)
+                .color(theme::TEXT_DIM),
+        ]
+        .spacing(8)
+        .align_y(iced::Center),
+        ]
+        .spacing(8),
     )
     .padding(8)
     .width(Fill)
@@ -387,7 +407,7 @@ fn peers<'a>(
         super::GridColumn::new("sent", "SENT", 104.0).right(),
         super::GridColumn::new("dropped", "DROPPED", 92.0).right(),
         super::GridColumn::new("codec", "CODEC", 84.0),
-        super::GridColumn::new("actions", "", 264.0).unsortable(),
+        super::GridColumn::new("actions", "CHANGE", 264.0).unsortable(),
     ];
     let widths = super::column_widths(&layout, &columns);
     let total = super::grid_total(&widths);
@@ -593,6 +613,55 @@ fn slots(snapshot: &ReplicationSnapshot, manageable: bool) -> Element<'static, M
     list.into()
 }
 
+/// The publications and the form that makes one. Both servers take the same
+/// statements, so this is not hidden on either.
+fn publications(studio: &Studio, snapshot: &ReplicationSnapshot) -> Element<'static, Message> {
+    let mut list = column![section_label("PUBLICATIONS")].spacing(4);
+    if snapshot.publications.is_empty() {
+        list = list.push(
+            text("None. A change-data-capture consumer names a publication to say which tables it follows.")
+                .size(11)
+                .color(theme::TEXT_FAINT),
+        );
+    }
+    for publication in &snapshot.publications {
+        let tables = match (publication.all_tables, publication.tables.is_empty()) {
+            (true, _) => "every table".to_string(),
+            (false, true) => "no table".to_string(),
+            (false, false) => publication.tables.join(", "),
+        };
+        list = list.push(
+            container(
+                row![
+                    text(publication.name.clone()).size(12).font(theme::MONO).width(Length::FillPortion(3)),
+                    text(tables).size(11).color(theme::TEXT_DIM).width(Length::FillPortion(9)),
+                    small_button("DROP", Some(Message::DropPublication(publication.name.clone()))),
+                ]
+                .spacing(8)
+                .align_y(iced::Center),
+            )
+            .padding([4, 8])
+            .width(Fill)
+            .style(theme::tile),
+        );
+    }
+    let named = !studio.publication_name.trim().is_empty();
+    list.push(
+        row![
+            super::field("Name", &studio.publication_name, Message::PublicationName),
+            super::field(
+                "Tables, comma separated (empty: every table)",
+                &studio.publication_tables,
+                Message::PublicationTables,
+            ),
+            container(small_button("CREATE PUBLICATION", named.then_some(Message::CreatePublication))).padding([2, 0]),
+        ]
+        .spacing(10)
+        .align_y(iced::alignment::Vertical::Bottom),
+    )
+    .into()
+}
+
 fn or_dash(value: &str) -> String {
     if value.trim().is_empty() { "—".to_string() } else { value.to_string() }
 }
@@ -609,12 +678,9 @@ fn counters(studio: &Studio, snapshot: &ReplicationSnapshot) -> Element<'static,
         .filter(|stat| !PROMOTED.contains(&stat.metric.as_str()))
         .cloned()
         .collect();
-    let height = 26.0 + rest.len() as f32 * 19.0;
-
     column![
         section_label("COUNTERS AND SETTINGS"),
-        container(super::metric_grid(studio, "replication:counters", &rest))
-            .height(Length::Fixed(height)),
+        super::metric_rows(studio, "replication:counters", &rest),
     ]
     .spacing(2)
     .into()

@@ -163,56 +163,12 @@ fn parse_computed_item(
         };
 
         let slot = inputs.len();
-        let ty = func.result_type(arg.as_ref().map(|f| &f.db_type));
         let name = format!(
             "{}{}",
             crate::core::rql::aggregate::COMPUTED_INPUT_PREFIX,
             slot
         );
-        let mut synth_field = SchemaField::new(
-            name.clone(),
-            ty.clone(),
-            ty.get_size(),
-            0,
-            slot as u64,
-            false,
-        );
-        // SUM, MIN and MAX of a `NUMERIC(p, s)` column fold its stored
-        // integers, so their result is at the column's scale; AVG divides at
-        // the engine scale or wider (`AggFunc::decimal_output_scale`). Carried
-        // here so the expression lifts it to the engine scale like a column
-        // read — `MIN(v) + 1` over a `NUMERIC(10,2)` added 1 to 100 as 10^9
-        // to 10^4.
-        if matches!(ty, crate::core::db_type::DbType::DECIMAL) {
-            synth_field.scale = func.synthetic_scale(arg.as_ref());
-        }
-        // `array_agg(n)` is an array of its argument's type, so an element
-        // of it is one: `(array_agg(n ORDER BY ts DESC))[1]` over a bigint
-        // was described (and sent) as text, and a driver reading an integer
-        // refused the column.
-        if matches!(func, crate::core::rql::aggregate::AggFunc::ArrayAgg) && arg_expr.is_none() {
-            if let Some(element) = arg.as_ref().map(|f| &f.db_type) {
-                use crate::core::db_type::DbType;
-                if matches!(
-                    element,
-                    DbType::I16 | DbType::I32 | DbType::I64 | DbType::F32 | DbType::F64 | DbType::BOOL | DbType::INET | DbType::UUID
-                ) {
-                    synth_field.set_text_typmod(crate::core::rql::type_modifier::element_typmod(element.to_byte(), None));
-                }
-            }
-        }
-        // MIN and MAX of a `timestamp` (without time zone) column are one
-        // too, so `max(a)::text` has no offset (`expr::yields_timestamp`).
-        if matches!(
-            func,
-            crate::core::rql::aggregate::AggFunc::Min | crate::core::rql::aggregate::AggFunc::Max
-        ) && ty == crate::core::db_type::DbType::DATETIME
-        {
-            synth_field.without_time_zone = match &arg_expr {
-                Some(computed) => crate::core::rql::expr::yields_timestamp(&computed.expr),
-                None => arg.as_ref().is_some_and(|f| f.without_time_zone),
-            };
-        }
+        let synth_field = crate::core::rql::aggregate::computed_input_field(slot, func, arg.as_ref(), arg_expr.as_ref());
         synth_schema.push(synth_field);
         inputs.push(crate::core::rql::aggregate::ComputedInput { func, arg, arg_expr, filter, call, distinct });
         rewritten.push_str(&name);
@@ -249,6 +205,10 @@ fn parse_computed_item(
             synth_field.scale = func.synthetic_scale(Some(field));
         }
         synth_field.without_time_zone = field.without_time_zone;
+        // It is the column itself, a `character(n)` or a `varchar` as declared.
+        if ty == crate::core::db_type::DbType::STRING {
+            synth_field.set_text_typmod(field.text_typmod());
+        }
         synth_schema.push(synth_field);
         inputs.push(crate::core::rql::aggregate::ComputedInput {
             func,
@@ -259,6 +219,23 @@ fn parse_computed_item(
             distinct: false,
         });
     }
+
+    // A result of a case-insensitive column's text compares as the column.
+    let marks: Vec<SchemaField> = synth_schema
+        .iter()
+        .zip(&inputs)
+        .filter(|(synth, _)| synth.db_type == crate::core::db_type::DbType::STRING)
+        .filter_map(|(synth, input)| {
+            use crate::core::rql::{collated, collation};
+            let strength = match (&input.arg_expr, &input.arg) {
+                (Some(e), _) => collated::strength_of(&e.expr, schema)?,
+                (None, Some(f)) => collation::of(&f.name, schema),
+                (None, None) => return None,
+            };
+            collated::mark(&synth.name, strength)
+        })
+        .collect();
+    synth_schema.extend(marks);
 
     let (parsed, db_type, _) = parse_over_aggregates(&rewritten, &synth_schema)?;
 
@@ -382,7 +359,7 @@ fn aggregate_order_key(
     text: &str,
     schema: &SmallVec<[SchemaField; 20]>,
 ) -> Result<(crate::core::rql::expr::Expr, Vec<SchemaField>), String> {
-    let parsed = crate::core::rql::expr::parse(text, schema)?;
+    let parsed = crate::core::rql::collated::sorted_by(crate::core::rql::expr::parse(text, schema)?, schema);
     let reads = expr_reads(&parsed, schema);
     Ok((parsed, reads))
 }
@@ -424,7 +401,7 @@ fn parse_aggregate_call(call: &str, schema: &SmallVec<[SchemaField; 20]>) -> Res
         return Ok((func, None, None, None, false));
     }
     let (field, computed) = aggregate_argument(arg_text, schema)?;
-    func.check_argument(Some(&field))?;
+    func.check_argument_as_written(Some(&field), arg_text)?;
     let extras = crate::core::rql::aggregate::build_call(func, arg_text, second, order, distinct, &mut |key| {
         aggregate_order_key(key, schema)
     })?;
@@ -666,16 +643,40 @@ fn parse_select_items(
             return Err("SELECT DISTINCT is not supported yet".to_string());
         }
 
+        // `lag(n) OVER (ORDER BY id) IS NULL`: a condition around the call.
+        let null_test = null_test_item(item);
+        if let Some((test, alias)) = &null_test
+            && !crate::core::rql::window::window_calls(test).is_empty()
+            && let Some(outcome) = crate::core::rql::window::parse_around(test, alias.clone(), schema)
+        {
+            let spec = outcome?;
+            out.push(SelectItem::Window {
+                db_type: spec.result_type(),
+                label: spec.label.clone(),
+                spec,
+            });
+            continue;
+        }
+
         // `x IS [NOT] NULL` is a boolean. The alias split below read the `IS`
         // as an alias, so `doc->>'a' IS NULL` came back as the extracted text
         // in a column named `IS`. It is answered as the CASE it means, by the
         // expression evaluator, which reads a path's NULL as PostgreSQL does.
         // Over an aggregate (`sum(v) IS NULL`) the computed path reads it.
-        if let Some((test, alias)) = null_test_item(item).filter(|(test, _)| find_aggregate_calls(test).is_empty()) {
-            let parsed = crate::core::rql::expr::parse(
-                &format!("CASE WHEN {} THEN TRUE ELSE FALSE END", test),
-                schema,
-            )?;
+        if let Some((test, alias)) = null_test.filter(|(test, _)| find_aggregate_calls(test).is_empty()) {
+            // `a = 1 AND b IS NULL` can be NULL, which the CASE is not.
+            let joined = if crate::core::rql::expr::joins_conditions(&test) {
+                crate::core::rql::join::comparison_value(&test, schema)?
+            } else {
+                None
+            };
+            let parsed = match joined {
+                Some(parsed) => parsed,
+                None => crate::core::rql::expr::parse(
+                    &format!("CASE WHEN {} THEN TRUE ELSE FALSE END", test),
+                    schema,
+                )?,
+            };
             out.push(SelectItem::RowExpr {
                 db_type: crate::core::rql::expr::static_type(&parsed),
                 expr: parsed,
@@ -728,7 +729,7 @@ fn parse_select_items(
                 }
                 // A type error is the statement's answer; falling through
                 // would report the item as an unsupported construct instead.
-                Err(e) if e.ends_with(" cannot be matched") => return Err(e),
+                Err(e) if e.ends_with(" cannot be matched") || e.contains(" could not convert type ") => return Err(e),
                 // A cast to a type name PostgreSQL does not have (42704).
                 Err(e) if e.starts_with("type \"") && e.ends_with("\" does not exist") => return Err(e),
                 // No overload for the arguments' types (42883), and what a
@@ -736,6 +737,8 @@ fn parse_select_items(
                 // function itself as unknown.
                 Err(e) if e.starts_with("function ") && e.ends_with(") does not exist") => return Err(e),
                 Err(e) if e.starts_with("round ") => return Err(e),
+                // A literal that is no value of the type it is read as.
+                Err(e) if crate::core::rql::expr::is_input_error(&e) => return Err(e),
                 Err(_) => {}
             }
         }
@@ -905,7 +908,7 @@ fn parse_select_items(
                 (Some(field), computed)
             };
 
-            func.check_argument(arg.as_ref())?;
+            func.check_argument_as_written(arg.as_ref(), arg_text)?;
             let call = crate::core::rql::aggregate::build_call(func, arg_text, second, order, distinct, &mut |key| {
                 aggregate_order_key(key, schema)
             })?;
@@ -1046,9 +1049,10 @@ pub(crate) fn looks_like_row_expression(text: &str) -> bool {
     // A leading minus on anything but a number is unary negation — `-n`,
     // `-(a + b)` — which no operator test below can see, since nothing
     // precedes it. It was handed to the column resolver as the name `-n`.
-    if let Some(rest) = text.trim_start().strip_prefix('-') {
-        let rest = rest.trim();
-        if !rest.is_empty() && rest.parse::<f64>().is_err() {
+    // So is a leading plus, and a sign with a blank after it (`- 5`).
+    if let Some(rest) = text.trim_start().strip_prefix(['-', '+']) {
+        let bare = rest.trim();
+        if !bare.is_empty() && (bare.parse::<f64>().is_err() || rest.starts_with(|c: char| c.is_ascii_whitespace())) {
             return true;
         }
     }
@@ -1084,7 +1088,7 @@ pub(crate) fn looks_like_row_expression(text: &str) -> bool {
                         .iter()
                         .rposition(|c| !c.is_ascii_whitespace())
                         .map(|j| bytes[j]);
-                    if matches!(prev, Some(c) if c.is_ascii_alphanumeric() || c == b'_' || c == b')' || c == b'"')
+                    if matches!(prev, Some(c) if c.is_ascii_alphanumeric() || c == b'_' || c == b')' || c == b'"' || c == b'\'')
                     {
                         return true;
                     }
@@ -1158,10 +1162,21 @@ pub(crate) fn trailing_alias(rest: &str) -> Result<Option<String>, ()> {
 fn alias_after_cast(rest: &str) -> Option<(usize, String)> {
     let trimmed = rest.trim();
     let cast = trimmed.strip_prefix("::")?;
-    let at = cast.rfind(char::is_whitespace)?;
+    let at = match cast.strip_suffix('"') {
+        // `"a b"`: a name in quotes from its opening one on.
+        Some(quoted) => quoted.rfind('"')?,
+        // `int[]a`: the brackets end the type, with or without a space.
+        None => cast.rfind(|c: char| c.is_whitespace() || c == ']').map(|at| if cast[at..].starts_with(']') { at + 1 } else { at })?,
+    };
     let (ty, word) = (cast[..at].trim_end(), cast[at..].trim_start());
     let alias = trailing_alias(word).ok()??;
-    let known = |ty: &str| crate::core::rql::expr::db_type_of_cast(ty).is_some();
+    let known = |ty: &str| {
+        let element = crate::core::rql::type_modifier::array_base(ty).unwrap_or(ty);
+        // The type is read up to its `(p, s)`, which only a zone may follow.
+        let past = element.rsplit_once(')').map_or("", |(_, past)| past.trim());
+        (past.is_empty() || ["with time zone", "without time zone"].iter().any(|z| past.eq_ignore_ascii_case(z)))
+            && crate::core::rql::expr::db_type_of_cast(element).is_some()
+    };
     if known(cast) || !known(ty) {
         return None;
     }
@@ -1325,7 +1340,90 @@ fn distinct_as_grouping(sql: &str, select_end: usize, from_start: usize, clauses
     .to_string())
 }
 
+/// Whether `item` ends in a cast to a type of two words, `x::double
+/// precision` or `x::character varying`: the last is no alias.
+pub(crate) fn ends_in_two_word_type(item: &str) -> bool {
+    let t = item.trim_end();
+    let before = |word: &str| {
+        let at = t.len().checked_sub(word.len())?;
+        let head = t.get(..at)?;
+        (t[at..].eq_ignore_ascii_case(word) && head.ends_with(|c: char| c.is_whitespace())).then(|| head.trim_end())
+    };
+    let cast_to = |head: &str, word: &str| {
+        head.len().checked_sub(word.len()).is_some_and(|at| {
+            head.get(at..).is_some_and(|w| w.eq_ignore_ascii_case(word)) && head[..at].trim_end().ends_with("::")
+        })
+    };
+    if let Some(head) = before("precision") {
+        return cast_to(head, "double");
+    }
+    before("varying").is_some_and(|head| ["character", "char", "bit"].iter().any(|word| cast_to(head, word)))
+}
+
+/// A select item as its expression and its alias.
 pub(crate) fn split_alias(item: &str) -> (&str, Option<String>) {
+    match split_written_alias(item) {
+        (expr, None) => match name_after_an_expression(expr) {
+            Some((expr, name)) => (expr, Some(name)),
+            None => (expr, None),
+        },
+        split => split,
+    }
+}
+
+/// `'x' || a v`, `n + n v`, `a = b "V x"`: an expression that ends in a name
+/// or a constant, and after a blank a name, which is its alias. `None` where
+/// the last word is the expression's own: after an operator or an operator
+/// word, the end of a type's name, a word that is no alias without `AS`.
+fn name_after_an_expression(item: &str) -> Option<(&str, String)> {
+    let t = item.trim();
+    // One word has no alias after it.
+    let blank = t.bytes().rposition(|b| b.is_ascii_whitespace())?;
+    let at = if t.ends_with('"') { t[..t.len() - 1].rfind('"')? } else { blank + 1 };
+    let (before, name) = (t[..at].trim_end(), &t[at..]);
+    if before.len() == at || before.is_empty() {
+        return None;
+    }
+    let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80;
+    let last = before.as_bytes()[before.len() - 1];
+    if !word(last) && !matches!(last, b')' | b']' | b'\'' | b'"') {
+        return None;
+    }
+    // A blank inside a string or a call's arguments separates nothing.
+    if !crate::core::rql::expr::Nesting::of(t).top_level(at - 1) {
+        return None;
+    }
+    // Words an operand follows.
+    const BEFORE_AN_OPERAND: &[&str] = &[
+        "ALL", "AND", "ANY", "AT", "BETWEEN", "BINARY", "CASE", "COLLATE", "DISTINCT", "DIV", "ELSE", "ESCAPE", "FROM", "ILIKE",
+        "IN", "IS", "JSON", "LIKE", "MOD", "NOT", "OR", "OVER", "OVERLAPS", "REGEXP", "RLIKE", "SIMILAR", "SOME", "SYMMETRIC",
+        "THEN", "TO", "WHEN", "XOR", "ZONE",
+    ];
+    let previous = &before[before.bytes().rposition(|b| !word(b)).map_or(0, |p| p + 1)..];
+    if BEFORE_AN_OPERAND.iter().any(|k| previous.eq_ignore_ascii_case(k)) {
+        return None;
+    }
+    // Two names after an operand are no alias.
+    if name_after_an_expression(before).is_some() {
+        return None;
+    }
+    if name.starts_with('"') {
+        return (name.len() > 2).then(|| (before, name[1..name.len() - 1].to_string()));
+    }
+    // Words that end an expression, and those PostgreSQL takes as a label
+    // only after `AS`.
+    const NO_ALIAS: &[&str] = &[
+        "ARRAY", "ASC", "CHAR", "CHARACTER", "DAY", "DESC", "END", "FALSE", "FILTER", "HOUR", "ISNULL", "LOCAL", "MINUTE",
+        "MONTH", "NORMALIZED", "NOTNULL", "NULL", "OVER", "PRECISION", "SECOND", "TRUE", "UNKNOWN", "VARYING", "WITHIN", "YEAR",
+        "ZONE",
+    ];
+    (is_identifier(name) && !is_operator_keyword(name) && !NO_ALIAS.iter().any(|k| name.eq_ignore_ascii_case(k)))
+        .then(|| (before, name.to_string()))
+}
+
+/// [`split_alias`] of an item whose alias follows `AS`, a call, a constant or
+/// one word.
+fn split_written_alias(item: &str) -> (&str, Option<String>) {
     // An explicit `AS` is unambiguous wherever it appears, so it is honoured
     // before any heuristic. Without this, an expression carrying a top-level
     // operator after its parentheses — `COALESCE(MAX(x), 0) + 1 AS next` — fell
@@ -1337,6 +1435,9 @@ pub(crate) fn split_alias(item: &str) -> (&str, Option<String>) {
         if !expr.is_empty() && !alias.is_empty() {
             return (expr, Some(alias.to_string()));
         }
+    }
+    if ends_in_two_word_type(item) {
+        return (item.trim(), None);
     }
 
     // A whole `CASE … END` block with no alias is one expression. Without an
@@ -1465,6 +1566,9 @@ pub(crate) fn split_alias(item: &str) -> (&str, Option<String>) {
         {
             (item.trim(), None)
         }
+        // `n + CASE WHEN a THEN abs(n) END`: the block's own `END`, which
+        // names nothing without `AS`.
+        (Some(first), None) if tail_start > 0 && first.eq_ignore_ascii_case("END") => (item.trim(), None),
         // `upper(t) ISNULL` is a test, not `upper(t)` aliased `ISNULL`.
         (Some(first), None) if tail_start > 0 && !is_operator_keyword(first) => {
             // `COUNT(x) total`
@@ -1482,7 +1586,8 @@ pub(crate) fn split_alias(item: &str) -> (&str, Option<String>) {
             // evaluate or refuse.
             let mut parts = item.split_whitespace();
             let head = parts.next().unwrap_or(item);
-            if is_operator_keyword(head) {
+            // `- a`: a sign is no column named `-` with an alias.
+            if is_operator_keyword(head) || matches!(head, "-" | "+" | "~") {
                 return (item.trim(), None);
             }
             let rest = &item[item.find(head).map(|at| at + head.len()).unwrap_or(item.len())..];
@@ -1506,6 +1611,16 @@ fn parse_having(
             Some(item @ SelectItem::Aggregate { .. }) => Ok(item),
             _ => Err(format!("'{}' is not an aggregate HAVING can test", call)),
         }
+    })
+}
+
+/// Whether the column `f` is one of the grouping keys. A computed key has its
+/// output's name, which may be a column's, and is not that column: `SELECT n %
+/// 2 AS n, n * 10 … GROUP BY n % 2`.
+fn is_a_key(f: &SchemaField, keys: &[SchemaField], computed: &[crate::core::rql::aggregate::ComputedKey]) -> bool {
+    keys.iter().any(|g| {
+        g.write_order == f.write_order
+            || (g.name.eq_ignore_ascii_case(&f.name) && !computed.iter().any(|k| k.write_order == g.write_order))
     })
 }
 
@@ -1637,7 +1752,7 @@ fn resolve_order_spec(
 /// the two agree on what counts as naming an output — see
 /// [`crate::core::rql::aggregate::resolve_order_label`].
 fn resolve_output_label(token: &str, items: &[SelectItem]) -> Option<String> {
-    crate::core::rql::aggregate::resolve_order_label(token, items)
+    crate::core::rql::aggregate::resolve_order_label(token, items, &|_| None)
 }
 
 /// Reads a select item that is a constant rather than a column reference.
@@ -1688,6 +1803,11 @@ fn parse_constant(expr: &str) -> Option<(Vec<u8>, crate::core::db_type::DbType)>
         return None;
     }
 
+    // `integer` where it fits, as PostgreSQL's: a `bigint` made `sum(x)` over
+    // a derived table's `1 AS x` a numeric, and a typed driver refused it.
+    if let Ok(v) = text.parse::<i32>() {
+        return Some((v.to_le_bytes().to_vec(), DbType::I32));
+    }
     if let Ok(v) = text.parse::<i64>() {
         return Some((v.to_le_bytes().to_vec(), DbType::I64));
     }
@@ -2360,6 +2480,65 @@ fn parse_select_query(
     };
     let mut where_combined: Option<String> = None;
     if let Some(split) = &having_split {
+        let selected = split_select_items(columns_part);
+        // The grouping expressions as written (`GROUP BY id % 3`, `GROUP
+        // BY 1`, `GROUP BY k` naming a select item): a term that reads
+        // columns only through them has one value per group too.
+        let group_exprs: Vec<String> = crate::core::rql::join::split_top_level_commas(group_by_raw.unwrap_or(""))
+            .iter()
+            .filter_map(|item| {
+                let item = item.trim();
+                let of_item = |text: &str| -> String {
+                    match crate::core::rql::join::find_keyword(text, "AS", 0) {
+                        Some(at) => text[..at].trim().to_string(),
+                        None => text.trim().to_string(),
+                    }
+                };
+                if let Ok(n) = item.parse::<usize>() {
+                    return selected.get(n.checked_sub(1)?).map(|t| of_item(t));
+                }
+                if !schema.iter().any(|f| f.name.eq_ignore_ascii_case(item.trim_matches('"'))) {
+                    for t in &selected {
+                        if let Some(at) = crate::core::rql::join::find_keyword(t, "AS", 0)
+                            && t[at + 2..].trim().trim_matches('"').eq_ignore_ascii_case(item.trim_matches('"'))
+                        {
+                            return Some(t[..at].trim().to_string());
+                        }
+                    }
+                }
+                Some(item.to_string())
+            })
+            .collect();
+        // The first column `text` reads that is neither one of `keys` nor
+        // inside a grouping expression.
+        let ungrouped = |text: &str, keys: &[&SchemaField]| -> Result<Option<String>, String> {
+            let terms = crate::core::rql::having::terms(text, &group_exprs)?;
+            Ok(terms.into_iter().flat_map(|t| t.columns).find(|c| {
+                let bare = column_name(c);
+                let named = |f: &SchemaField| f.name.eq_ignore_ascii_case(bare);
+                schema.iter().any(|f| !f.is_deleted && named(f)) && !keys.iter().any(|f| named(f))
+            }))
+        };
+        // A column beside an aggregate has one value per group only when it
+        // is a grouping key (or follows from one).
+        if !split.key_columns.is_empty() {
+            let keys: Vec<&SchemaField> = group_by_raw
+                .map(|list| {
+                    crate::core::rql::join::split_top_level_commas(list)
+                        .iter()
+                        .filter_map(|item| plain_group_column(item, schema))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if !keys.iter().any(|f| determines_its_relation(f, schema))
+                && let Some(column) = ungrouped(having_raw.unwrap_or(""), &keys)?
+            {
+                return Err(format!(
+                    "column \"{}\" must appear in the GROUP BY clause or be used in an aggregate function",
+                    column.trim_matches('"')
+                ));
+            }
+        }
         if !split.row_terms.is_empty() {
             let Some(list) = group_by_raw else {
                 return Err(format!(
@@ -2369,7 +2548,6 @@ fn parse_select_query(
             };
             // `GROUP BY 2` groups by the second select item, so a plain
             // column there is a plain key here; its alias is not its name.
-            let selected = split_select_items(columns_part);
             let positional = |item: &str| -> Option<&SchemaField> {
                 let n: usize = item.trim().parse().ok()?;
                 let text = selected.get(n.checked_sub(1)?)?.trim();
@@ -2394,54 +2572,12 @@ fn parse_select_query(
             } else {
                 format!("({})", where_raw)
             };
-            // The grouping expressions as written (`GROUP BY id % 3`, `GROUP
-            // BY 1`, `GROUP BY k` naming a select item): a term that reads
-            // columns only through them has one value per group too.
-            let group_exprs: Vec<String> = crate::core::rql::join::split_top_level_commas(list)
-                .iter()
-                .filter_map(|item| {
-                    let item = item.trim();
-                    let of_item = |text: &str| -> String {
-                        match crate::core::rql::join::find_keyword(text, "AS", 0) {
-                            Some(at) => text[..at].trim().to_string(),
-                            None => text.trim().to_string(),
-                        }
-                    };
-                    if let Ok(n) = item.parse::<usize>() {
-                        return selected.get(n.checked_sub(1)?).map(|t| of_item(t));
-                    }
-                    if !schema.iter().any(|f| f.name.eq_ignore_ascii_case(item.trim_matches('"'))) {
-                        for t in &selected {
-                            if let Some(at) = crate::core::rql::join::find_keyword(t, "AS", 0)
-                                && t[at + 2..].trim().trim_matches('"').eq_ignore_ascii_case(item.trim_matches('"'))
-                            {
-                                return Some(t[..at].trim().to_string());
-                            }
-                        }
-                    }
-                    Some(item.to_string())
-                })
-                .collect();
             for term in &split.row_terms {
-                if term.columns.iter().any(|c| !plain.iter().any(|f| f.name.eq_ignore_ascii_case(column_name(c))))
-                    && reads_only_group_exprs(&term.text, &group_exprs, schema, &plain)
-                {
-                    if !text.is_empty() {
-                        text.push_str(" AND ");
-                    }
-                    text.push('(');
-                    text.push_str(&term.text);
-                    text.push(')');
-                    continue;
-                }
-                for column in &term.columns {
-                    let bare = column_name(column);
-                    if !plain.iter().any(|f| f.name.eq_ignore_ascii_case(bare)) {
-                        return Err(format!(
-                            "column \"{}\" must appear in the GROUP BY clause or be used in an aggregate function",
-                            column.trim_matches('"')
-                        ));
-                    }
+                if let Some(column) = ungrouped(&term.text, &plain)? {
+                    return Err(format!(
+                        "column \"{}\" must appear in the GROUP BY clause or be used in an aggregate function",
+                        column.trim_matches('"')
+                    ));
                 }
                 if !text.is_empty() {
                     text.push_str(" AND ");
@@ -2599,15 +2735,57 @@ fn parse_select_query(
             };
             t.trim_matches('"').to_string()
         };
-        if !order_terms.is_empty() {
-            let leading = keys.iter().enumerate().all(|(i, key)| {
-                order_terms.get(i).is_some_and(|t| norm(&t.token) == norm(key))
+        // The items as written; none when a `*` stands for several.
+        let written: Vec<String> = crate::core::rql::lexer_ct::split_definitions(columns_part)
+            .iter()
+            .map(|item| crate::core::rql::distinct_on::norm(split_alias(item.trim()).0))
+            .collect();
+        // One by its position, its output name or its text is the item it
+        // stands for, and any other is what it computes: `DISTINCT ON (1) k …
+        // ORDER BY k`, `DISTINCT ON (abs(k)) abs(k) AS x … ORDER BY x`.
+        let meant = |t: &str| {
+            let item = output_item_named(t, &select_items).or_else(|| {
+                let text = crate::core::rql::distinct_on::norm(t);
+                (written.len() == select_items.len()).then(|| written.iter().position(|w| *w == text)).flatten()
             });
-            if !leading {
+            let of_expr = |expr: &crate::core::rql::expr::Expr| match expr {
+                crate::core::rql::expr::Expr::Column(field) => norm(&field.name),
+                expr => format!("{expr:?}"),
+            };
+            match item.map(|i| (i, &select_items[i])) {
+                Some((_, SelectItem::Column { field, .. })) => norm(&field.name),
+                Some((_, SelectItem::RowExpr { expr, .. })) => of_expr(expr),
+                Some((i, _)) => format!("#{i}"),
+                // (An ORDER BY expression arrives in parentheses, and in
+                // them a condition is read that is not read bare.)
+                None => crate::core::rql::expr::parse(crate::core::sql_scan::without_outer_parentheses(t), schema)
+                    .map_or_else(|_| norm(t), |expr| of_expr(&expr)),
+            }
+        };
+        if !order_terms.is_empty() {
+            // PostgreSQL's rule: the sort starts with keys, in any order, and
+            // is not past them while one is left (`DISTINCT ON (a, b) … ORDER
+            // BY b, a, c`).
+            let wanted: Vec<String> = keys.iter().map(|key| meant(key.as_str())).collect();
+            let sorted: Vec<String> = order_terms.iter().map(|t| meant(t.token.as_str())).collect();
+            let leading = sorted.iter().take_while(|t| wanted.contains(t)).count();
+            if leading < sorted.len() && !wanted.iter().all(|key| sorted[..leading].contains(key)) {
                 return Err("SELECT DISTINCT ON expressions must match initial ORDER BY expressions".to_string());
             }
         }
         for key in &keys {
+            // By position, the item itself; read as the constant it looks
+            // like, one row was left.
+            if key.bytes().all(|b| b.is_ascii_digit()) {
+                let named = output_item_named(key, &select_items).map(|i| &select_items[i]);
+                distinct_on.push(match named {
+                    Some(SelectItem::Column { field, .. }) => crate::core::rql::expr::Expr::Column(field.clone()),
+                    Some(SelectItem::RowExpr { expr, .. }) => expr.clone(),
+                    Some(_) => return Err(format!("DISTINCT ON key '{key}' could not be read")),
+                    None => return Err(format!("DISTINCT ON position {key} is not in select list")),
+                });
+                continue;
+            }
             let bare = column_name(key);
             let item_named = |i: &SelectItem| match i {
                 SelectItem::Column { field, .. } => Some(crate::core::rql::expr::Expr::Column(field.clone())),
@@ -2633,6 +2811,9 @@ fn parse_select_query(
                 },
             };
             distinct_on.push(expr);
+        }
+        if crate::core::rql::collated::may_compare(schema) {
+            distinct_on = distinct_on.into_iter().map(|key| crate::core::rql::collated::as_a_group(key, schema)).collect();
         }
     }
 
@@ -2722,6 +2903,7 @@ fn parse_select_query(
                             next_virtual += 1;
                             computed_group_keys.push(crate::core::rql::aggregate::ComputedKey {
                                 write_order: field.write_order,
+                                wide: crate::core::rql::expr::output_is_wide(expr),
                                 expr: expr.clone(),
                                 schema: expr_reads(expr, schema),
                                 item: Some(position),
@@ -2734,6 +2916,28 @@ fn parse_select_query(
                                 "aggregate functions are not allowed in GROUP BY ('{}')",
                                 item
                             ));
+                        }
+                        // A constant puts every row in one group, and no
+                        // rows in none: it stays a key, so that an empty
+                        // table answers no row. The item gives its own value.
+                        SelectItem::Literal { bytes, db_type, label } => {
+                            use crate::core::{db_type::DbType, rql::expr::Expr};
+                            let (expr, db_type) = match db_type {
+                                DbType::NULL => (Expr::Null, DbType::STRING),
+                                of => (Expr::Literal { bytes: bytes.clone(), db_type: of.clone() }, of.clone()),
+                            };
+                            let size = db_type.get_size();
+                            let field = SchemaField::new(label.clone(), db_type, size, 0, next_virtual, false);
+                            next_virtual += 1;
+                            computed_group_keys.push(crate::core::rql::aggregate::ComputedKey {
+                                write_order: field.write_order,
+                                wide: crate::core::rql::expr::output_is_wide(&expr),
+                                expr,
+                                schema: Vec::new(),
+                                item: None,
+                            });
+                            out.push(field);
+                            continue;
                         }
                         _ => {
                             return Err(format!("cannot GROUP BY '{}'", item));
@@ -2778,6 +2982,7 @@ fn parse_select_query(
                         next_virtual += 1;
                         computed_group_keys.push(crate::core::rql::aggregate::ComputedKey {
                             write_order: field.write_order,
+                            wide: crate::core::rql::expr::output_is_wide(&parsed),
                             expr: parsed,
                             schema: key_schema,
                             item: matching,
@@ -2793,6 +2998,44 @@ fn parse_select_query(
         }
     };
 
+    // `json` has no equality to group by and no order to sort by.
+    if distinct || !group_by.is_empty() || has_aggregate {
+        crate::core::rql::aggregate::refuse_json_equality(
+            &select_items,
+            &group_by,
+            &computed_group_keys,
+            distinct && distinct_on.is_empty(),
+        )?;
+    }
+    let is_json = |f: &SchemaField| f.literal_type() == crate::core::db_type::DbType::JSONTEXT;
+    if schema.iter().any(|f| is_json(f) && !f.is_deleted) {
+        // A list of plain columns or a `*` may be no items here.
+        if distinct && distinct_on.is_empty() && select_items.is_empty() {
+            let listed = crate::core::rql::join::split_top_level_commas(columns_part);
+            let all = listed.iter().any(|item| item.trim() == "*" || item.trim().ends_with(".*"));
+            let json = if all {
+                schema.iter().any(|f| is_json(f) && !f.is_deleted)
+            } else {
+                listed.iter().any(|item| plain_group_column(split_alias(item.trim()).0, schema).is_some_and(is_json))
+            };
+            if json {
+                return Err(crate::core::rql::set_ops::NO_JSON_EQUALITY.to_string());
+            }
+        }
+        if distinct_on.iter().any(crate::core::rql::expr::yields_json_text) {
+            return Err(crate::core::rql::set_ops::NO_JSON_EQUALITY.to_string());
+        }
+        for (term, output) in order_terms.iter().zip(&order_outputs) {
+            let json = match output {
+                Some(at) => select_items[*at].declared_type() == crate::core::db_type::DbType::JSONTEXT,
+                None => plain_group_column(&term.token, schema).is_some_and(is_json),
+            };
+            if json {
+                return Err(crate::core::rql::set_ops::NO_JSON_ORDER.to_string());
+            }
+        }
+    }
+
     // What makes a query grouped is a GROUP BY, not an aggregate in the select
     // list. `SELECT city FROM t GROUP BY city` is a DISTINCT and perfectly
     // legal, and so is putting the only aggregate in the HAVING —
@@ -2805,6 +3048,8 @@ fn parse_select_query(
     let as_distinct = distinct && !has_aggregate && group_by.is_empty() && distinct_on.is_empty();
     let grouped_distinct =
         crate::core::rql::collation::group_by_keys(&mut group_by, &mut select_items, schema, as_distinct);
+    // A computed key is text under such a collation too.
+    crate::core::rql::collated::group_by_computed_keys(&mut computed_group_keys, &mut select_items, schema);
     // Sorted by a `uuid` in SQL Server's order: the groups sort by it.
     let grouped_distinct = grouped_distinct
         || (crate::core::rql::collation::any_order(schema)
@@ -2848,6 +3093,34 @@ fn parse_select_query(
             None => Err(refusal),
         };
     }
+    // Nor would one of an expression under such a collation (`DISTINCT name ||
+    // 'x'`) group its spellings. The front ends' rules for these are their own.
+    if distinct
+        && distinct_on.is_empty()
+        && let Some(label) = select_items.iter().find_map(|i| match i {
+            SelectItem::RowExpr { expr, label, .. } => {
+                crate::core::rql::collated::grouped_under(expr, schema).map(|_| label.clone())
+            }
+            _ => None,
+        })
+    {
+        let grouped = distinct_as_grouping(sql, select_end, from_start, [order_pos, limit_pos, offset_pos, union_pos]).map(|query| {
+            let table_name = match query_purpose {
+                QueryPurpose::QueryRows(q) => q.table_name.clone(),
+                _ => String::new(),
+            };
+            parse_select_query(&QueryPurpose::QueryRows(crate::core::rql::lexer_s1::QueryRowsData { table_name, query }), schema)
+        });
+        match grouped {
+            Some(Ok(plan)) => return Ok(plan),
+            _ if crate::core::statement_clock::front_end() => {}
+            _ => {
+                return Err(format!(
+                    "SELECT DISTINCT of \"{label}\", which has a case-insensitive collation, is not supported yet in this query"
+                ));
+            }
+        }
+    }
     let is_grouped = has_aggregate || !group_by.is_empty();
     // A key naming an output column sorts by that column's value
     // (`output_item_named`). A plain column item sorts by its source column,
@@ -2862,7 +3135,7 @@ fn parse_select_query(
             let Some(position) = order_outputs.get(k).copied().flatten() else { continue };
             match &select_items[position] {
                 SelectItem::Column { field, .. } => term.token = format!("\"{}\"", field.name),
-                SelectItem::RowExpr { expr, .. } => output_exprs[k] = Some(expr.clone()),
+                SelectItem::RowExpr { expr, .. } => output_exprs[k] = Some(crate::core::rql::collated::sorted_by(expr.clone(), schema)),
                 SelectItem::Window { .. } => output_windows[k] = Some(position),
                 _ => {}
             }
@@ -2875,17 +3148,18 @@ fn parse_select_query(
     let order_terms =
         crate::core::rql::collation::plan_single(columns_part, schema, order_terms, &group_by, is_grouped, distinct)?;
     // A collation's key term goes in before the term it sorts (each term
-    // kept, in order): what each original term reads moves with it, and
-    // a key term reads its column. Indexed by the old positions, a key
+    // kept): what each original term reads moves with it, and a key term
+    // reads its column. Indexed by the old positions, a key
     // term took the next term's output, and the last ran past the end.
     if order_terms.len() != original.len() {
         let (mut exprs, mut windows) = (Vec::with_capacity(order_terms.len()), Vec::with_capacity(order_terms.len()));
-        let mut at = 0;
+        // (A column's own term comes after all the others.)
+        let mut left: Vec<usize> = (0..original.len()).collect();
         for term in &order_terms {
-            if original.get(at) == Some(&term.token) {
+            if let Some(k) = left.iter().position(|at| original[*at] == term.token) {
+                let at = left.remove(k);
                 exprs.push(output_exprs[at].take());
                 windows.push(output_windows[at]);
-                at += 1;
             } else {
                 exprs.push(None);
                 windows.push(None);
@@ -2932,7 +3206,7 @@ fn parse_select_query(
             for field in crate::core::rql::expr::columns_of(expr) {
                 if field.name.starts_with(crate::core::rql::aggregate::COMPUTED_INPUT_PREFIX)
                     || determined_by_key
-                    || group_by.iter().any(|g| g.name.eq_ignore_ascii_case(&field.name))
+                    || is_a_key(&field, &group_by, &computed_group_keys)
                 {
                     continue;
                 }
@@ -2954,7 +3228,8 @@ fn parse_select_query(
                 continue;
             }
             let row = crate::core::row::row::Row::default();
-            let (bytes, db_type) = match crate::core::rql::expr::eval(expr, &row, &[])? {
+            let value = crate::core::rql::expr::eval(expr, &row, &[])?;
+            let (bytes, db_type) = match crate::core::rql::zoned::kept(value, expr) {
                 crate::core::rql::expr::Value::Data { bytes, db_type } => (bytes, db_type),
                 crate::core::rql::expr::Value::Null => (Vec::new(), crate::core::rql::expr::null_constant_type(expr)),
             };
@@ -2985,7 +3260,7 @@ fn parse_select_query(
             // expression becomes a key of its own, so spellings it tells
             // apart are two groups, never one group's rows mixed.
             let grouped = |f: &SchemaField| {
-                group_by.iter().any(|g| g.write_order == f.write_order || g.name.eq_ignore_ascii_case(&f.name))
+                is_a_key(f, &group_by, &computed_group_keys)
                     || crate::core::rql::collation::companion(&f.name, &schema[..])
                         .is_some_and(|(c, _)| group_by.iter().any(|g| g.write_order == c.write_order))
             };
@@ -2996,12 +3271,14 @@ fn parse_select_query(
             next_virtual += 1;
             computed_group_keys.push(crate::core::rql::aggregate::ComputedKey {
                 write_order: field.write_order,
+                wide: crate::core::rql::expr::output_is_wide(expr),
                 expr: expr.clone(),
                 schema: expr_reads(expr, schema),
                 item: Some(position),
             });
             group_by.push(field);
         }
+        crate::core::rql::collated::group_by_computed_keys(&mut computed_group_keys, &mut select_items, schema);
         for (position, item) in select_items.iter().enumerate() {
             match item {
                 SelectItem::Column { field, label: _ } => {
@@ -3026,7 +3303,7 @@ fn parse_select_query(
                         // PostgreSQL names it.
                         let column = crate::core::rql::expr::columns_of(expr)
                             .into_iter()
-                            .find(|f| !group_by.iter().any(|g| g.write_order == f.write_order || g.name.eq_ignore_ascii_case(&f.name)))
+                            .find(|f| !is_a_key(f, &group_by, &computed_group_keys))
                             .map_or_else(|| label.clone(), |f| f.name);
                         return Err(format!(
                             "column \"{column}\" must appear in the GROUP BY clause or be used in an aggregate function"
@@ -3052,6 +3329,17 @@ fn parse_select_query(
                 // A group can only be sorted by something the fold produced:
                 // the input rows are gone by then.
                 let mut keys = Vec::with_capacity(order_terms.len());
+                // A call or an expression is the item written as it is, when
+                // one is: `sum(a), sum(b * 2) … ORDER BY sum(b * 2)` sorted
+                // by the first sum.
+                let written: Vec<String> = if order_terms.iter().any(|t| t.token.contains('(')) {
+                    crate::core::rql::lexer_ct::split_definitions(columns_part)
+                        .iter()
+                        .map(|item| crate::core::rql::join::key_spelling(split_alias(item.trim()).0))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
                 // Two unaliased items share a label (`to_char(d, …)` and
                 // `to_char(ts, …)` are both "to_char"): a key naming the
                 // second by its position carries the position, which the
@@ -3070,12 +3358,33 @@ fn parse_select_query(
                             continue;
                         }
                     }
+                    // (A star is one entry and several items.)
+                    if written.len() == select_items.len() && term.token.contains('(') {
+                        let spelled = crate::core::rql::join::key_spelling(&term.token);
+                        if let Some(position) = written.iter().position(|w| *w == spelled) {
+                            keys.push((
+                                crate::core::rql::aggregate::output_key(position, &select_items),
+                                term.descending,
+                                term.nulls_first,
+                            ));
+                            continue;
+                        }
+                    }
                     // `NULLS FIRST`/`LAST` is carried through: the fold's
                     // sort reads NULL-ness from each output cell's type.
-                    let label =
-                        resolve_output_label(&term.token, &select_items).ok_or_else(|| {
-                            format!("ORDER BY term '{}' is not in the SELECT list", term.token)
-                        })?;
+                    let label = match resolve_output_label(&term.token, &select_items)
+                        .or_else(|| crate::core::rql::aggregate::resolve_order_text(&term.token, columns_part, &select_items))
+                    {
+                        Some(label) => label,
+                        // No GROUP BY: one row, which no aggregate reorders.
+                        None if group_by.is_empty()
+                            && computed_group_keys.is_empty()
+                            && crate::core::rql::distinct_on::calls_an_aggregate(&term.token) =>
+                        {
+                            continue;
+                        }
+                        None => return Err(format!("ORDER BY term '{}' is not in the SELECT list", term.token)),
+                    };
                     keys.push((label, term.descending, term.nulls_first));
                 }
                 keys
@@ -3399,10 +3708,7 @@ fn parse_select_query(
                     .iter()
                     .any(|c| c.eq_ignore_ascii_case(&name))
                 {
-                    return Err(format!(
-                        "for SELECT DISTINCT, ORDER BY term '{}' must appear in the select list",
-                        name
-                    ));
+                    return Err("for SELECT DISTINCT, ORDER BY expressions must appear in select list".to_string());
                 }
             }
         }
@@ -3469,7 +3775,7 @@ fn parse_select_query(
                 continue;
             }
             if distinct && !selected_columns.iter().any(|c| c.eq_ignore_ascii_case(bare)) {
-                return Err(format!("for SELECT DISTINCT, ORDER BY term '{}' must appear in the select list", term.token));
+                return Err("for SELECT DISTINCT, ORDER BY expressions must appear in select list".to_string());
             }
             let window_item = select_items.iter().position(|s| {
                 matches!(s, SelectItem::Window { .. }) && s.label().eq_ignore_ascii_case(bare)
@@ -3994,6 +4300,42 @@ mod tests {
     }
 
     #[test]
+    fn the_end_of_a_case_after_a_call_is_no_alias() {
+        for item in ["v + CASE WHEN a THEN abs(v) END", "v > case when a then (2) end"] {
+            assert_eq!(split_alias(item), (item, None));
+        }
+        assert_eq!(split_alias("v + CASE WHEN a THEN abs(v) END x"), ("v + CASE WHEN a THEN abs(v) END", Some("x".to_string())));
+    }
+
+    #[test]
+    fn a_name_after_an_expression_is_its_alias() {
+        for (item, expr, alias) in [
+            ("'x'||a v", "'x'||a", "v"),
+            ("'x' || a v", "'x' || a", "v"),
+            ("n + n v", "n + n", "v"),
+            ("n + n \"V x\"", "n + n", "V x"),
+            ("n + n::double precision v", "n + n::double precision", "v"),
+            ("upper(a) || a v", "upper(a) || a", "v"),
+            ("a.n = b.n v", "a.n = b.n", "v"),
+            ("'a b' || 'c d' v", "'a b' || 'c d'", "v"),
+        ] {
+            assert_eq!(split_alias(item), (expr, Some(alias.to_string())), "{item}");
+        }
+        for item in [
+            "n + n",
+            "n + n::double precision",
+            "'x' || a::character varying",
+            "a || b COLLATE \"C\"",
+            "ts AT TIME ZONE z",
+            "count(*) OVER w",
+            "n + n IS NULL",
+            "'x' || 'a b'",
+        ] {
+            assert_eq!(split_alias(item), (item, None), "{item}");
+        }
+    }
+
+    #[test]
     fn an_operator_word_is_never_an_alias() {
         // Each of these was its first operand aliased by the keyword, with
         // the rest of the item dropped.
@@ -4021,6 +4363,17 @@ mod tests {
         assert_eq!(split_alias("a.flag AS x"), ("a.flag", Some("x".to_string())));
         assert_eq!(split_alias("flag \"like\""), ("flag", Some("like".to_string())));
         assert_eq!(split_alias("'lit' x"), ("'lit'", Some("x".to_string())));
+        for (item, expr, alias) in [
+            ("'{1}'::int[] a", "'{1}'::int[]", Some("a")),
+            ("'{1}'::int[]a", "'{1}'::int[]", Some("a")),
+            ("'{1}'::numeric(5,2)[] \"a b\"", "'{1}'::numeric(5,2)[]", Some("a b")),
+            ("'1'::character varying(3) a", "'1'::character varying(3)", Some("a")),
+            ("'{1}'::int[]", "'{1}'::int[]", None),
+            ("'1'::double precision", "'1'::double precision", None),
+            ("'1'::timestamp(3) with time zone", "'1'::timestamp(3) with time zone", None),
+        ] {
+            assert_eq!(split_alias(item), (expr, alias.map(str::to_string)), "{item}");
+        }
         assert_eq!(split_alias("COUNT(x) total"), ("COUNT(x)", Some("total".to_string())));
     }
 
@@ -4493,96 +4846,4 @@ fn is_one_name(text: &str) -> bool {
                 }
             }
         })
-}
-
-
-/// Whether `term` reads table columns only inside one of `group_exprs` (or
-/// as a plain grouping column): each such expression has one value in a
-/// group, so the term does too. Compared without spaces and case-blind, an
-/// occurrence counting only where no identifier character touches it.
-fn reads_only_group_exprs(term: &str, group_exprs: &[String], schema: &[SchemaField], plain: &[&SchemaField]) -> bool {
-    fn squeeze(text: &str) -> String {
-        let mut out = String::with_capacity(text.len());
-        let mut quote: Option<char> = None;
-        for c in text.chars() {
-            match quote {
-                Some(q) => {
-                    out.push(c);
-                    if c == q {
-                        quote = None;
-                    }
-                }
-                None if c == '\'' || c == '"' => {
-                    quote = Some(c);
-                    out.push(c);
-                }
-                None if c.is_whitespace() => {}
-                None => out.extend(c.to_lowercase()),
-            }
-        }
-        out
-    }
-    let ident = |c: char| c.is_alphanumeric() || c == '_' || c == '.';
-    let mut text = squeeze(term);
-    let mut exprs: Vec<String> = group_exprs.iter().map(|g| squeeze(g)).filter(|g| !g.is_empty()).collect();
-    // Longest first, so `id % 3 * 2` is taken whole before `id % 3`.
-    exprs.sort_by_key(|g| std::cmp::Reverse(g.len()));
-    for g in &exprs {
-        let mut from = 0;
-        while let Some(at) = text[from..].find(g.as_str()).map(|i| i + from) {
-            let end = at + g.len();
-            let before = text[..at].chars().next_back();
-            let after = text[end..].chars().next();
-            let edge_ok = |c: Option<char>, inner: Option<char>| match (c, inner) {
-                (Some(c), Some(i)) => !(ident(c) && ident(i)),
-                _ => true,
-            };
-            if edge_ok(before, g.chars().next()) && edge_ok(after, g.chars().next_back()) {
-                text.replace_range(at..end, "0");
-                from = at + 1;
-            } else {
-                from = at + 1;
-            }
-        }
-    }
-    // What is left reads no column that is not a plain grouping column.
-    let mut quote: Option<char> = None;
-    let mut word = String::new();
-    let mut words: Vec<(String, Option<char>)> = Vec::new();
-    let chars: Vec<char> = text.chars().collect();
-    for (i, &c) in chars.iter().enumerate() {
-        if let Some(q) = quote {
-            if c == q {
-                quote = None;
-            }
-            continue;
-        }
-        if c == '\'' {
-            quote = Some(c);
-            continue;
-        }
-        if ident(c) && c != '.' || (c == '.' && !word.is_empty()) {
-            word.push(c);
-            continue;
-        }
-        if !word.is_empty() {
-            words.push((std::mem::take(&mut word), Some(c)));
-        }
-        let _ = i;
-    }
-    if !word.is_empty() {
-        words.push((word, None));
-    }
-    for (w, next) in words {
-        if next == Some('(') || w.chars().next().is_some_and(|c| c.is_ascii_digit()) {
-            continue;
-        }
-        let bare = w.rsplit('.').next().unwrap_or(&w).trim_matches('"');
-        if schema.iter().any(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(bare))
-            && !plain.iter().any(|f| f.name.eq_ignore_ascii_case(bare))
-        {
-            return false;
-        }
-    }
-    true
 }

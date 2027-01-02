@@ -5,9 +5,6 @@ use rclite::Arc;
 use super::{error::Result, row::{ColumnWritePayload, RowWrite}};
 use byteorder::{LittleEndian, WriteBytesExt};
 
-#[cfg(feature = "enable_long_row")]
-use crate::core::storage_providers::CRC;
-
 use itertools::Itertools;
 use smallvec::SmallVec;
 
@@ -25,24 +22,6 @@ use crate::{
 };
 use branches::unlikely;
 
-#[cfg(feature = "enable_long_row")]
-const TOTAL_LENGTH : usize = 
-    16 + // id (u128)
-    8 + // length (u64)
-    8 + // position (u64)
-    1 + // deleted (bool)
-    4 + // checksum (u32)
-    4 + // cluster (u32)
-    16 + // deleted_at (u128)
-    16 + // created_at (u128)
-    16 + // updated_at (u128)
-    2 + // version (u16)
-    1 + // is_active (bool)
-    8 + // xmin (u64)
-    8   // xmax (u64)
-    ;
-
-#[cfg(not(feature = "enable_long_row"))]
 const TOTAL_LENGTH : usize = 
     8 + // id (u64)
     4 + // length (u32)
@@ -54,30 +33,18 @@ const TOTAL_LENGTH : usize =
     8   // xmax (u64)
     ;
 
-/// Where `xmax` starts in a record: its last eight bytes, in both layouts.
+/// Where `xmax` starts in a record: its last eight bytes.
 const XMAX_OFFSET: usize = TOTAL_LENGTH - 8;
 
 /// Fixed serialized byte length of a `RowPointer` record in the row-pointer file.
-///
-/// This depends on the `enable_long_row` feature flag.
 pub const ROW_POINTER_RECORD_LEN: usize = TOTAL_LENGTH;
 
-#[cfg(feature = "enable_long_row")]
-#[cfg(not(debug_assertions))]
-const CHUNK_SIZE: usize = TOTAL_LENGTH * 3047; // ~320KB chunks
-
-#[cfg(feature = "enable_long_row")]
-#[cfg(debug_assertions)]
-const CHUNK_SIZE: usize = TOTAL_LENGTH * 2; // 92 * 2 bytes chunks for debugging
-
-#[cfg(not(feature = "enable_long_row"))]
 const CHUNK_SIZE: usize = TOTAL_LENGTH * 3047; // ~64KB chunks
 
 /// A slot list with fewer than one candidate per this many records of a span
 /// a provider cannot lend is read a run of candidates at a time
 /// ([`RowPointerIterator::load_next_chunk`]) rather than the span copied.
 const SPARSE_RUN_FACTOR: u64 = 8;
-
 
 /// Iterates over RowPointers from a StorageIO in 64KB chunks
 pub struct RowPointerIterator<S: StorageIO> {
@@ -114,6 +81,8 @@ pub struct RowPointerIterator<S: StorageIO> {
     /// of a few thousand candidates is cut finer so several workers share it;
     /// see `ConcurrentProcessor::spawn_batch_tasks`.
     batch_limit: Option<usize>,
+    /// The rows are wanted in the order they stand in: one worker reads them.
+    in_order: bool,
     /// `--data-checksums-verify`: every row a batch hands out is first read
     /// whole and compared with its checksum (`row_checksums::Verifier`).
     /// `None` when the knob is off or the table keeps no checksums.
@@ -164,6 +133,7 @@ impl<S: StorageIO> RowPointerIterator<S> {
             borrowed_chunk: None,
             candidates: None,
             batch_limit: None,
+            in_order: false,
             verifier: None,
         };
         iterator.verifier = crate::core::row_checksums::verifier_for(&*iterator.io);
@@ -200,6 +170,7 @@ impl<S: StorageIO> RowPointerIterator<S> {
             borrowed_chunk: None,
             candidates: None,
             batch_limit: None,
+            in_order: false,
             verifier,
         })
     }
@@ -258,6 +229,15 @@ impl<S: StorageIO> RowPointerIterator<S> {
     /// Hands out at most `limit` pointers per batch.
     pub fn set_batch_limit(&mut self, limit: usize) {
         self.batch_limit = Some(limit.max(1));
+    }
+
+    /// Asks for the rows in the order they stand in.
+    pub fn set_in_order(&mut self, in_order: bool) {
+        self.in_order = in_order;
+    }
+
+    pub fn in_order(&self) -> bool {
+        self.in_order
     }
 
     /// Whether the candidates are a slot list rather than a mask.
@@ -1099,9 +1079,6 @@ impl RowWriter {
                 let total = w as usize - base as usize;
                 debug_assert!(total <= bound);
                 let payload = total - ROW_LEN_HEADER;
-                #[cfg(feature = "enable_long_row")]
-                let header = (payload as u64).to_le_bytes();
-                #[cfg(not(feature = "enable_long_row"))]
                 let header = {
                     if payload > u32::MAX as usize {
                         return false;
@@ -1121,10 +1098,6 @@ impl RowWriter {
     }
 }
 
-/// The length header of a serialized row (`Row::extend_serialized`).
-#[cfg(feature = "enable_long_row")]
-const ROW_LEN_HEADER: usize = 8;
-#[cfg(not(feature = "enable_long_row"))]
 const ROW_LEN_HEADER: usize = 4;
 
 /// A string column's cell in a row: where its bytes start, as an offset from
@@ -1347,33 +1320,11 @@ fn compress_tail(raw: &[u8], row_write: &RowWrite, codec: &crate::core::compress
 
 #[derive(Debug, Clone)]
 pub struct RowPointer {
-    #[cfg(feature = "enable_long_row")]
-    pub id: u128,
-    #[cfg(feature = "enable_long_row")]
-    pub length: u64,
-
-    #[cfg(not(feature = "enable_long_row"))]
     pub id: u64,
-    #[cfg(not(feature = "enable_long_row"))]
     pub length: u32,
 
     pub position: u64,
     pub deleted: bool,
-
-    #[cfg(feature = "enable_long_row")]
-    pub checksum: u32,
-    #[cfg(feature = "enable_long_row")]
-    pub cluster: u32,
-    #[cfg(feature = "enable_long_row")]
-    pub deleted_at: u128,
-    #[cfg(feature = "enable_long_row")]
-    pub created_at: u128,
-    #[cfg(feature = "enable_long_row")]
-    pub updated_at: u128,
-    #[cfg(feature = "enable_long_row")]
-    pub version: u16,
-    #[cfg(feature = "enable_long_row")]
-    pub is_active: bool,
 
     /// The transaction that created this row version.
     ///
@@ -1392,10 +1343,6 @@ pub struct RowPointer {
 
 #[derive(Debug, Clone)]
 pub struct WritingData {
-    #[cfg(feature = "enable_long_row")]
-    pub total_columns_size: u64,
-
-    #[cfg(not(feature = "enable_long_row"))]
     pub total_columns_size: u32,
 
     pub total_strings_size: u32,
@@ -1452,61 +1399,13 @@ impl RowPointer {
         timestamp
     }
 
-    /// Updates the updated_at
-    #[cfg(feature = "enable_long_row")]
-    pub fn update_timestamp(&mut self) {
-        // Update the created_at and updated_at timestamps
-        let timestamp = Self::get_timestamp();
-        self.updated_at = timestamp as u128;
-    }
-
-    /// The row's identity, narrowed to `u64`.
-    ///
-    /// `id` widens to `u128` under `enable_long_row`, but it is always allocated
-    /// from a `u64` counter, so the narrowing cannot lose anything. Callers use
-    /// this rather than casting so the cast lives in one place and is explained
-    /// once.
+    /// The row's identity.
     #[inline]
-    #[allow(clippy::unnecessary_cast)]
     pub fn row_id(&self) -> u64 {
-        self.id as u64
+        self.id
     }
 
-    /// Carries a row's identity and history across a relocation.
-    ///
-    /// An `UPDATE` that outgrows its extent tombstones the old pointer and
-    /// appends a fresh one. A fresh pointer is born with a new `id`, with
-    /// `created_at` set to now and `version` back at zero — so left alone, a
-    /// relocation reports the row as a *different row* that was created by the
-    /// update which modified it. Both halves of that are wrong: it is the same
-    /// row, and it is not new.
-    ///
-    /// Keeping `id` is what makes a row's identity outlive its address. Two
-    /// things depend on it:
-    ///
-    /// * A concurrent statement that finds its pointer tombstoned can tell
-    ///   whether the row was *deleted* or merely *moved*, by looking for a live
-    ///   pointer carrying the same id. Without that it cannot distinguish the
-    ///   two and has to drop the row — a lost update.
-    /// * Compaction renumbers every slot, so a slot address is not an identity
-    ///   that survives maintenance. The id is.
-    ///
-    /// The cost is that ids no longer ascend with file order, so the counter
-    /// cannot be recovered from the last record. `Table` persists it instead.
-    #[cfg(feature = "enable_long_row")]
-    pub fn inherit_metadata(&mut self, previous: &RowPointer) {
-        // `xmin`/`xmax` are deliberately not inherited: a relocation writes a
-        // new version, and dating it to the original insert would make it
-        // visible to snapshots that predate the update.
-        self.id = previous.id;
-        self.created_at = previous.created_at;
-        self.cluster = previous.cluster;
-        self.version = previous.version.saturating_add(1);
-        self.update_timestamp();
-    }
-
-    /// The short-row layout stores no history, but it does store the id.
-    #[cfg(not(feature = "enable_long_row"))]
+    /// A record stores no history, but it does store the id.
     #[inline]
     pub fn inherit_metadata(&mut self, previous: &RowPointer) {
         self.id = previous.id;
@@ -1521,11 +1420,8 @@ impl RowPointer {
     /// `write_row_with_pointer_record_pos`.
     pub fn new(
         //TODO Replace with AtomicU128 then stabilized
-        #[cfg(feature = "enable_long_row")] last_id: &AtomicU64,
 
-        #[cfg(not(feature = "enable_long_row"))] last_id: &AtomicU64,
-
-        #[cfg(feature = "enable_long_row")] cluster: u32,
+        last_id: &AtomicU64,
 
         row_write: &RowWrite,
 
@@ -1542,39 +1438,11 @@ impl RowPointer {
         // outside any transaction, which is visible to everyone immediately.
         written_by: TxId,
     ) -> Self {
-        #[cfg(feature = "enable_long_row")]
-        let id = match previous {
-            Some(previous) => previous.id,
-            None => last_id.fetch_add(1, std::sync::atomic::Ordering::Acquire) as u128,
-        };
-
-        #[cfg(not(feature = "enable_long_row"))]
         let id = match previous {
             Some(previous) => previous.id,
             None => last_id.fetch_add(1, std::sync::atomic::Ordering::Acquire),
         };
 
-        #[cfg(feature = "enable_long_row")]
-        let (total_bytes, total_string_size) = {
-            let mut total_bytes = row_write
-                .columns_writing_data
-                .iter()
-                .map(|col| col.size as u64)
-                .sum::<u64>();
-
-            let total_string_size = row_write
-                .columns_writing_data
-                .iter()
-                .filter(|col| in_tail(col))
-                .map(|col| col.data.into_slice().len() as u32)
-                .sum::<u32>();
-
-            total_bytes = total_bytes + total_string_size as u64;
-
-            (total_bytes, total_string_size)
-        };
-
-        #[cfg(not(feature = "enable_long_row"))]
         let (total_bytes, total_string_size) = {
             let mut total_bytes = row_write
                 .columns_writing_data
@@ -1597,53 +1465,11 @@ impl RowPointer {
         // Assigned by the caller once the row data has been appended.
         let position = 0u64;
 
-        #[cfg(feature = "enable_long_row")]
-        let timestamp = Self::get_timestamp();
-
-        #[cfg(feature = "enable_long_row")]
-        let checksum: u32 = {
-            let all_data_size = row_write
-                .columns_writing_data
-                .iter()
-                .map(|col| col.data.into_slice().len() as u64)
-                .sum::<u64>();
-
-            let mut block = MEMORY_POOL.acquire(all_data_size as usize);
-            let slice = block.into_slice_mut();
-
-            let mut position: usize = 0;
-
-            for row_write in &row_write.columns_writing_data {
-                let column_slice = row_write.data.into_slice();
-                let size = column_slice.len();
-
-                slice[position..position + size].copy_from_slice(column_slice);
-                position += size;
-            }
-
-            CRC.checksum(slice)
-        };
-
         RowPointer {
             id: id + 1,
             length: total_bytes,
             position,
             deleted: false,
-
-            #[cfg(feature = "enable_long_row")]
-            checksum,
-            #[cfg(feature = "enable_long_row")]
-            cluster,
-            #[cfg(feature = "enable_long_row")]
-            deleted_at: 0,
-            #[cfg(feature = "enable_long_row")]
-            created_at: timestamp,
-            #[cfg(feature = "enable_long_row")]
-            updated_at: 0,
-            #[cfg(feature = "enable_long_row")]
-            version: 0,
-            #[cfg(feature = "enable_long_row")]
-            is_active: true,
 
             xmin: written_by,
             // Nothing has deleted a row that is being created.
@@ -1691,13 +1517,6 @@ impl RowPointer {
     ///
     /// Off with `RDB_STAMP_AHEAD=0`.
     pub fn stamps_ahead(pointer_record_pos: u64) -> bool {
-        #[cfg(feature = "enable_long_row")]
-        {
-            // The long layout's stamp also rewrites `updated_at`.
-            let _ = pointer_record_pos;
-            false
-        }
-        #[cfg(not(feature = "enable_long_row"))]
         {
             static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             const SECTOR: u64 = 512;
@@ -1705,6 +1524,33 @@ impl RowPointer {
             first / SECTOR == (first + 7) / SECTOR
                 && *ON.get_or_init(|| std::env::var("RDB_STAMP_AHEAD").map_or(true, |v| v != "0"))
         }
+    }
+
+    /// Writes a row's stored bytes into a reclaimed extent, for `txn`.
+    ///
+    /// They may reach the file before their log record is durable
+    /// (`StorageIO::write_data_txn_ahead`), as the bytes of an appended row
+    /// do: held back until `txn` commits, they made that commit sync at once,
+    /// and an INSERT or a COPY into a table with room in it waited for the
+    /// disk once a row. What they go over is a dead version's, dead for good
+    /// before the extent was published (`vacuum::outcome_barrier`), which no
+    /// reader asks for. A power cut leaves them named by no pointer, or, if
+    /// the row's transaction committed, by one whose log record holds the row
+    /// whole and is replayed.
+    ///
+    /// Off with `RDB_FILL_AHEAD=0`.
+    pub(crate) async fn fill_extent<S: StorageIO>(io: &S, txn: u64, position: u64, stored: &[u8]) {
+        if Self::fills_ahead() {
+            let _ = io.write_data_txn_ahead(txn, position, stored).await;
+        } else {
+            let _ = io.write_data_txn(txn, position, stored).await;
+        }
+    }
+
+    /// Whether [`Self::fill_extent`] writes before its log record is durable.
+    pub(crate) fn fills_ahead() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var("RDB_FILL_AHEAD").map_or(true, |v| v != "0"))
     }
 
     /// [`Self::save_at_in_txn`] through `StorageIO::write_data_txn_ahead`.
@@ -1793,12 +1639,6 @@ impl RowPointer {
             // whole truth and reclamation may act on it immediately.
             self.deleted = true;
 
-            #[cfg(feature = "enable_long_row")]
-            {
-                self.is_active = false;
-                self.deleted_at = Self::get_timestamp();
-                self.update_timestamp();
-            }
         } else {
             // Versioned: stamp, do not tombstone. A snapshot older than this
             // transaction must still be able to read the row, and reclamation
@@ -1806,8 +1646,6 @@ impl RowPointer {
             // would tell it the row predates versioning and is free to reuse.
             self.xmax = deleted_by;
 
-            #[cfg(feature = "enable_long_row")]
-            self.update_timestamp();
         }
 
         let owns_txn = txn.is_none();
@@ -1849,19 +1687,12 @@ impl RowPointer {
 
     /// Largest row this layout can describe.
     ///
-    /// The short-row layout stores a row's length in a `u32`, so a row past that
+    /// A record stores a row's length in a `u32`, so a row past that
     /// wraps the field rather than failing. Nothing reachable through SQL gets
     /// near it, but `RowWrite` is a public API and the failure mode — a pointer
     /// claiming a length far smaller than the bytes actually written — is
     /// silent corruption rather than an error.
-    #[cfg(not(feature = "enable_long_row"))]
     pub const MAX_ROW_BYTES: u64 = u32::MAX as u64;
-
-    /// The long-row layout stores lengths in a `u64`. The cap here is a sanity
-    /// bound, not a format limit: a single row of this size is a bug in the
-    /// caller, and accepting it would mean a multi-gigabyte allocation.
-    #[cfg(feature = "enable_long_row")]
-    pub const MAX_ROW_BYTES: u64 = 1 << 40;
 
     /// Checks that a `RowWrite` describes a row this layout can actually store.
     ///
@@ -1975,26 +1806,6 @@ impl RowPointer {
     }
 
     fn calculate_total_bytes(row_write: &RowWrite) -> (u64, u32) {
-        #[cfg(feature = "enable_long_row")]
-        {
-            let mut total_bytes = row_write
-                .columns_writing_data
-                .iter()
-                .map(|col| col.size as u64)
-                .sum::<u64>();
-
-            let total_string_size = row_write
-                .columns_writing_data
-                .iter()
-                .filter(|col| in_tail(col))
-                .map(|col| col.data.into_slice().len() as u32)
-                .sum::<u32>();
-
-            total_bytes += total_string_size as u64;
-            (total_bytes, total_string_size)
-        }
-
-        #[cfg(not(feature = "enable_long_row"))]
         {
             let mut total_bytes = row_write
                 .columns_writing_data
@@ -2123,12 +1934,9 @@ impl RowPointer {
         rows_io: Arc<S>,
         pointer_record_pos: u64,
 
-        #[cfg(feature = "enable_long_row")] last_id: &AtomicU64,
-        #[cfg(not(feature = "enable_long_row"))] last_id: &AtomicU64,
+        last_id: &AtomicU64,
 
         table_length: &AtomicU64,
-
-        #[cfg(feature = "enable_long_row")] cluster: u32,
 
         row_write: &RowWrite,
     ) -> Result<RowPointer> {
@@ -2139,8 +1947,6 @@ impl RowPointer {
                 pointer_record_pos,
                 last_id,
                 table_length,
-                #[cfg(feature = "enable_long_row")]
-                cluster,
                 row_write,
                 None,
                 None,
@@ -2160,10 +1966,8 @@ impl RowPointer {
         pointers_io: Arc<S>,
         rows_io: Arc<S>,
         pointer_record_pos: u64,
-        #[cfg(feature = "enable_long_row")] last_id: &AtomicU64,
-        #[cfg(not(feature = "enable_long_row"))] last_id: &AtomicU64,
+        last_id: &AtomicU64,
         table_length: &AtomicU64,
-        #[cfg(feature = "enable_long_row")] cluster: u32,
         row_write: &RowWrite,
         txn: Option<u64>,
         free_space: Option<&FreeSpace>,
@@ -2175,8 +1979,6 @@ impl RowPointer {
             pointer_record_pos,
             last_id,
             table_length,
-            #[cfg(feature = "enable_long_row")]
-            cluster,
             row_write,
             Self::encode_row(row_write, None)?.into_slice(),
             txn,
@@ -2195,10 +1997,8 @@ impl RowPointer {
         pointers_io: Arc<S>,
         rows_io: Arc<S>,
         pointer_record_pos: u64,
-        #[cfg(feature = "enable_long_row")] last_id: &AtomicU64,
-        #[cfg(not(feature = "enable_long_row"))] last_id: &AtomicU64,
+        last_id: &AtomicU64,
         table_length: &AtomicU64,
-        #[cfg(feature = "enable_long_row")] cluster: u32,
         row_write: &RowWrite,
         policy: &crate::core::compression::StoragePolicy,
         txn: Option<u64>,
@@ -2212,8 +2012,6 @@ impl RowPointer {
             pointer_record_pos,
             last_id,
             table_length,
-            #[cfg(feature = "enable_long_row")]
-            cluster,
             row_write,
             block.into_slice(),
             txn,
@@ -2230,12 +2028,9 @@ impl RowPointer {
         rows_io: Arc<S>,
         pointer_record_pos: u64,
 
-        #[cfg(feature = "enable_long_row")] last_id: &AtomicU64,
-        #[cfg(not(feature = "enable_long_row"))] last_id: &AtomicU64,
+        last_id: &AtomicU64,
 
         table_length: &AtomicU64,
-
-        #[cfg(feature = "enable_long_row")] cluster: u32,
 
         row_write: &RowWrite,
 
@@ -2271,8 +2066,6 @@ impl RowPointer {
                 pointer_record_pos,
                 last_id,
                 table_length,
-                #[cfg(feature = "enable_long_row")]
-                cluster,
                 row_write,
                 stored,
                 Some(txn),
@@ -2341,8 +2134,6 @@ impl RowPointer {
                     rows_io,
                     last_id,
                     table_length,
-                    #[cfg(feature = "enable_long_row")]
-                    cluster,
                     row_write,
                     stored,
                     // Same transaction: tombstoning the old pointer and appending
@@ -2392,20 +2183,6 @@ impl RowPointer {
         )
         .await;
 
-        #[cfg(feature = "enable_long_row")]
-        {
-            // Recompute checksum and bump updated_at.
-            self.checksum = CRC.checksum(slice);
-            self.update_timestamp();
-            self.version = self.version.saturating_add(1);
-        }
-
-        #[cfg(feature = "enable_long_row")]
-        {
-            self.length = new_total_bytes_u64;
-        }
-
-        #[cfg(not(feature = "enable_long_row"))]
         {
             self.length = u32::try_from(new_total_bytes_u64).map_err(|_| {
                 super::error::RowError::Other(format!(
@@ -2435,30 +2212,13 @@ impl RowPointer {
         cursor.set_position(0);
 
         // Write all fields in order
-        #[cfg(feature = "enable_long_row")]
-        cursor.write_u128::<LittleEndian>(self.id).unwrap();
-        #[cfg(feature = "enable_long_row")]
-        cursor.write_u64::<LittleEndian>(self.length).unwrap();
 
-        #[cfg(not(feature = "enable_long_row"))]
         cursor.write_u64::<LittleEndian>(self.id).unwrap();
 
-        #[cfg(not(feature = "enable_long_row"))]
         cursor.write_u32::<LittleEndian>(self.length).unwrap();
 
         cursor.write_u64::<LittleEndian>(self.position).unwrap();
         cursor.write_u8(self.deleted as u8).unwrap();
-
-        #[cfg(feature = "enable_long_row")]
-        {
-            cursor.write_u32::<LittleEndian>(self.checksum).unwrap();
-            cursor.write_u32::<LittleEndian>(self.cluster).unwrap();
-            cursor.write_u128::<LittleEndian>(self.deleted_at).unwrap();
-            cursor.write_u128::<LittleEndian>(self.created_at).unwrap();
-            cursor.write_u128::<LittleEndian>(self.updated_at).unwrap();
-            cursor.write_u16::<LittleEndian>(self.version).unwrap();
-            cursor.write_u8(self.is_active as u8).unwrap();
-        }
 
         cursor.write_u64::<LittleEndian>(self.xmin).unwrap();
         cursor.write_u64::<LittleEndian>(self.xmax).unwrap();
@@ -2469,58 +2229,20 @@ impl RowPointer {
     /// Deserializes a slice of u8 into a RowPointer
     pub fn from_slice(buffer: &[u8; TOTAL_LENGTH]) -> Self {
         // ID field
-        #[cfg(feature = "enable_long_row")]
-        let id = unsafe { u128::from_le_bytes(*buffer.as_ptr().cast::<[u8; 16]>()) };
 
-        #[cfg(not(feature = "enable_long_row"))]
         let id = unsafe { u64::from_le_bytes(*buffer.as_ptr().cast::<[u8; 8]>()) };
 
         // Length field
-        #[cfg(feature = "enable_long_row")]
-        let length = unsafe { u64::from_le_bytes(*buffer.as_ptr().add(16).cast::<[u8; 8]>()) };
 
-        #[cfg(not(feature = "enable_long_row"))]
         let length = unsafe { u32::from_le_bytes(*buffer.as_ptr().add(8).cast::<[u8; 4]>()) };
 
         // Position field (u64 in both cases)
-        #[cfg(feature = "enable_long_row")]
-        let position = unsafe { u64::from_le_bytes(*buffer.as_ptr().add(24).cast::<[u8; 8]>()) };
 
-        #[cfg(not(feature = "enable_long_row"))]
         let position = unsafe { u64::from_le_bytes(*buffer.as_ptr().add(12).cast::<[u8; 8]>()) };
 
         // Deleted field (bool - 1 byte)
-        #[cfg(feature = "enable_long_row")]
-        let deleted = unsafe { u8::from_le_bytes(*buffer.as_ptr().add(32).cast::<[u8; 1]>()) } != 0;
 
-        #[cfg(not(feature = "enable_long_row"))]
         let deleted = unsafe { u8::from_le_bytes(*buffer.as_ptr().add(20).cast::<[u8; 1]>()) } != 0;
-
-        // The following fields only exist in the long row format
-        #[cfg(feature = "enable_long_row")]
-        let checksum = unsafe { u32::from_le_bytes(*buffer.as_ptr().add(33).cast::<[u8; 4]>()) };
-
-        #[cfg(feature = "enable_long_row")]
-        let cluster = unsafe { u32::from_le_bytes(*buffer.as_ptr().add(37).cast::<[u8; 4]>()) };
-
-        #[cfg(feature = "enable_long_row")]
-        let deleted_at =
-            unsafe { u128::from_le_bytes(*buffer.as_ptr().add(41).cast::<[u8; 16]>()) };
-
-        #[cfg(feature = "enable_long_row")]
-        let created_at =
-            unsafe { u128::from_le_bytes(*buffer.as_ptr().add(57).cast::<[u8; 16]>()) };
-
-        #[cfg(feature = "enable_long_row")]
-        let updated_at =
-            unsafe { u128::from_le_bytes(*buffer.as_ptr().add(73).cast::<[u8; 16]>()) };
-
-        #[cfg(feature = "enable_long_row")]
-        let version = unsafe { u16::from_le_bytes(*buffer.as_ptr().add(89).cast::<[u8; 2]>()) };
-
-        #[cfg(feature = "enable_long_row")]
-        let is_active =
-            unsafe { u8::from_le_bytes(*buffer.as_ptr().add(91).cast::<[u8; 1]>()) } != 0;
 
         // The stamps sit at the end of the record, so their offsets follow from
         // the record length rather than being another constant to keep in step.
@@ -2534,20 +2256,6 @@ impl RowPointer {
             length,
             position,
             deleted,
-            #[cfg(feature = "enable_long_row")]
-            checksum,
-            #[cfg(feature = "enable_long_row")]
-            cluster,
-            #[cfg(feature = "enable_long_row")]
-            deleted_at,
-            #[cfg(feature = "enable_long_row")]
-            created_at,
-            #[cfg(feature = "enable_long_row")]
-            updated_at,
-            #[cfg(feature = "enable_long_row")]
-            version,
-            #[cfg(feature = "enable_long_row")]
-            is_active,
             writing_data: WritingData {
                 total_columns_size: 0, // Placeholder, will be set later
                 total_strings_size: 0, // Placeholder, will be set later
@@ -2560,58 +2268,20 @@ impl RowPointer {
     /// Deserializes a slice of u8 into a RowPointer
     pub fn from_slice_unknown(buffer: &[u8]) -> Self {
         // ID field
-        #[cfg(feature = "enable_long_row")]
-        let id = unsafe { u128::from_le_bytes(*buffer.as_ptr().cast::<[u8; 16]>()) };
 
-        #[cfg(not(feature = "enable_long_row"))]
         let id = unsafe { u64::from_le_bytes(*buffer.as_ptr().cast::<[u8; 8]>()) };
 
         // Length field
-        #[cfg(feature = "enable_long_row")]
-        let length = unsafe { u64::from_le_bytes(*buffer.as_ptr().add(16).cast::<[u8; 8]>()) };
 
-        #[cfg(not(feature = "enable_long_row"))]
         let length = unsafe { u32::from_le_bytes(*buffer.as_ptr().add(8).cast::<[u8; 4]>()) };
 
         // Position field (u64 in both cases)
-        #[cfg(feature = "enable_long_row")]
-        let position = unsafe { u64::from_le_bytes(*buffer.as_ptr().add(24).cast::<[u8; 8]>()) };
 
-        #[cfg(not(feature = "enable_long_row"))]
         let position = unsafe { u64::from_le_bytes(*buffer.as_ptr().add(12).cast::<[u8; 8]>()) };
 
         // Deleted field (bool - 1 byte)
-        #[cfg(feature = "enable_long_row")]
-        let deleted = unsafe { u8::from_le_bytes(*buffer.as_ptr().add(32).cast::<[u8; 1]>()) } != 0;
 
-        #[cfg(not(feature = "enable_long_row"))]
         let deleted = unsafe { u8::from_le_bytes(*buffer.as_ptr().add(20).cast::<[u8; 1]>()) } != 0;
-
-        // The following fields only exist in the long row format
-        #[cfg(feature = "enable_long_row")]
-        let checksum = unsafe { u32::from_le_bytes(*buffer.as_ptr().add(33).cast::<[u8; 4]>()) };
-
-        #[cfg(feature = "enable_long_row")]
-        let cluster = unsafe { u32::from_le_bytes(*buffer.as_ptr().add(37).cast::<[u8; 4]>()) };
-
-        #[cfg(feature = "enable_long_row")]
-        let deleted_at =
-            unsafe { u128::from_le_bytes(*buffer.as_ptr().add(41).cast::<[u8; 16]>()) };
-
-        #[cfg(feature = "enable_long_row")]
-        let created_at =
-            unsafe { u128::from_le_bytes(*buffer.as_ptr().add(57).cast::<[u8; 16]>()) };
-
-        #[cfg(feature = "enable_long_row")]
-        let updated_at =
-            unsafe { u128::from_le_bytes(*buffer.as_ptr().add(73).cast::<[u8; 16]>()) };
-
-        #[cfg(feature = "enable_long_row")]
-        let version = unsafe { u16::from_le_bytes(*buffer.as_ptr().add(89).cast::<[u8; 2]>()) };
-
-        #[cfg(feature = "enable_long_row")]
-        let is_active =
-            unsafe { u8::from_le_bytes(*buffer.as_ptr().add(91).cast::<[u8; 1]>()) } != 0;
 
         // The stamps sit at the end of the record, so their offsets follow from
         // the record length rather than being another constant to keep in step.
@@ -2625,20 +2295,6 @@ impl RowPointer {
             length,
             position,
             deleted,
-            #[cfg(feature = "enable_long_row")]
-            checksum,
-            #[cfg(feature = "enable_long_row")]
-            cluster,
-            #[cfg(feature = "enable_long_row")]
-            deleted_at,
-            #[cfg(feature = "enable_long_row")]
-            created_at,
-            #[cfg(feature = "enable_long_row")]
-            updated_at,
-            #[cfg(feature = "enable_long_row")]
-            version,
-            #[cfg(feature = "enable_long_row")]
-            is_active,
             writing_data: WritingData {
                 total_columns_size: 0, // Placeholder, will be set later
                 total_strings_size: 0, // Placeholder, will be set later
@@ -3199,13 +2855,9 @@ impl RowPointer {
         pointers_io: Arc<S>,
         rows_io: Arc<S>,
 
-        #[cfg(feature = "enable_long_row")] last_id: &AtomicU64,
-
-        #[cfg(not(feature = "enable_long_row"))] last_id: &AtomicU64,
+        last_id: &AtomicU64,
 
         table_length: &AtomicU64,
-
-        #[cfg(feature = "enable_long_row")] cluster: u32,
 
         row_write: &RowWrite,
     ) -> Result<RowPointer> {
@@ -3214,8 +2866,6 @@ impl RowPointer {
             rows_io,
             last_id,
             table_length,
-            #[cfg(feature = "enable_long_row")]
-            cluster,
             row_write,
             None,
             None,
@@ -3235,10 +2885,8 @@ impl RowPointer {
     pub async fn write_row_with_pointer_record_pos<S: StorageIO>(
         pointers_io: Arc<S>,
         rows_io: Arc<S>,
-        #[cfg(feature = "enable_long_row")] last_id: &AtomicU64,
-        #[cfg(not(feature = "enable_long_row"))] last_id: &AtomicU64,
+        last_id: &AtomicU64,
         table_length: &AtomicU64,
-        #[cfg(feature = "enable_long_row")] cluster: u32,
         row_write: &RowWrite,
         txn: Option<u64>,
         free_space: Option<&FreeSpace>,
@@ -3250,8 +2898,6 @@ impl RowPointer {
             rows_io,
             last_id,
             table_length,
-            #[cfg(feature = "enable_long_row")]
-            cluster,
             row_write,
             Self::encode_row(row_write, None)?.into_slice(),
             txn,
@@ -3269,10 +2915,8 @@ impl RowPointer {
     pub async fn write_row_with_pointer_record_pos_compressed<S: StorageIO>(
         pointers_io: Arc<S>,
         rows_io: Arc<S>,
-        #[cfg(feature = "enable_long_row")] last_id: &AtomicU64,
-        #[cfg(not(feature = "enable_long_row"))] last_id: &AtomicU64,
+        last_id: &AtomicU64,
         table_length: &AtomicU64,
-        #[cfg(feature = "enable_long_row")] cluster: u32,
         row_write: &RowWrite,
         policy: &crate::core::compression::StoragePolicy,
         txn: Option<u64>,
@@ -3286,8 +2930,6 @@ impl RowPointer {
             rows_io,
             last_id,
             table_length,
-            #[cfg(feature = "enable_long_row")]
-            cluster,
             row_write,
             block.into_slice(),
             txn,
@@ -3304,13 +2946,9 @@ impl RowPointer {
         pointers_io: Arc<S>,
         rows_io: Arc<S>,
 
-        #[cfg(feature = "enable_long_row")] last_id: &AtomicU64,
-
-        #[cfg(not(feature = "enable_long_row"))] last_id: &AtomicU64,
+        last_id: &AtomicU64,
 
         table_length: &AtomicU64,
-
-        #[cfg(feature = "enable_long_row")] cluster: u32,
 
         row_write: &RowWrite,
 
@@ -3344,8 +2982,6 @@ impl RowPointer {
 
         let mut row_pointer = RowPointer::new(
             last_id,
-            #[cfg(feature = "enable_long_row")]
-            cluster,
             row_write,
             previous,
             written_by,
@@ -3362,11 +2998,6 @@ impl RowPointer {
         // The row's length is the bytes stored, which compression makes
         // shorter than `new` computed from the values.
         let total_bytes = stored.len();
-        #[cfg(feature = "enable_long_row")]
-        {
-            row_pointer.length = total_bytes as u64;
-        }
-        #[cfg(not(feature = "enable_long_row"))]
         {
             row_pointer.length = u32::try_from(total_bytes).map_err(|_| {
                 super::error::RowError::InvalidLength(format!("row of {total_bytes} bytes overflows the u32 length field"))
@@ -3435,7 +3066,7 @@ impl RowPointer {
         };
         let io_position = match reclaimed {
             Some(position) => {
-                let _ = rows_io.write_data_txn(txn, position, slice).await;
+                Self::fill_extent(&*rows_io, txn, position, slice).await;
                 position
             }
             None => {
@@ -3447,6 +3078,19 @@ impl RowPointer {
             }
         };
         row_pointer.position = io_position;
+
+        // The log would not take the row's bytes: no pointer names them. The
+        // statement fails here, and its commit would.
+        if let Some(e) = rows_io.refused_in_txn(txn) {
+            drop(appending);
+            if let (Some(free_space), Some(position)) = (free_space, reclaimed) {
+                free_space.release_failed_loan(position);
+            }
+            if owns_txn {
+                rows_io.abort_txn(txn).await;
+            }
+            return Err(super::error::RowError::Io(e));
+        }
 
         // Keep the table's length as a high-water mark of the rows file. It is
         // only bookkeeping now that positions come from the append.
@@ -3577,7 +3221,7 @@ pub(crate) mod write_park {
         park
     }
 
-    pub(super) async fn reached(free_space: &FreeSpace) {
+    pub(crate) async fn reached(free_space: &FreeSpace) {
         let park = {
             let mut armed = PARK.lock();
             match armed.as_ref() {
@@ -3881,30 +3525,6 @@ mod tests {
 
     // Helper function to create a row pointer and return its serialized form
     fn create_test_row_pointer(id: u64, position: u64, length: u32, deleted: bool) -> RowPointer {
-        #[cfg(feature = "enable_long_row")]
-        {
-            RowPointer {
-                id: id as u128,
-                length: length as u64,
-                position,
-                deleted,
-                xmin: crate::core::mvcc::transaction::FROZEN_TX,
-                xmax: crate::core::mvcc::transaction::NO_TX,
-                checksum: 0,
-                cluster: 0,
-                deleted_at: 0,
-                created_at: 0,
-                updated_at: 0,
-                version: 0,
-                is_active: true,
-                writing_data: WritingData {
-                    total_columns_size: 0,
-                    total_strings_size: 0,
-                },
-            }
-        }
-
-        #[cfg(not(feature = "enable_long_row"))]
         {
             RowPointer {
                 id,
@@ -4041,9 +3661,6 @@ mod tests {
         let mock_io_pointers = Arc::new(MockStorageProvider::new().await);
         let mock_io_rows = Arc::new(MockStorageProvider::new().await);
 
-        #[cfg(feature = "enable_long_row")]
-        let cluster = 0;
-
         let last_id = AtomicU64::new(0);
         let table_length = AtomicU64::new(0);
 
@@ -4053,8 +3670,6 @@ mod tests {
             mock_io_rows.clone(),
             &last_id,
             &table_length,
-            #[cfg(feature = "enable_long_row")]
-            cluster,
             &create_row_write(0),
         )
         .await
@@ -4090,8 +3705,6 @@ mod tests {
                 pos,
                 &last_id,
                 &table_length,
-                #[cfg(feature = "enable_long_row")]
-                cluster,
                 &smaller,
             )
             .await
@@ -4105,9 +3718,6 @@ mod tests {
     async fn test_row_pointer_update_appends_when_bigger() {
         let mock_io_pointers = Arc::new(MockStorageProvider::new().await);
         let mock_io_rows = Arc::new(MockStorageProvider::new().await);
-
-        #[cfg(feature = "enable_long_row")]
-        let cluster = 0;
 
         let last_id = AtomicU64::new(0);
         let table_length = AtomicU64::new(0);
@@ -4128,8 +3738,6 @@ mod tests {
             mock_io_rows.clone(),
             &last_id,
             &table_length,
-            #[cfg(feature = "enable_long_row")]
-            cluster,
             &small,
         )
         .await
@@ -4160,8 +3768,6 @@ mod tests {
                 pos,
                 &last_id,
                 &table_length,
-                #[cfg(feature = "enable_long_row")]
-                cluster,
                 &big,
             )
             .await
@@ -4281,9 +3887,6 @@ mod tests {
         let mock_io_pointers = Arc::new(MockStorageProvider::new().await);
         let mock_io_rows = Arc::new(MockStorageProvider::new().await);
 
-        #[cfg(feature = "enable_long_row")]
-        let cluster = 0;
-
         let last_id = AtomicU64::new(0);
         let table_length = AtomicU64::new(0);
 
@@ -4321,8 +3924,6 @@ mod tests {
             mock_io_rows.clone(),
             &last_id,
             &table_length,
-            #[cfg(feature = "enable_long_row")]
-            cluster,
             &row_write,
         )
         .await;
@@ -4334,9 +3935,6 @@ mod tests {
     async fn test_save_and_read_row_pointers() {
         let mock_io_pointers = Arc::new(MockStorageProvider::new().await);
         let mock_io_rows = Arc::new(MockStorageProvider::new().await);
-
-        #[cfg(feature = "enable_long_row")]
-        let cluster = 0;
 
         let last_id = AtomicU64::new(0);
         let table_length = AtomicU64::new(0);
@@ -4374,8 +3972,6 @@ mod tests {
             mock_io_rows.clone(),
             &last_id,
             &table_length,
-            #[cfg(feature = "enable_long_row")]
-            cluster,
             &row_write,
         )
         .await;
@@ -4385,8 +3981,6 @@ mod tests {
             mock_io_rows.clone(),
             &last_id,
             &table_length,
-            #[cfg(feature = "enable_long_row")]
-            cluster,
             &row_write,
         )
         .await;
@@ -4441,9 +4035,6 @@ mod tests {
         let mock_io_pointers = Arc::new(MockStorageProvider::new().await);
         let mock_io_rows = Arc::new(MockStorageProvider::new().await);
 
-        #[cfg(feature = "enable_long_row")]
-        let cluster = 0;
-
         let last_id = AtomicU64::new(0);
         let table_length = AtomicU64::new(0);
 
@@ -4452,8 +4043,6 @@ mod tests {
             mock_io_rows.clone(),
             &last_id,
             &table_length,
-            #[cfg(feature = "enable_long_row")]
-            cluster,
             &create_row_write(0),
         )
         .await;
@@ -4463,8 +4052,6 @@ mod tests {
             mock_io_rows.clone(),
             &last_id,
             &table_length,
-            #[cfg(feature = "enable_long_row")]
-            cluster,
             &create_row_write(1),
         )
         .await;
@@ -4583,9 +4170,7 @@ mod over_reported_length {
         let mut bytes = Vec::with_capacity(n * TOTAL_LENGTH);
         for id in 0..n {
             let mut p = RowPointer::from_slice(&[0u8; TOTAL_LENGTH]);
-            // `.into()` rather than a cast: `id` is `u128` under
-            // `enable_long_row` and `u64` otherwise, and `From` holds both ways.
-            p.id = (id as u64 + 1).into();
+            p.id = id as u64 + 1;
             p.position = (id * 16) as u64;
             p.length = 16;
             p.xmin = FROZEN_TX;
@@ -4925,8 +4510,7 @@ mod sparse_candidate_walk {
     }
 
     fn slot_of(p: &RowPointer) -> u64 {
-        // `id` is `u128` under `enable_long_row`; ids here are small.
-        p.id as u64 - 1
+        p.id - 1
     }
 
     /// One random table, candidate set and script of iterator calls.
@@ -5171,7 +4755,7 @@ mod sparse_candidates_on_a_copying_provider {
     }
 }
 
-#[cfg(all(test, not(feature = "enable_long_row")))]
+#[cfg(test)]
 mod stamp_ahead_tests {
     use super::*;
 

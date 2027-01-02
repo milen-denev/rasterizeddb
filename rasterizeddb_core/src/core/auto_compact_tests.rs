@@ -224,7 +224,7 @@ async fn an_update_heavy_table_is_compacted_and_keeps_its_rows() {
 
     let mut last = HashMap::new();
     // The policy below the defaults, as a small table needs.
-    assert_eq!(tick_with(&database, &mut last, small_policy()).await, 1, "the due table was compacted");
+    assert_eq!(passes(&database, &mut last, small_policy(), 1).await, 1, "the due table was compacted");
     let after = measure(&database, "hb").await.expect("measured");
     assert!(after.slots < 100, "{after:?}");
     // Within the cooldown, not again.
@@ -233,6 +233,21 @@ async fn an_update_heavy_table_is_compacted_and_keeps_its_rows() {
     assert_eq!(r.first(), Some(&2));
     let rows = crate::core::row::row::vec_into_rows(&r[1..]).expect("rows");
     assert_eq!(rows.len(), 3);
+}
+
+/// Passes until `want` compactions ran: another test's snapshot may hold the
+/// compaction gate, which every test of the process shares, and a pass skips
+/// what is due then.
+async fn passes(database: &rclite::Arc<Database>, last: &mut Last, policy: Policy, want: usize) -> usize {
+    let mut ran = 0;
+    for _ in 0..40 {
+        ran += tick_with(database, last, policy).await as usize;
+        if ran >= want {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    ran
 }
 
 /// The policy the tests compact small tables under.
@@ -279,7 +294,7 @@ async fn a_quick_compaction_may_run_again_the_next_pass() {
     let shared = Policy { time_share_pct: 100, ..small_policy() };
     let mut last = HashMap::new();
     churn(0).await;
-    assert_eq!(tick_with(&database, &mut last, shared).await, 1);
+    assert_eq!(passes(&database, &mut last, shared, 1).await, 1);
     churn(1_000).await;
     // At 100% a run of a few milliseconds waits as long: due again within
     // moments. Polled, as a loaded machine may stretch the run or the wait
@@ -329,6 +344,41 @@ async fn a_busy_table_is_skipped() {
     database.abort_transaction(tx);
     assert!(matches!(outcome, Outcome::Busy), "a held table is reported busy");
     assert!(waited < Duration::from_secs(2), "it did not queue behind the holder: {waited:?}");
+}
+
+/// While a snapshot reads the files, a due table is left for the next pass,
+/// at once, and so is a due partition.
+///
+/// Mutation: `vacuum_full_lock`, or `Table::compact` inside a statement,
+/// waits for the permit whoever asks (it hangs until the copy is done).
+#[cfg(feature = "s3_backup")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pass_does_not_wait_for_a_copy_of_the_files() {
+    let dir = tempfile::tempdir().expect("dir");
+    let database = rclite::Arc::new(Database::new(dir.path().to_str().expect("utf-8")).await);
+    run(&database, "CREATE TABLE cp (id INT PRIMARY KEY)").await;
+    run(&database, "CREATE TABLE cpp (id INT PRIMARY KEY) PARTITION BY HASH (id) PARTITIONS 2").await;
+    run(&database, "INSERT INTO cpp (id) VALUES (1), (2), (3), (4)").await;
+    let pid = partitioned(&database, "cpp").open_partitions_now()[0].0;
+    let copying = crate::core::backup::hold_compaction_gate().await;
+    let outcomes = tokio::time::timeout(Duration::from_secs(20), async {
+        (compact(&database, "cp").await, compact_part(&database, "cpp", pid).await)
+    })
+    .await;
+    // Nor does one asked for inside a statement, which may hold the lock.
+    let t = database.table_for_tests("cp").expect("the table").clone();
+    let owned = crate::core::mvcc::owner::statement(
+        &database.transactions,
+        &database.row_locks,
+        crate::core::mvcc::owner::OwnerKind::Statement,
+        t.compact(),
+    );
+    let inside = tokio::time::timeout(Duration::from_secs(20), owned).await;
+    drop(copying);
+    let refused = inside.expect("a statement's compaction waited for a copy").expect_err("it ran beside a copy");
+    assert!(refused.to_string().contains(crate::core::vacuum::FILES_BEING_COPIED), "{refused}");
+    let (table, part) = outcomes.expect("an automatic compaction waited for a copy");
+    assert!(matches!(table, Outcome::Busy) && matches!(part, Outcome::Busy));
 }
 
 async fn run(database: &rclite::Arc<Database>, sql: &str) -> Vec<u8> {
@@ -394,7 +444,7 @@ async fn update_heavy_partitions(dir: &std::path::Path, place: Option<&std::path
         assert!(bytes > 2 * STORE_BOUND, "the store holds only {bytes} bytes before the compaction");
     }
     let mut last = HashMap::new();
-    assert_eq!(tick_with(&database, &mut last, small_policy()).await, 2, "each due partition was compacted");
+    assert_eq!(passes(&database, &mut last, small_policy(), 2).await, 2, "each due partition was compacted");
     let after = measure_partitions(&database, "ph").await;
     assert_eq!(after.len(), 2, "{after:?}");
     for (pid, m) in &after {
@@ -496,7 +546,15 @@ async fn a_busy_partitioned_table_is_skipped() {
     // Free again, each partition compacts, and the aborted update left no row
     // changed.
     for (pid, _) in &parts {
-        assert!(matches!(compact_part(&database, "pb", *pid).await, Outcome::Done));
+        let mut outcome = compact_part(&database, "pb", *pid).await;
+        for _ in 0..40 {
+            if !matches!(outcome, Outcome::Busy) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            outcome = compact_part(&database, "pb", *pid).await;
+        }
+        assert!(matches!(outcome, Outcome::Done));
     }
     let r = run(&database, "SELECT id FROM pb WHERE n = 0").await;
     assert_eq!(crate::core::row::row::vec_into_rows(&r[1..]).expect("rows").len(), 4);

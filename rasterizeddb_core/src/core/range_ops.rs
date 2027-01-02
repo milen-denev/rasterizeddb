@@ -105,11 +105,12 @@ fn make(db_type: &DbType, lo: &Bound, hi: &Bound) -> Option<Vec<u8>> {
     let mut lo_inc = lo.inclusive && lo_value.is_some();
     let mut hi_inc = hi.inclusive && hi_value.is_some();
     if crate::core::pg_types::range_is_discrete(db_type) {
-        if !lo_inc && let Some(v) = &lo_value {
+        let infinite = |v: &[u8]| crate::core::pg_types::infinite_day(&element, v);
+        if !lo_inc && let Some(v) = &lo_value && !infinite(v) {
             lo_value = Some(crate::core::pg_types::step_element(&element, v, 1)?);
             lo_inc = true;
         }
-        if hi_inc && let Some(v) = &hi_value {
+        if hi_inc && let Some(v) = &hi_value && !infinite(v) {
             hi_value = Some(crate::core::pg_types::step_element(&element, v, 1)?);
             hi_inc = false;
         }
@@ -202,6 +203,39 @@ pub fn set_operation(op: &str, db_type: &DbType, a: &[u8], b: &[u8]) -> Result<V
     }
 }
 
+/// `a && b` of two ranges of one type; `None` for bytes that are no range.
+pub fn overlap(db_type: &DbType, a: &[u8], b: &[u8]) -> Option<bool> {
+    Some(overlaps(&read(db_type, a)?, &read(db_type, b)?))
+}
+
+/// Two of `ranges` that overlap, by their places; `Err` for bytes that are no
+/// range. Read in the order of their lower bounds: one that begins before the
+/// furthest end so far overlaps the range that has it.
+pub fn first_overlap(db_type: &DbType, ranges: &[&[u8]]) -> Result<Option<(usize, usize)>, String> {
+    let bad = || format!("malformed range value of type {}", crate::core::value_codec::pg_input_type_name(db_type));
+    let mut read_all = Vec::with_capacity(ranges.len());
+    for (at, bytes) in ranges.iter().enumerate() {
+        let range = read(db_type, bytes).ok_or_else(bad)?;
+        if !range.empty {
+            read_all.push((at, range));
+        }
+    }
+    read_all.sort_by(|(_, a), (_, b)| cmp(&a.lo, &b.lo));
+    let mut furthest: Option<&(usize, Range)> = None;
+    for next in &read_all {
+        if let Some(reaching) = furthest {
+            if overlaps(&reaching.1, &next.1) {
+                return Ok(Some((next.0, reaching.0)));
+            }
+            if cmp(&reaching.1.hi, &next.1.hi) == Ordering::Greater {
+                continue;
+            }
+        }
+        furthest = Some(next);
+    }
+    Ok(None)
+}
+
 /// A positional test over two ranges of one type: `<<`, `>>`, `&<`, `&>`,
 /// `-|-`. An empty range is in no position (`false`).
 pub fn position(op: &str, db_type: &DbType, a: &[u8], b: &[u8]) -> Option<bool> {
@@ -236,7 +270,7 @@ pub fn bound_test(func: &str, db_type: &DbType, bytes: &[u8]) -> Option<bool> {
 /// `lower(r)` / `upper(r)`: the bound's text as the element type prints
 /// it, `None` for an empty range or an infinite bound (SQL NULL).
 pub fn bound_text(db_type: &DbType, bytes: &[u8], upper: bool) -> Option<String> {
-    let element = range_element(db_type)?;
+    let element = crate::core::pg_types::range_text_element(db_type)?;
     let r = read(db_type, bytes)?;
     if r.empty {
         return None;
@@ -250,6 +284,7 @@ pub fn bound_text(db_type: &DbType, bytes: &[u8], upper: bool) -> Option<String>
 /// texts (`None` an infinite bound), `bounds` `[]`, `[)`, `(]` or `()`.
 pub fn construct(db_type: &DbType, lo: Option<&str>, hi: Option<&str>, bounds: &str) -> Result<Vec<u8>, String> {
     let element = range_element(db_type).ok_or("not a range type")?;
+    let as_text = crate::core::pg_types::range_text_element(db_type).ok_or("not a range type")?;
     let (lo_inc, hi_inc) = match bounds {
         "[]" => (true, true),
         "[)" => (true, false),
@@ -262,7 +297,7 @@ pub fn construct(db_type: &DbType, lo: Option<&str>, hi: Option<&str>, bounds: &
         let value = match text {
             None => None,
             Some(t) => {
-                let bytes = crate::core::pg_types::encode_range_element(&element, t).ok_or_else(|| {
+                let bytes = crate::core::pg_types::encode_range_element(&as_text, t).ok_or_else(|| {
                     format!("invalid input syntax for type {}: {}", name, crate::core::value_codec::double_quoted(t))
                 })?;
                 let key = range_element_key(&element, &bytes).ok_or("malformed range bound")?;
@@ -284,7 +319,9 @@ pub fn construct(db_type: &DbType, lo: Option<&str>, hi: Option<&str>, bounds: &
 /// Whether a range literal's bounds cross (`[5,1)`), which PostgreSQL
 /// refuses where the engine's reader would store an empty range.
 pub fn literal_bounds_cross(db_type: &DbType, text: &str) -> bool {
-    let Some(element) = range_element(db_type) else { return false };
+    let (Some(element), Some(as_text)) = (range_element(db_type), crate::core::pg_types::range_text_element(db_type)) else {
+        return false;
+    };
     let text = text.trim();
     if text.len() < 2 || !matches!(text.as_bytes()[0], b'[' | b'(') {
         return false;
@@ -295,7 +332,7 @@ pub fn literal_bounds_cross(db_type: &DbType, text: &str) -> bool {
     let key = |t: &str| {
         let t = t.trim();
         (!t.is_empty())
-            .then(|| crate::core::pg_types::encode_range_element(&element, t))
+            .then(|| crate::core::pg_types::encode_range_element(&as_text, t))
             .flatten()
             .and_then(|b| range_element_key(&element, &b))
     };
@@ -332,6 +369,17 @@ mod tests {
         assert_eq!(set("-", &i, "(,5)", "[3,)").as_deref(), Ok("(,3)"));
         let n = DbType::NUMRANGE;
         assert_eq!(set("*", &n, "[1.5,2.5)", "[2,3]").as_deref(), Ok("[2,2.5)"));
+        assert_eq!(overlap(&i, &r(&i, "[1,5)"), &r(&i, "[4,9)")), Some(true));
+        assert_eq!(overlap(&i, &r(&i, "[1,5)"), &r(&i, "[5,9)")), Some(false));
+        assert_eq!(overlap(&i, &r(&i, "empty"), &r(&i, "(,)")), Some(false));
+        let first = |of: &[&str]| {
+            let all: Vec<Vec<u8>> = of.iter().map(|text| r(&i, text)).collect();
+            first_overlap(&i, &all.iter().map(Vec::as_slice).collect::<Vec<_>>()).unwrap()
+        };
+        assert_eq!(first(&["[5,9)", "empty", "[1,5)", "[9,)", "empty"]), None);
+        // The long one is not the neighbour of the one it overlaps.
+        assert_eq!(first(&["[7,8)", "[1,9)", "[20,30)"]), Some((0, 1)));
+        assert_eq!(first(&["(,)", "[7,8)"]), Some((1, 0)));
         // A continuous range keeps the bound a difference leaves open.
         assert_eq!(set("-", &n, "[1,3]", "[2,3]").as_deref(), Ok("[1,2)"));
         assert_eq!(set("-", &n, "[1,3]", "(2,4]").as_deref(), Ok("[1,2]"));

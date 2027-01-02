@@ -33,6 +33,7 @@ async fn add_default(old: Arc<Table<DbStorageProvider>>) -> Result<(), String> {
     let entry = ColumnDefault {
         column: "n".to_string(),
         expression: "7".to_string(),
+        written: None,
         is_deleted: false,
         identity: None,
     };

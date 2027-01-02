@@ -50,6 +50,9 @@ pub const MAX_EXPRESSION_LEN: usize = 512;
 pub struct GeneratedColumn {
     pub column: String,
     pub expression: String,
+    /// The client's own text, where a call of a `CREATE FUNCTION` function was
+    /// put in to make `expression` (`stored_calls`).
+    pub written: Option<String>,
     pub is_deleted: bool,
 }
 
@@ -57,9 +60,11 @@ impl GeneratedColumn {
     pub fn into_vec(&self) -> Vec<u8> {
         let mut out = vec![0u8; GENERATED_SIZE as usize];
 
-        // UTF-8, cut at a character boundary within 128 bytes, as a CHECK's
-        // name is: filtered to ASCII letters, `va]l` or `prénom` was kept as
-        // a column the table has not. The layout is unchanged.
+        // The column's name as the schema keeps it (`SchemaField::into_vec`):
+        // UTF-8, cut only at a character boundary within 128 bytes. Filtered
+        // to ASCII letters and digits, as it was, it named a column that
+        // is not there: a case-insensitive `[Va]]l]` refused every insert
+        // (its key companion is a generated column).
         let name = self.column.as_bytes();
         let mut name_len = name.len().min(128);
         while !self.column.is_char_boundary(name_len) {
@@ -67,9 +72,7 @@ impl GeneratedColumn {
         }
         out[..name_len].copy_from_slice(&name[..name_len]);
 
-        let expression = self.expression.as_bytes();
-        let expression_len = expression.len().min(MAX_EXPRESSION_LEN);
-        out[129..129 + expression_len].copy_from_slice(&expression[..expression_len]);
+        out[129..129 + 513].copy_from_slice(&super::stored_calls::encode(&self.expression, self.written.as_deref(), 513));
 
         out[129 + 513] = u8::from(self.is_deleted);
         out
@@ -94,11 +97,36 @@ impl GeneratedColumn {
                 .map_err(|e| format!("invalid UTF-8 in generated-column record: {}", e))
         };
 
+        let (expression, written) = super::stored_calls::decode(&raw[129..129 + 513])
+            .map_err(|e| format!("invalid UTF-8 in generated-column record: {}", e))?;
+        super::asked::note(&written);
         Ok(GeneratedColumn {
             column: read(0, 129)?,
-            expression: read(129, 513)?,
+            expression,
+            written,
             is_deleted: raw[129 + 513] != 0,
         })
+    }
+}
+
+impl GeneratedColumn {
+    /// The expression as its client wrote it, for a catalogue or a message.
+    pub fn shown(&self) -> std::borrow::Cow<'_, str> {
+        super::stored_calls::shown(&self.expression, self.written.as_deref())
+    }
+
+    /// The expression a row is judged or computed by now: its functions are
+    /// the ones that exist (`stored_calls::current`). `database` when the
+    /// caller has it.
+    pub(crate) fn current(&self, database: Option<u64>) -> Result<std::borrow::Cow<'_, str>, String> {
+        super::stored_calls::current(database, &self.expression, self.written.as_deref())
+    }
+
+    /// Whether either text is one `reads` holds of. A function's argument its
+    /// body does not use is in the client's text alone, and its next body may
+    /// use it.
+    pub(crate) fn either(&self, reads: impl Fn(&str) -> bool) -> bool {
+        reads(&self.expression) || self.written.as_deref().is_some_and(&reads)
     }
 }
 
@@ -107,23 +135,19 @@ fn sidecar_name<S: StorageIO>(schema_io: &Arc<S>) -> String {
 }
 
 /// Reads a table's generated columns.
-pub async fn load<S: StorageIO>(schema_io: Arc<S>) -> Vec<GeneratedColumn> {
-    let io = schema_io.create_new(sidecar_name(&schema_io)).await;
+pub async fn load<S: StorageIO>(schema_io: Arc<S>) -> std::io::Result<Vec<GeneratedColumn>> {
+    let io = crate::core::torn_tail::open_sidecar(&*schema_io, sidecar_name(&schema_io)).await?;
     let len = io.get_len().await;
 
     let mut out: Vec<GeneratedColumn> = Vec::new();
     if len < GENERATED_SIZE {
-        return out;
+        return Ok(out);
     }
 
     let mut buffer = vec![0u8; GENERATED_SIZE as usize];
     for i in 0..(len / GENERATED_SIZE) {
         let mut position = i * GENERATED_SIZE;
-        if io
-            .read_data_into_buffer(&mut position, &mut buffer)
-            .await
-            .is_err()
-        {
+        if !crate::core::torn_tail::read_record(&io, &mut position, &mut buffer).await? {
             break;
         }
         // A record of zeros is an append a power cut kept the length of and
@@ -144,7 +168,7 @@ pub async fn load<S: StorageIO>(schema_io: Arc<S>) -> Vec<GeneratedColumn> {
         }
     }
 
-    out
+    Ok(out)
 }
 
 /// Appends a record, superseding any earlier one for the same column.
@@ -162,7 +186,7 @@ pub fn stage<S: StorageIO>(
     writes: &mut crate::core::torn_tail::SidecarWrites,
     entry: &GeneratedColumn,
 ) -> io::Result<()> {
-    if entry.expression.len() > MAX_EXPRESSION_LEN {
+    if super::stored_calls::stored_len(&entry.expression, entry.written.as_deref()) > MAX_EXPRESSION_LEN {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!(
@@ -176,12 +200,125 @@ pub fn stage<S: StorageIO>(
     Ok(())
 }
 
+/// The generation expression of `column` as its client wrote it.
+pub fn shown_for<'a>(column: &str, generated: &'a [GeneratedColumn]) -> Option<std::borrow::Cow<'a, str>> {
+    generated.iter().find(|g| g.column.eq_ignore_ascii_case(column) && !g.is_deleted).map(GeneratedColumn::shown)
+}
+
 /// The generation expression declared for `column`, if any.
 pub fn expression_for<'a>(column: &str, generated: &'a [GeneratedColumn]) -> Option<&'a str> {
     generated
         .iter()
         .find(|g| g.column.eq_ignore_ascii_case(column) && !g.is_deleted)
         .map(|g| g.expression.as_str())
+}
+
+/// What `text`, a constant written for the date or time column `field`,
+/// stores in a session of another zone than UTC, as a literal that says its
+/// type: `current_date`, `now()`, `'today'`. The generation expression is
+/// computed under UTC, where each may be another value. `None` under UTC, and
+/// for a plain literal, which is the same in every zone.
+fn read_in_this_zone(text: &str, field: &crate::core::row::schema::SchemaField) -> Option<String> {
+    use crate::core::db_type::DbType;
+    use crate::core::rql::expr::{self, Value};
+    use crate::core::value_codec::{format_timestamp_us, format_timestamptz_us};
+    if crate::core::session_zone::current().is_utc() || text.eq_ignore_ascii_case("NULL") {
+        return None;
+    }
+    let ty = field.literal_type();
+    let bytes = text.as_bytes();
+    // A date without its quotes is no subtraction.
+    if bytes.first().is_some_and(u8::is_ascii_digit) {
+        return None;
+    }
+    let plain = bytes.first() == Some(&b'\'')
+        && bytes.get(1).is_some_and(u8::is_ascii_digit)
+        && crate::core::sql_scan::quoted_end(bytes, 0, b'\'') == bytes.len();
+    if plain && matches!(ty, DbType::DATE | DbType::TIME) {
+        return None;
+    }
+    let parsed = expr::parse(text, &[]).ok()?;
+    let value = expr::eval(&parsed, &crate::core::row::row::Row::default(), &[]).ok()?;
+    let value = crate::core::rql::zoned::assigned(value, &parsed, &ty).ok()?;
+    let stamp = |t: &DbType| matches!(t, DbType::DATETIME | DbType::TIMESTAMP);
+    let ready = value.db_type().is_some_and(|t| *t == ty || stamp(t) && stamp(&ty));
+    let Value::Data { bytes, .. } = (if ready { value } else { expr::cast(value, &ty).ok()? }) else { return None };
+    let us = || <[u8; 8]>::try_from(bytes.as_slice()).ok().map(i64::from_le_bytes);
+    Some(match ty {
+        DbType::DATETIME => format!("'{}'::timestamptz", format_timestamptz_us(us()?)),
+        DbType::TIMESTAMP => format!("'{}'::timestamp", format_timestamp_us(us()?)),
+        DbType::DATE => format!("{}::date", crate::core::rql::subquery::value_to_literal(&ty, &bytes)?),
+        DbType::TIME => format!("{}::time", crate::core::rql::subquery::value_to_literal(&ty, &bytes)?),
+        _ => return None,
+    })
+}
+
+/// `text`, one quoted constant for `field`, saying the column's type, for a
+/// column whose operators and functions are not a text's: `d + 1`, `j ->>
+/// 'k'`, `ip << '10.0.0.0/8'`, `tags[1]`, `length(bytes)`. `None` for any
+/// other column and any other text.
+pub fn typed_constant(text: &str, field: &crate::core::row::schema::SchemaField) -> Option<String> {
+    use crate::core::db_type::DbType;
+    let ty = match field.declared_type() {
+        // A `uuid` is quoted in its one spelling.
+        DbType::UUID if crate::core::rql::expr::is_one_literal(text) => {
+            let bytes = crate::core::value_codec::encode_literal(&DbType::UUID, &crate::core::value_codec::unquote_sql(text))?;
+            return crate::core::rql::subquery::value_to_literal(&DbType::UUID, &bytes);
+        }
+        // `::bit` alone is one bit.
+        DbType::BIT => DbType::VARBIT,
+        t @ (DbType::BOOL
+        | DbType::DATE
+        | DbType::TIME
+        | DbType::TIMETZ
+        | DbType::INTERVAL
+        | DbType::INET
+        | DbType::CIDR
+        | DbType::JSONB
+        | DbType::JSON
+        | DbType::JSONTEXT
+        | DbType::BYTEA
+        | DbType::VARBIT) => t,
+        DbType::ARRAYOF(code) if DbType::from_byte(code) != DbType::BIT => DbType::ARRAYOF(code),
+        t if crate::core::rql::pg_functions::is_range(&t) => t,
+        _ => return None,
+    };
+    if !crate::core::rql::expr::is_one_literal(text) {
+        return None;
+    }
+    Some(format!("{text}::{}", crate::core::rql::lateral::cast_type_name(&ty)?))
+}
+
+/// A NULL for `field` saying the column's type, for the types whose functions
+/// are not a text's: bare, `extract(hour from ev)` over a row without an `ev`
+/// was `extract(text)`, which no function is, and the row was refused.
+/// `None` for any other column.
+pub fn typed_null(field: &crate::core::row::schema::SchemaField) -> Option<String> {
+    use crate::core::db_type::DbType;
+    let ty = match field.literal_type() {
+        DbType::DATETIME => return Some("NULL::timestamptz".to_string()),
+        DbType::TIMESTAMP => return Some("NULL::timestamp".to_string()),
+        _ => match field.declared_type() {
+            // `::bit` alone is one bit.
+            DbType::BIT => DbType::VARBIT,
+            t @ (DbType::BOOL
+            | DbType::DATE
+            | DbType::TIME
+            | DbType::TIMETZ
+            | DbType::INTERVAL
+            | DbType::INET
+            | DbType::CIDR
+            | DbType::JSONB
+            | DbType::JSON
+            | DbType::JSONTEXT
+            | DbType::BYTEA
+            | DbType::VARBIT) => t,
+            DbType::ARRAYOF(code) if DbType::from_byte(code) != DbType::BIT => DbType::ARRAYOF(code),
+            t if crate::core::rql::pg_functions::is_range(&t) => t,
+            _ => return None,
+        },
+    };
+    Some(format!("NULL::{}", crate::core::rql::lateral::cast_type_name(&ty)?))
 }
 
 /// The literal an input column will actually hold once stored, for a
@@ -222,6 +359,13 @@ pub fn as_stored(literal: &str, field: &crate::core::row::schema::SchemaField) -
     // compared with it, anywhere in the expression, is read without its zone
     // and its text has no offset.
     if field.db_type == DbType::DATETIME && !text.eq_ignore_ascii_case("NULL") {
+        // `timestamptz '… 10:00+00'` for a `timestamp`: a wall clock of the
+        // session's zone, not the one written.
+        if !expr::is_one_literal(text)
+            && let Some(read) = read_in_this_zone(text, field)
+        {
+            return read;
+        }
         let bare = crate::core::rql::column_default::strip_redundant_cast(text);
         let ty = field.literal_type();
         if let Some(us) = crate::core::value_codec::encode_written_literal(&ty, bare)
@@ -229,9 +373,32 @@ pub fn as_stored(literal: &str, field: &crate::core::row::schema::SchemaField) -
             .map(i64::from_le_bytes)
         {
             let name = if ty == DbType::TIMESTAMP { "timestamp" } else { "timestamptz" };
-            return format!("'{}'::{}", crate::core::value_codec::format_timestamp_us(us), name);
+            let shown = if ty == DbType::TIMESTAMP {
+                crate::core::value_codec::format_timestamp_us(us)
+            } else {
+                crate::core::value_codec::format_timestamptz_us(us)
+            };
+            return format!("'{shown}'::{name}");
         }
-        return literal.to_string();
+        return read_in_this_zone(text, field).unwrap_or_else(|| literal.to_string());
+    }
+    if matches!(field.db_type, DbType::DATE | DbType::TIME)
+        && let Some(read) = read_in_this_zone(text, field)
+    {
+        return read;
+    }
+    // `now()::text` is the session's text too.
+    if field.db_type == DbType::STRING
+        && !field.json_text
+        && !crate::core::session_zone::current().is_utc()
+        && !expr::is_one_literal(text)
+        && (text.contains(['(', ':']) || is_volatile(text))
+        && !moves_a_sequence(text)
+        && let Ok(Value::Data { bytes, db_type: DbType::STRING }) = expr::parse(text, &[])
+            .and_then(|e| expr::eval_into(&e, &crate::core::row::row::Row::default(), &[], field))
+        && let Ok(shown) = String::from_utf8(bytes)
+    {
+        return format!("{}::text", crate::core::value_codec::quote_sql(&shown));
     }
     // A `real` is read by the expression as the `real` it is, so `g FLOAT8
     // GENERATED ALWAYS AS (f4)` widens it (0.10000000149011612) as
@@ -242,6 +409,9 @@ pub fn as_stored(literal: &str, field: &crate::core::row::schema::SchemaField) -
         if let Some(v) = crate::core::value_codec::parse_float4(unquoted) {
             return format!("{}::real", crate::core::value_codec::quote_sql(&crate::core::value_codec::pg_float4_text(v)));
         }
+    }
+    if let Some(typed) = typed_constant(text, field) {
+        return typed;
     }
     if !numeric || text.eq_ignore_ascii_case("NULL") {
         return literal.to_string();
@@ -257,10 +427,21 @@ pub fn as_stored(literal: &str, field: &crate::core::row::schema::SchemaField) -
         }
     }
     let empty = crate::core::row::row::Row::default();
-    let Ok(Value::Data { bytes, db_type }) = expr::parse(unquoted, &[])
-        .and_then(|e| expr::eval(&e, &empty, &[]))
-        .and_then(|v| expr::from_engine_scale(v, field))
-    else {
+    let Ok(value) = expr::parse(unquoted, &[]).and_then(|e| expr::eval(&e, &empty, &[])) else {
+        return literal.to_string();
+    };
+    // A float is stored as its fifteen digits (`float8_numeric`): read as the
+    // float, `h` made of `r * 2` was not the stored `r` times two.
+    if field.db_type == DbType::DECIMAL
+        && let Some(number) = super::pg_numeric::of_float(&value)
+    {
+        let number = number.to_text();
+        return match field.scale.and_then(|scale| Some((crate::core::value_codec::parse_decimal_rounded(&number, scale)?, scale))) {
+            Some((stored, scale)) => crate::core::value_codec::format_decimal_scaled(stored, scale),
+            None => number,
+        };
+    }
+    let Ok(Value::Data { bytes, db_type }) = expr::from_engine_scale(value, field) else {
         return literal.to_string();
     };
     match db_type {
@@ -387,12 +568,16 @@ const VOLATILE_CALLS: &[&str] = &[
     "currval",
     "lastval",
     "setval",
+    "rdb_signal_backend",
     "txid_current",
     "pg_current_xact_id",
     "current_setting",
     "pg_backend_pid",
+    "inet_client_addr",
+    "inet_client_port",
 ];
-// The same, spelled without parentheses.
+// The same, spelled without parentheses, or with those of a precision,
+// `current_timestamp(3)`.
 const VOLATILE_WORDS: &[&str] = &[
     "current_timestamp",
     "current_date",
@@ -413,18 +598,40 @@ const VOLATILE_WORDS: &[&str] = &[
 pub(crate) fn is_volatile(expression: &str) -> bool {
     words_of(expression).iter().any(|(w, called)| {
         if *called {
-            VOLATILE_CALLS.iter().any(|f| f.eq_ignore_ascii_case(w))
+            VOLATILE_CALLS.iter().chain(VOLATILE_WORDS).any(|f| f.eq_ignore_ascii_case(w))
         } else {
             VOLATILE_WORDS.iter().any(|k| k.eq_ignore_ascii_case(w))
         }
     })
 }
 
+/// Of [`VOLATILE_CALLS`], those that answer the same all through a statement:
+/// `VOLATILE_WORDS` do too.
+const SAME_FOR_A_STATEMENT: &[&str] = &[
+    "now",
+    "statement_timestamp",
+    "transaction_timestamp",
+    "txid_current",
+    "pg_current_xact_id",
+    "current_setting",
+    "pg_backend_pid",
+    "inet_client_addr",
+    "inet_client_port",
+];
+
+/// Whether `expression` calls one of [`VOLATILE_CALLS`] that may answer
+/// otherwise for the next row of the same statement, as `now()` does not.
+pub(crate) fn differs_by_row(expression: &str) -> bool {
+    let among = |list: &[&str], w: &str| list.iter().any(|f| f.eq_ignore_ascii_case(w));
+    words_of(expression).iter().any(|(w, called)| *called && among(VOLATILE_CALLS, w) && !among(SAME_FOR_A_STATEMENT, w))
+}
+
 /// Whether `expression` calls a function that moves a sequence (`nextval`,
-/// `setval`): a call with an effect, which nothing may make on the
+/// `setval`), or one that signals a session (`session_calls`): a call with an effect, which nothing may make on the
 /// statement's behalf before the statement makes it.
 pub(crate) fn moves_a_sequence(expression: &str) -> bool {
-    crate::core::sql_scan::contains_ignore_ascii_case(expression, b"val")
+    crate::core::rql::session_calls::named_in(expression)
+        || crate::core::sql_scan::contains_ignore_ascii_case(expression, b"val")
         && words_of(expression)
             .iter()
             .any(|(w, called)| *called && (w.eq_ignore_ascii_case("nextval") || w.eq_ignore_ascii_case("setval")))
@@ -445,7 +652,11 @@ pub(crate) fn moves_a_sequence(expression: &str) -> bool {
 pub fn validate(generated: &[GeneratedColumn], columns: &[&str]) -> Result<(), String> {
     for g in generated.iter().filter(|g| !g.is_deleted) {
         let words = words_of(&g.expression);
-        if words.iter().any(|(w, _)| w.eq_ignore_ascii_case("SELECT")) {
+        // `"select"` is a column of that name.
+        let unquoted = || g.expression.to_ascii_lowercase().replace("\"select\"", "\"\"");
+        if words.iter().any(|(w, _)| w.eq_ignore_ascii_case("SELECT"))
+            && words_of(&unquoted()).iter().any(|(w, _)| w == "select")
+        {
             return Err("cannot use subquery in column generation expression".to_string());
         }
         // PostgreSQL computes every generated column from the row's other
@@ -463,7 +674,7 @@ pub fn validate(generated: &[GeneratedColumn], columns: &[&str]) -> Result<(), S
         }
         let volatile = words.iter().any(|(w, called)| {
             if *called {
-                VOLATILE_CALLS.iter().any(|f| f.eq_ignore_ascii_case(w))
+                VOLATILE_CALLS.iter().chain(VOLATILE_WORDS).any(|f| f.eq_ignore_ascii_case(w))
             } else {
                 VOLATILE_WORDS.iter().any(|k| k.eq_ignore_ascii_case(w))
                     && !columns.iter().any(|c| c.eq_ignore_ascii_case(w))
@@ -540,6 +751,7 @@ pub fn parse_expression(
     text: &str,
     schema: &[crate::core::row::schema::SchemaField],
 ) -> Result<crate::core::rql::expr::Expr, String> {
+    crate::core::rql::reg_columns::read_as_a_text(text, schema)?;
     let scalar_error = match crate::core::rql::expr::parse(text, schema) {
         Ok(expr) => return Ok(expr),
         Err(e) => e,
@@ -820,11 +1032,23 @@ mod tests {
         for text in ["pn + 1", "abs(-3)", "'nextval(''s'')'", "upper('random()')", "nextval", "random_seed + 1"] {
             assert!(!is_volatile(text), "{text}");
         }
-        for text in ["nextval('s')", "NEXTVAL ('s') + 100", "setval('s', 5)", "oc.n < nextval('q')"] {
+        for text in ["rdb_signal_backend('k', 0, (7)::bigint)", "nextval('s')", "NEXTVAL ('s') + 100", "setval('s', 5)", "oc.n < nextval('q')"] {
             assert!(moves_a_sequence(text), "{text}");
         }
         for text in ["currval('s')", "'nextval(''s'')'", "nextval", "interval '1 day'", "gen_random_uuid()"] {
             assert!(!moves_a_sequence(text), "{text}");
+        }
+    }
+
+    /// One value for every row of a statement, or one for each.
+    #[cfg(feature = "columnar")]
+    #[test]
+    fn what_differs_by_row_is_told_from_what_differs_by_statement() {
+        for text in ["random()", "now() + random() * interval '1 day'", "clock_timestamp()", "Gen_Random_UUID ()", "nextval('s')", "timeofday()"] {
+            assert!(differs_by_row(text), "{text}");
+        }
+        for text in ["now()", "current_timestamp", "current_date + 1", "NOW() - interval '1 day'", "current_setting('a.b')", "5", "'random()'"] {
+            assert!(!differs_by_row(text), "{text}");
         }
     }
 
@@ -833,6 +1057,7 @@ mod tests {
         let entry = GeneratedColumn {
             column: "total_amount".to_string(),
             expression: "subtotal + tax_amount + shipping_fee - discount_amount".to_string(),
+            written: None,
             is_deleted: false,
         };
         assert_eq!(GeneratedColumn::from_vec(&entry.into_vec()).unwrap(), entry);
@@ -958,6 +1183,7 @@ mod tests {
         GeneratedColumn {
             column: column.to_string(),
             expression: expression.to_string(),
+            written: None,
             is_deleted: false,
         }
     }
@@ -974,7 +1200,7 @@ mod tests {
             refused(&[entry("g1", "g1 * 2")]),
             "cannot use generated column \"g1\" in column generation expression"
         );
-        for volatile in ["now()", "a + random()", "CURRENT_TIMESTAMP", "gen_random_uuid()::text"] {
+        for volatile in ["now()", "a + random()", "CURRENT_TIMESTAMP", "current_timestamp (3)::text", "localtime(2)", "gen_random_uuid()::text"] {
             assert_eq!(
                 refused(&[entry("g1", volatile)]),
                 "generation expression is not immutable",

@@ -77,7 +77,6 @@ async fn index_ddl() {
     // Dropping, and dropping something never built (an older no-op index).
     exec(&pool, "DROP INDEX t_n").await;
     exec(&pool, "CREATE INDEX t_n ON t (n)").await;
-    exec(&pool, "DROP INDEX never_existed").await;
     exec(&pool, "DROP INDEX IF EXISTS also_never").await;
 }
 

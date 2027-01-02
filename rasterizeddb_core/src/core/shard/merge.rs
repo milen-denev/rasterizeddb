@@ -133,8 +133,8 @@ pub(crate) fn encode_acc(acc: &Acc, out: &mut Vec<u8>) {
             out.push(*want_max as u8);
             put_opt_bytes(out, best.as_deref());
         }
-        // Under a collation `seen` holds one spelling per key; the keys are
-        // derived from it again on decode, so they are not sent.
+        // `seen` holds one spelling per key; the keys are derived from it
+        // again on decode, so they are not sent.
         Acc::Distinct { seen, template, ty, null, collation: _, keys: _, numeric_text: _ } => {
             out.push(T_DISTINCT);
             out.push(ty.to_byte());
@@ -308,12 +308,17 @@ pub(crate) fn decode_acc(template: &Acc, r: &mut Reader<'_>) -> Result<Acc, Stri
             let n = r.u32()? as usize;
             seen.clear();
             seen.reserve(n.min(1 << 16));
-            for _ in 0..n {
-                seen.insert(r.bytes()?);
-            }
             keys.clear();
-            if let Some(strength) = collation {
-                keys.extend(seen.iter().map(|v| crate::core::rql::collation::key_bytes(v, *strength)));
+            for _ in 0..n {
+                let value = r.bytes()?;
+                match collation {
+                    Some(strength) => {
+                        keys.insert(crate::core::rql::collation::key_bytes(&value, *strength));
+                        seen.insert(value);
+                    }
+                    // Its keys with it: what is merged in is checked by them.
+                    None => crate::core::rql::aggregate::insert_distinct(seen, keys, ty, &value),
+                }
             }
         }
         Acc::Collect { values, order, by_value_descending: _, elem: _, delimiter: _, held, limit } => {

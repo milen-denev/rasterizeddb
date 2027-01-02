@@ -93,6 +93,9 @@ async fn an_enum_type_lives_its_life() {
 
     assert_eq!(error(&c, "ALTER TYPE \"Status\" ADD VALUE 'X' AFTER 'NOPE'").await.0, "22023");
     assert_eq!(error(&c, "ALTER TYPE \"Status\" ADD VALUE 'DONE'").await.0, "42710");
+    // What `pg_dump` writes after a type: it changes nothing here.
+    c.batch_execute("ALTER TYPE \"Status\" OWNER TO CURRENT_USER").await.expect("owner");
+    assert_eq!(error(&c, "ALTER TYPE nosuch OWNER TO CURRENT_USER").await.0, "42704");
     assert_eq!(error(&c, "CREATE TYPE \"Status\" AS ENUM ('x')").await.0, "42710");
     assert_eq!(error(&c, "DROP TYPE \"Status\"").await.0, "2BP01");
     c.batch_execute("DROP TABLE tk; DROP TYPE \"Status\"").await.expect("drop");

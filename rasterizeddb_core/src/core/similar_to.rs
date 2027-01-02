@@ -280,15 +280,15 @@ pub fn matches_default(text: &str, pattern: &str) -> Result<bool, String> {
 
 // ------------------------------------------------------------------- parsing
 
+/// In PostgreSQL's words.
+const UNBALANCED: &str = "parentheses () not balanced";
+
 fn parse(pattern: &str, escape: Option<char>) -> Result<Vec<Node>, String> {
     let chars: Vec<char> = pattern.chars().collect();
     let mut at = 0usize;
     let nodes = parse_alternation(&chars, &mut at, escape, 0)?;
     if at != chars.len() {
-        return Err(format!(
-            "unbalanced parenthesis in the SIMILAR TO pattern '{}'",
-            pattern
-        ));
+        return Err(UNBALANCED.to_string());
     }
     Ok(nodes)
 }
@@ -368,7 +368,7 @@ fn parse_atom(
             *at += 1;
             let inner = parse_alternation(chars, at, escape, depth + 1)?;
             if chars.get(*at) != Some(&')') {
-                return Err("unbalanced parenthesis in the SIMILAR TO pattern".to_string());
+                return Err(UNBALANCED.to_string());
             }
             *at += 1;
             // A group is one atom, so a quantifier after it applies to the

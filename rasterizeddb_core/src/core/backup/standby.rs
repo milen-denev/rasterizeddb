@@ -82,7 +82,8 @@ use rclite::Arc as RcArc;
 use serde::{Deserialize, Serialize};
 
 use super::manifest::{self, Manifest, SegmentEntry};
-use super::s3::{S3Client, S3Config};
+use super::crypt::BackupClient;
+use super::pins::ReadPin;
 use super::{BackupConfig, restore, timeutil};
 use crate::core::database::catalog::DatabaseCatalog;
 use crate::core::storage_providers::CRC;
@@ -732,6 +733,9 @@ struct Follower {
     phase: parking_lot::Mutex<(Phase, Option<String>)>,
     promoted_at: parking_lot::Mutex<Option<u64>>,
     awaiting: parking_lot::Mutex<Option<Awaiting>>,
+    /// The snapshot the copy was seeded from, until a round replayed the log
+    /// it needs: the source's retention keeps both.
+    seeded_from: parking_lot::Mutex<Option<ReadPin>>,
     progress: parking_lot::Mutex<Progress>,
     halted: AtomicBool,
     looping: AtomicBool,
@@ -748,6 +752,7 @@ impl Follower {
             phase: parking_lot::Mutex::new((phase, reason)),
             promoted_at: parking_lot::Mutex::new(None),
             awaiting: parking_lot::Mutex::new(None),
+            seeded_from: parking_lot::Mutex::new(None),
             progress: parking_lot::Mutex::new(Progress {
                 last_error: None,
                 ..progress
@@ -819,7 +824,10 @@ pub struct StandbyService {
     /// This server's own backup configuration: the bucket, endpoint and
     /// credentials every source prefix is read with.
     base: BackupConfig,
-    client: S3Client,
+    client: BackupClient,
+    /// One client per source prefix, each with the keys of that prefix's
+    /// catalogue when it is encrypted.
+    sources: parking_lot::Mutex<BTreeMap<String, BackupClient>>,
     root: PathBuf,
     catalog: Option<RcArc<DatabaseCatalog>>,
     config: StandbyConfig,
@@ -864,17 +872,11 @@ impl StandbyService {
         catalog: Option<RcArc<DatabaseCatalog>>,
         config: StandbyConfig,
     ) -> io::Result<Arc<Self>> {
-        let client = S3Client::new(S3Config {
-            endpoint: base.endpoint.clone(),
-            region: base.region.clone(),
-            bucket: base.bucket.clone(),
-            credentials: base.credentials.clone(),
-            path_style: base.path_style,
-            max_attempts: base.max_attempts,
-        })?;
+        let client = BackupClient::new(&base)?;
         let service = Arc::new(Self {
             base,
             client,
+            sources: Default::default(),
             root: root.to_path_buf(),
             catalog,
             config,
@@ -1007,6 +1009,15 @@ impl StandbyService {
     }
 
     /// This server's backup configuration, pointed at `prefix`.
+    fn source_client(&self, config: &BackupConfig) -> BackupClient {
+        let prefix = config.normalized_prefix();
+        self.sources
+            .lock()
+            .entry(prefix.clone())
+            .or_insert_with(|| self.client.for_prefix(prefix))
+            .clone()
+    }
+
     fn source_config(&self, prefix: &str) -> BackupConfig {
         BackupConfig {
             prefix: prefix.to_string(),
@@ -1080,14 +1091,15 @@ impl StandbyService {
         }
 
         let layout = self.layout(name);
-        let state = match self.seed(&layout, name, prefix, None).await {
-            Ok(state) => state,
+        let (state, pin) = match self.seed(&layout, name, prefix, None).await {
+            Ok(seeded) => seeded,
             Err(e) => {
                 layout.remove_all();
                 return Err(e.message().to_string());
             }
         };
         let follower = Follower::new(name, prefix, Phase::Following, None, Some(state));
+        *follower.seeded_from.lock() = Some(pin);
         // The first round replays what the snapshot needs. One that cannot is
         // a follow that did not happen.
         if let Err(e) = self.run_round(&follower).await {
@@ -1132,7 +1144,10 @@ impl StandbyService {
         *slot = None;
         let layout = self.layout(name);
         match self.seed(&layout, name, &follower.prefix, None).await {
-            Ok(state) => *slot = Some(state),
+            Ok((state, pin)) => {
+                *slot = Some(state);
+                *follower.seeded_from.lock() = Some(pin);
+            }
             Err(e) => {
                 let e = e.message().to_string();
                 layout.remove_all();
@@ -1235,7 +1250,8 @@ impl StandbyService {
         state: &FollowState,
     ) -> io::Result<u32> {
         let config = self.source_config(prefix);
-        let manifest = read_manifest(&self.client, &config).await.map_err(|e| io::Error::other(e.message().to_string()))?;
+        let client = self.source_client(&config);
+        let manifest = read_manifest(&client, &config).await.map_err(|e| io::Error::other(e.message().to_string()))?;
         let segments = manifest.segments_for(&state.name);
         let shipments = super::sidecars::shipments_for(
             &manifest.sidecars,
@@ -1253,7 +1269,7 @@ impl StandbyService {
         let dir = restore::sidecar_destination(&copy, &final_store);
         let mut applied = 0;
         for shipment in shipments {
-            let body = self.client.get_object(&shipment.key).await?;
+            let body = client.get_object(&shipment.key).await?;
             let body = tokio::task::spawn_blocking(move || zstd::stream::decode_all(&body[..]))
                 .await
                 .map_err(|e| io::Error::other(format!("sidecar decompressor panicked: {e}")))??;
@@ -1343,6 +1359,9 @@ impl StandbyService {
                 Err(e) => Some(e.message().to_string()),
             };
         }
+        if !matches!(outcome, Err(RoundError::Retry(_))) {
+            *follower.seeded_from.lock() = None;
+        }
         match outcome {
             Ok(_) => {}
             Err(RoundError::Retry(m)) => warn!("Standby {}: round failed, retrying: {m}", follower.name),
@@ -1394,7 +1413,8 @@ impl StandbyService {
             ));
         };
         let config = self.source_config(&follower.prefix);
-        let manifest = read_manifest(&self.client, &config).await?;
+        let client = self.source_client(&config);
+        let manifest = read_manifest(&client, &config).await?;
         let mut after: HashSet<String> = manifest
             .fences
             .iter()
@@ -1414,8 +1434,9 @@ impl StandbyService {
         }
         *slot = None;
         let layout = self.layout(&name);
-        let state = self.seed(&layout, &name, &follower.prefix, Some(&after)).await?;
+        let (state, pin) = self.seed(&layout, &name, &follower.prefix, Some(&after)).await?;
         *slot = Some(state);
+        *follower.seeded_from.lock() = Some(pin);
         *follower.awaiting.lock() = None;
         follower.set_phase(Phase::Following, None);
         self.persist_set_logged();
@@ -1435,7 +1456,8 @@ impl StandbyService {
         let name = follower.name.clone();
         let layout = self.layout(&name);
         let config = self.source_config(&follower.prefix);
-        let manifest = read_manifest(&self.client, &config).await?;
+        let client = self.source_client(&config);
+        let manifest = read_manifest(&client, &config).await?;
         if manifest.instance_id != state.source_instance {
             return Err(RoundError::Stop(
                 Phase::Failed,
@@ -1489,7 +1511,7 @@ impl StandbyService {
 
         let mut file = ReplayFile::begin(&layout, state)?;
         for segment in &new {
-            let bytes = restore::fetch_segment(&self.client, &segment.key)
+            let bytes = restore::fetch_segment(&client, &segment.key)
                 .await
                 .map_err(|e| RoundError::Retry(format!("could not fetch {}: {e}", segment.key)))?;
             file.push(segment, &bytes).map_err(RoundError::retry)?;
@@ -1510,30 +1532,53 @@ impl StandbyService {
     }
 
     /// A new copy of `name`, unpacked from the newest snapshot that holds it.
-    /// Not replayed yet: the first round does that.
+    /// Not replayed yet: the first round does that, and the snapshot stays
+    /// pinned at its source until then.
     async fn seed(
         &self,
         layout: &Layout,
         name: &str,
         prefix: &str,
         allowed: Option<&HashSet<String>>,
-    ) -> Result<FollowState, RoundError> {
+    ) -> Result<(FollowState, ReadPin), RoundError> {
         let refused = |m: String| RoundError::Stop(Phase::Failed, m);
         let config = self.source_config(prefix);
-        let manifest = read_manifest(&self.client, &config).await?;
-        let snapshot = manifest
-            .snapshots_newest_first()
-            .into_iter()
-            .filter(|s| allowed.is_none_or(|a| s.generation_of(name).is_some_and(|g| a.contains(g))))
-            .find(|s| s.windows.iter().any(|w| w.database == name))
-            .ok_or_else(|| {
-                format!(
+        let client = self.source_client(&config);
+        let newest_with = |manifest: &Manifest| {
+            manifest
+                .snapshots_newest_first()
+                .into_iter()
+                .filter(|s| allowed.is_none_or(|a| s.generation_of(name).is_some_and(|g| a.contains(g))))
+                .find(|s| s.windows.iter().any(|w| w.database == name))
+                .cloned()
+        };
+        // Pinned, and chosen from a catalogue read after that, as a restore
+        // chooses (`pins`).
+        let gate = super::retention_gate().read().await;
+        let mut pinned: Option<ReadPin> = None;
+        let mut waits = super::pins::PUT_BACK_WAITS_MS.into_iter();
+        let (manifest, snapshot, pin) = loop {
+            let manifest = read_manifest(&client, &config).await?;
+            let Some(snapshot) = newest_with(&manifest) else {
+                if pinned.is_some()
+                    && let Some(ms) = waits.next()
+                {
+                    tokio::time::sleep(Duration::from_millis(ms)).await;
+                    continue;
+                }
+                return Err(refused(format!(
                     "no snapshot at s3://{}/{} holds a database named \"{name}\"",
                     config.bucket,
                     config.normalized_prefix()
-                )
-            })
-            .map_err(refused)?;
+                )));
+            };
+            match pinned.take() {
+                Some(pin) if pin.is_of(&snapshot.id) => break (manifest, snapshot, pin),
+                _ => pinned = Some(ReadPin::new(&client, &config, &snapshot.id).await),
+            }
+        };
+        drop(gate);
+        let snapshot = &snapshot;
         let floor = snapshot.first_segment_sequence.ok_or_else(|| {
             format!(
                 "snapshot {} predates bundle sequences, which a standby follows by; take a new \
@@ -1592,7 +1637,7 @@ impl StandbyService {
         std::fs::create_dir_all(&copy).map_err(|e| RoundError::Retry(format!("could not create {}: {e}", copy.display())))?;
         let within = format!("{name}/");
         let select = within.clone();
-        restore::download_snapshot_selected(&self.client, snapshot, &copy, move |entry| {
+        restore::download_snapshot_selected(&client, snapshot, &copy, move |entry| {
             entry.strip_prefix(select.as_str()).map(str::to_string)
         })
         .await
@@ -1607,7 +1652,7 @@ impl StandbyService {
         }
         for object in &snapshot.objects {
             if let Some(rest) = object.name.strip_prefix(&within) {
-                restore::download_object_as(&self.client, object, &copy, rest)
+                restore::download_object_as(&client, object, &copy, rest)
                     .await
                     .map_err(|e| RoundError::Retry(format!("could not fetch {}: {e}", object.key)))?;
             }
@@ -1703,7 +1748,7 @@ impl StandbyService {
             snapshot.id,
             timeutil::format_rfc3339(snapshot.finished_at)
         );
-        Ok(state)
+        Ok((state, pin))
     }
 
     /// A promotion a stop interrupted: finished if the copy is still there,
@@ -1764,11 +1809,13 @@ fn state_word(phase: Phase, consistent: bool) -> &'static str {
     }
 }
 
-async fn read_manifest(client: &S3Client, config: &BackupConfig) -> Result<Manifest, RoundError> {
+async fn read_manifest(client: &BackupClient, config: &BackupConfig) -> Result<Manifest, RoundError> {
     let key = config.key(manifest::MANIFEST_KEY);
     match client.get_object(&key).await {
-        Ok(bytes) => Manifest::decode(&bytes).map_err(|e| {
-            RoundError::Stop(Phase::Failed, format!("the catalogue at s3://{}/{key} cannot be read: {e}", config.bucket))
+        Ok(bytes) => client.open_catalogue(&bytes).await.map_err(|e| {
+            let why = format!("the catalogue at s3://{}/{key} cannot be read: {e}", config.bucket);
+            // A key service that does not answer may answer the next round.
+            if e.kind() == io::ErrorKind::NotConnected { RoundError::Retry(why) } else { RoundError::Stop(Phase::Failed, why) }
         }),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Err(RoundError::Retry(format!(
             "no backup catalogue at s3://{}/{key}",

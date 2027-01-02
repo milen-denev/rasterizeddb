@@ -2,9 +2,10 @@
 //!
 //! Deliberately the smallest interface an object store can satisfy: whole-object
 //! GET, ranged GET, whole-object PUT, batch DELETE, and a prefix listing. There
-//! is no rename, no append, no partial write and no compare-and-swap, because S3
-//! has none of those and a trait that assumed them would only be implementable
-//! by something that is not an object store.
+//! is no rename, no append and no partial write, because S3 has none of those
+//! and a trait that assumed them would only be implementable by something that
+//! is not an object store. A conditional PUT is optional, and only the writer
+//! lease ([`super::leased`]) needs one.
 //!
 //! Everything that makes the provider usable — chunking, caching, coalescing,
 //! the delta log — is built *above* this trait, once, so a new backing store is
@@ -31,6 +32,25 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + Sync + 'a>>;
 pub struct ObjectInfo {
     pub key: String,
     pub size: u64,
+}
+
+/// What must hold of an object for [`KvStore::put_if`] to write it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PutIf<'a> {
+    /// There is none.
+    Absent,
+    /// It is still the one [`KvStore::get_tagged`] or [`KvStore::put_if`] gave
+    /// this tag.
+    Tag(&'a str),
+}
+
+fn unconditional<'a, T: Send + 'a>(what: String) -> BoxFuture<'a, io::Result<T>> {
+    Box::pin(async move {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!("{what} has no conditional writes, which a writer lease needs"),
+        ))
+    })
 }
 
 /// A flat, immutable-object key/value store.
@@ -62,6 +82,20 @@ pub trait KvStore: Send + Sync + 'static {
 
     fn list<'a>(&'a self, prefix: &'a str) -> BoxFuture<'a, io::Result<Vec<ObjectInfo>>>;
 
+    /// The object and a tag that changes whenever it does, for
+    /// [`Self::put_if`]. Only [`super::leased`] asks for it, so a store need
+    /// not have one.
+    fn get_tagged<'a>(&'a self, _key: &'a str) -> BoxFuture<'a, io::Result<Option<(Vec<u8>, String)>>> {
+        unconditional(self.describe())
+    }
+
+    /// [`Self::put`], only if `condition` holds at the moment of the write.
+    /// The new object's tag, or `None` when it did not hold and nothing was
+    /// written.
+    fn put_if<'a>(&'a self, _key: &'a str, _body: Vec<u8>, _condition: PutIf<'a>) -> BoxFuture<'a, io::Result<Option<String>>> {
+        unconditional(self.describe())
+    }
+
     /// How many requests this store can usefully have in flight at once.
     ///
     /// Read coalescing fans out to this width. For an object store it is a
@@ -86,6 +120,20 @@ pub trait KvStore: Send + Sync + 'static {
     /// should not be reported as a file or as S3.
     fn kind(&self) -> &'static str {
         "object"
+    }
+}
+
+/// A tag for a store that keeps none of its own: what the object holds. The
+/// lease never writes one body twice, so no change goes unseen.
+fn content_tag(body: &[u8]) -> String {
+    crate::core::fips::sha256(body).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn holds(condition: PutIf<'_>, found: Option<&[u8]>) -> bool {
+    match (condition, found) {
+        (PutIf::Absent, None) => true,
+        (PutIf::Tag(tag), Some(found)) => content_tag(found) == tag,
+        _ => false,
     }
 }
 
@@ -181,6 +229,30 @@ impl KvStore for MemoryKvStore {
                 .collect();
             out.sort_by(|a, b| a.key.cmp(&b.key));
             Ok(out)
+        })
+    }
+
+    fn get_tagged<'a>(&'a self, key: &'a str) -> BoxFuture<'a, io::Result<Option<(Vec<u8>, String)>>> {
+        Box::pin(async move {
+            Ok(self.objects.get(key).map(|v| (v.value().as_ref().clone(), content_tag(v.value()))))
+        })
+    }
+
+    fn put_if<'a>(&'a self, key: &'a str, body: Vec<u8>, condition: PutIf<'a>) -> BoxFuture<'a, io::Result<Option<String>>> {
+        use dashmap::mapref::entry::Entry;
+        Box::pin(async move {
+            // The entry holds its shard, so the test and the write are one.
+            let entry = self.objects.entry(key.to_string());
+            let found = match &entry {
+                Entry::Occupied(held) => Some(held.get().clone()),
+                Entry::Vacant(_) => None,
+            };
+            if !holds(condition, found.as_ref().map(|f| f.as_slice())) {
+                return Ok(None);
+            }
+            let tag = content_tag(&body);
+            entry.insert(Arc::new(body));
+            Ok(Some(tag))
         })
     }
 
@@ -355,6 +427,54 @@ impl KvStore for LocalDirStore {
                 out.retain(|o| o.key.starts_with(&prefix));
                 out.sort_by(|a, b| a.key.cmp(&b.key));
                 Ok(out)
+            })
+            .await
+            .map_err(io::Error::other)?
+        })
+    }
+
+    fn get_tagged<'a>(&'a self, key: &'a str) -> BoxFuture<'a, io::Result<Option<(Vec<u8>, String)>>> {
+        Box::pin(async move {
+            Ok(self.get(key).await?.map(|bytes| {
+                let tag = content_tag(&bytes);
+                (bytes, tag)
+            }))
+        })
+    }
+
+    fn put_if<'a>(&'a self, key: &'a str, body: Vec<u8>, condition: PutIf<'a>) -> BoxFuture<'a, io::Result<Option<String>>> {
+        Box::pin(async move {
+            let path = self.path_for(key)?;
+            let wanted = match condition {
+                PutIf::Absent => None,
+                PutIf::Tag(tag) => Some(tag.to_string()),
+            };
+            tokio::task::spawn_blocking(move || {
+                if let Some(parent) = path.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                // A lock beside the object makes the test and the write one,
+                // against another process on this directory as well. The file
+                // stays: removing it would let two hold locks on two files.
+                let lock = std::fs::OpenOptions::new()
+                    .create(true)
+                    .truncate(false)
+                    .write(true)
+                    .open(path.with_extension("lock"))?;
+                lock.lock()?;
+                let found = match std::fs::read(&path) {
+                    Ok(bytes) => Some(bytes),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+                    Err(e) => return Err(e),
+                };
+                let condition = wanted.as_deref().map_or(PutIf::Absent, PutIf::Tag);
+                if !holds(condition, found.as_deref()) {
+                    return Ok(None);
+                }
+                let temp = path.with_extension("tmp");
+                std::fs::write(&temp, &body)?;
+                crate::core::sync_path::replace_durably("kv.local_put", &temp, &path)?;
+                Ok(Some(content_tag(&body)))
             })
             .await
             .map_err(io::Error::other)?

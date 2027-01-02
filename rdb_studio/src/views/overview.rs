@@ -24,13 +24,15 @@ pub fn view(studio: &Studio) -> Element<'_, Message> {
             .unwrap_or_else(|| "—".to_string())
     };
 
+    let tile = |label, value, note| super::tile_of(label, value, note, 26.0);
     let headline = row![
-        super::tile("TABLES", figure("tables"), None),
-        super::tile("ROW SLOTS", figure("row_slots"), Some("upper bound on live rows".into())),
-        super::tile("TOTAL SIZE", figure("total_bytes"), None),
-        super::tile("DATA", figure("data_bytes"), None),
-        super::tile("INDEX", figure("index_bytes"), None),
-        super::tile(
+        tile("TABLES", figure("tables"), None),
+        tile("ROW SLOTS", figure("row_slots"), Some("upper bound on live rows".into())),
+        tile("TOTAL SIZE", figure("total_bytes"), None),
+        tile("DATA", figure("data_bytes"), None),
+        tile("ROW POINTERS", figure("pointer_bytes"), Some("where each row version is".into())),
+        tile("INDEX", figure("index_bytes"), None),
+        tile(
             "RECLAIMABLE",
             figure("reclaimable_bytes"),
             Some("a VACUUM would return this".into()),
@@ -48,6 +50,10 @@ pub fn view(studio: &Studio) -> Element<'_, Message> {
         ),
         labelled_in(theme::TEXT_FAINT, "DURABILITY", durability_text, durability_colour),
     ]
+    .push(studio.quota.as_ref().and_then(|q| q.first()).map(|quota| {
+        let (said, colour) = quota_text(quota);
+        labelled_in(theme::TEXT_FAINT, "STORAGE LIMIT", said, colour)
+    }))
     .spacing(24);
 
     let grouped = group_stats(stats);
@@ -64,33 +70,27 @@ pub fn view(studio: &Studio) -> Element<'_, Message> {
             continue;
         }
 
-        // Sized to its own contents: a section of four metrics should not
-        // leave the height of a full grid behind it.
-        let height = 26.0 + metrics.len() as f32 * 19.0;
         sections = sections.push(
             column![
                 section_label(section.to_ascii_uppercase()),
-                container(super::metric_grid(
-                    studio,
-                    format!("overview:{}", section),
-                    &metrics,
-                ))
-                .height(iced::Length::Fixed(height)),
+                super::metric_rows(studio, format!("overview:{}", section), &metrics),
             ]
             .spacing(2),
         );
     }
 
     let body = column![
+        super::storage::quota_warning(studio.quota.as_deref().unwrap_or_default(), true),
+        health(stats),
         headline,
         identity,
-        scrollable(sections).height(Fill).style(theme::scroller),
+        scrollable(sections).spacing(8).height(Fill).style(theme::scroller),
     ]
     .spacing(14);
 
     framed(
         "DATABASE STATISTICS",
-        Some(small_button("REFRESH", Some(Message::RefreshAll))),
+        Some(small_button("REFRESH   F5", Some(Message::RefreshAll))),
         if stats.is_empty() {
             column![
                 text("No statistics loaded yet.").size(13).color(theme::TEXT_DIM),
@@ -103,18 +103,57 @@ pub fn view(studio: &Studio) -> Element<'_, Message> {
     )
 }
 
+/// The few metrics that mean trouble, said first and in words.
+fn health(stats: &[Stat]) -> Element<'static, Message> {
+    let bad: Vec<&Stat> = stats.iter().filter(|s| super::in_trouble(s)).collect();
+    if bad.is_empty() {
+        // Only where the server has such figures to be well about.
+        let known = stats.iter().any(|s| super::names_a_failure(&s.metric));
+        return match known {
+            true => text("Healthy: no log, data file or background task has failed since the start.")
+                .size(12)
+                .color(theme::OK)
+                .into(),
+            false => Space::new().height(0).into(),
+        };
+    }
+    let mut list = column![text("SOMETHING FAILED").size(11).font(theme::MONO).color(theme::BAD)].spacing(4);
+    for stat in bad {
+        list = list.push(
+            text(format!("{}: {}{}{}", stat.metric, stat.value, if stat.detail.is_empty() { "" } else { " · " }, stat.detail))
+                .size(12)
+                .width(Fill),
+        );
+    }
+    container(list).padding(9).width(Fill).style(theme::error_box).into()
+}
+
 /// Metrics already shown as tiles, which the grouped list therefore skips.
 const HEADLINE: &[&str] = &[
     "tables",
     "row_slots",
     "total_bytes",
     "data_bytes",
+    "pointer_bytes",
     "index_bytes",
     "reclaimable_bytes",
     "name",
     "location",
     "server_version",
 ];
+
+/// The session's own database against its limit.
+fn quota_text(quota: &DatabaseQuota) -> (String, iced::Color) {
+    let Some(limit) = quota.limit else { return ("none".to_string(), theme::TEXT) };
+    let colour = if quota.is_full() {
+        theme::BAD
+    } else if quota.is_close() {
+        theme::WARN
+    } else {
+        theme::TEXT
+    };
+    (format!("{} of {}", bytes(quota.used), bytes(limit)), colour)
+}
 
 fn labelled(label: &'static str, value: String) -> Element<'static, Message> {
     labelled_in(theme::TEXT_FAINT, label, value, theme::TEXT)
@@ -208,6 +247,16 @@ mod tests {
             help: String::new(),
             ..ConfigEntry::default()
         }
+    }
+
+    #[test]
+    fn a_limit_is_shown_with_what_is_used_of_it() {
+        let quota = |used, limit, state: &str| DatabaseQuota { used, limit, state: state.into(), ..Default::default() };
+        assert_eq!(quota_text(&quota(5, None, "unlimited")).0, "none");
+        let (said, colour) = quota_text(&quota(1024, Some(2048), "ok"));
+        assert_eq!((said, colour), (format!("{} of {}", bytes(1024), bytes(2048)), theme::TEXT));
+        assert_eq!(quota_text(&quota(1900, Some(2048), "ok")).1, theme::WARN);
+        assert_eq!(quota_text(&quota(2048, Some(2048), "full")).1, theme::BAD);
     }
 
     /// The RasterizedDB shape: `wal.synchronous_commit` plus a bare millisecond

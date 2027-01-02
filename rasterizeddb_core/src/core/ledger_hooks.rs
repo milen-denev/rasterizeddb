@@ -132,6 +132,14 @@ pub trait LedgerHooks: Send + Sync + 'static {
     /// its retired versions are then never reclaimed.
     fn keeps_versions(&self, table: &TableSchema) -> bool;
 
+    /// The leaves the version `cells` of the row stamped `ts` may have in
+    /// `store`'s chain, each with the width it is over, narrowest first: one
+    /// for each number of columns the chain has rows of `table` with and this
+    /// version may have been chained with.
+    fn version_leaves(&self, _store: &str, _table: &TableSchema, _ts: i64, _cells: &[(u32, &[u8])]) -> Vec<(u32, [u8; 32])> {
+        Vec::new()
+    }
+
     /// The family `members` (each id with whether its writes survive) is
     /// about to commit in the database whose ledger lives under `store`.
     /// Its surviving rows' entries are chained and made durable here; an
@@ -182,9 +190,56 @@ pub trait LedgerHooks: Send + Sync + 'static {
     /// with nothing to chain skips [`Self::prepare_commit`].
     fn has_pending(&self, ids: &[TxId]) -> bool;
 
-    /// A database holding a special table opened from `store`: its chain is
-    /// read now, before the first stamp.
-    fn database_opened(&self, _store: &str) {}
+    /// The special table `table` of the database at `store` opened: the
+    /// database's chain is read now, before the first stamp. Holds the
+    /// start: what waits on a network is done after it returns.
+    fn database_opened(&self, _store: &str, _table: &TableSchema) {}
+
+    /// A database is about to open at `store`: what is held in memory of
+    /// one that was there before (dropped, or moved away by a branch's
+    /// promotion) is not this one's.
+    fn forget_store(&self, _store: &str) {}
+
+    /// The rows of the database at `store` were just copied (a branch, a
+    /// Raft snapshot): its chain goes with them, into the directory `into`.
+    /// Nothing when it has none. Entries of transactions the copy does not
+    /// have read as never committed there, as after a restore to a point.
+    fn copy_chain(&self, _store: &str, _into: &std::path::Path) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// For a member of `store`'s Raft group that takes a snapshot of it: the
+    /// logs beside the chain, asked for before the chain is copied, so that
+    /// no line of them lacks its entry.
+    fn member_logs(&self, _store: &str) -> Result<Vec<(String, SidecarPart)>, String> {
+        Ok(Vec::new())
+    }
+
+    /// The same for the wrapped keys its rows are sealed with, asked for
+    /// after the rows were copied. Nothing that is not wrapped.
+    fn member_keys(&self, _store: &str) -> Result<Vec<(String, SidecarPart)>, String> {
+        Ok(Vec::new())
+    }
+
+    /// Before the database at `store` opens, whose data a Raft snapshot just
+    /// replaced: what came with it (in the directories `shipped`) goes where
+    /// this node keeps such files, and of what this node had (`own`, moved
+    /// away with its data) nothing is lost. Run again after a crash.
+    fn adopt_sidecars(&self, _store: &str, _shipped: &[std::path::PathBuf], _own: &[std::path::PathBuf]) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// The directory of [`Self::sidecar_dir`], kept for `store` from now on:
+    /// files are about to be put there before its database opens.
+    fn claim_sidecar_dir(&self, store: &str) -> Result<std::path::PathBuf, String> {
+        Ok(self.sidecar_dir(store))
+    }
+
+    /// The rows of the vault `table`, once after [`Self::adopt_sidecars`]:
+    /// the keys of the secrets they say were purged are destroyed.
+    fn settle_vault(&self, _store: &str, _table: &TableSchema, _rows: &[(i64, Vec<(u32, Vec<u8>)>)]) -> Result<(), String> {
+        Ok(())
+    }
 
     /// The highest transaction id `store`'s chain names, read by
     /// [`Self::database_opened`]. The database never hands that id or one
@@ -222,6 +277,25 @@ pub fn default_sidecar_dir(store: &str) -> std::path::PathBuf {
 /// The sidecar directory's name inside a database directory, by default.
 pub const SIDECAR_SUBDIR: &str = "rdb_ledger";
 
+/// A sidecar file as another member of the group is given it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SidecarPart {
+    /// Its bytes: keys, which are not written anywhere on the way.
+    Bytes(Vec<u8>),
+    /// The first so many bytes of a file that is only appended to.
+    Start(std::path::PathBuf, u64),
+}
+
+/// Whether `name` is a sidecar file of wrapped keys: a vault's keyring, or
+/// the registry of the encrypted columns.
+pub fn is_key_file(name: &str) -> bool {
+    name == "encrypted_columns"
+        || name
+            .strip_prefix("vault-")
+            .and_then(|n| n.strip_suffix(".keys"))
+            .is_some_and(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
 /// One set of hooks installed here and kept by its crate too (a leaked
 /// `&'static`), so the crate's other hooks share its state.
 impl<T: LedgerHooks> LedgerHooks for &'static T {
@@ -255,6 +329,9 @@ impl<T: LedgerHooks> LedgerHooks for &'static T {
     fn keeps_versions(&self, table: &TableSchema) -> bool {
         (**self).keeps_versions(table)
     }
+    fn version_leaves(&self, store: &str, table: &TableSchema, ts: i64, cells: &[(u32, &[u8])]) -> Vec<(u32, [u8; 32])> {
+        (**self).version_leaves(store, table, ts, cells)
+    }
     fn prepare_commit(&self, store: &str, members: &[(TxId, bool)]) -> Result<(), String> {
         (**self).prepare_commit(store, members)
     }
@@ -279,8 +356,29 @@ impl<T: LedgerHooks> LedgerHooks for &'static T {
     fn rewind_pending(&self, tx: TxId, mark: usize) {
         (**self).rewind_pending(tx, mark)
     }
-    fn database_opened(&self, store: &str) {
-        (**self).database_opened(store)
+    fn database_opened(&self, store: &str, table: &TableSchema) {
+        (**self).database_opened(store, table)
+    }
+    fn forget_store(&self, store: &str) {
+        (**self).forget_store(store)
+    }
+    fn copy_chain(&self, store: &str, into: &std::path::Path) -> Result<(), String> {
+        (**self).copy_chain(store, into)
+    }
+    fn member_logs(&self, store: &str) -> Result<Vec<(String, SidecarPart)>, String> {
+        (**self).member_logs(store)
+    }
+    fn member_keys(&self, store: &str) -> Result<Vec<(String, SidecarPart)>, String> {
+        (**self).member_keys(store)
+    }
+    fn adopt_sidecars(&self, store: &str, shipped: &[std::path::PathBuf], own: &[std::path::PathBuf]) -> Result<(), String> {
+        (**self).adopt_sidecars(store, shipped, own)
+    }
+    fn claim_sidecar_dir(&self, store: &str) -> Result<std::path::PathBuf, String> {
+        (**self).claim_sidecar_dir(store)
+    }
+    fn settle_vault(&self, store: &str, table: &TableSchema, rows: &[(i64, Vec<(u32, Vec<u8>)>)]) -> Result<(), String> {
+        (**self).settle_vault(store, table, rows)
     }
     fn highest_chained_tx(&self, store: &str) -> Option<TxId> {
         (**self).highest_chained_tx(store)
@@ -293,6 +391,11 @@ impl<T: LedgerHooks> LedgerHooks for &'static T {
     }
 }
 
+/// A row's stamp, and a version of it: the transaction that wrote it, and
+/// its leaves as [`LedgerHooks::version_leaves`] gave them. A table's history
+/// is not held in memory for its check.
+pub type RetiredVersion = (i64, TxId, Vec<(u32, [u8; 32])>);
+
 /// What a ledger statement hands the hooks: the statement, and the tables
 /// and rows core read for it.
 pub struct LedgerRequest<'a> {
@@ -301,6 +404,13 @@ pub struct LedgerRequest<'a> {
     /// Each special table it is about, with every row visible now: its
     /// stamp and its stored cells by write order (read for `VERIFY` only).
     pub tables: Vec<(&'a TableSchema, Vec<(i64, Vec<(u32, Vec<u8>)>)>)>,
+    /// Every other special table of the database: the chain is the
+    /// database's, so the anchors they name are its anchors too, whichever
+    /// table the statement is about.
+    pub others: Vec<&'a TableSchema>,
+    /// For each of `tables`, the superseded and deleted versions that one
+    /// keeping its versions has ([`RetiredVersion`]). Read for `VERIFY`.
+    pub retired: Vec<Vec<RetiredVersion>>,
     /// For `SHOW LEDGER HISTORY <table> <stamp>`: every version of that row
     /// still on disk, oldest first, `(xmin, xmax, stored cells)`.
     pub versions: Vec<(u64, u64, Vec<(u32, Vec<u8>)>)>,
@@ -311,13 +421,24 @@ pub struct LedgerRequest<'a> {
     /// verifier): what a vault's change is audited at the commit of, and
     /// forgotten at the abort of (`LedgerHooks::prepare_commit`, `discard`).
     pub tx: TxId,
-    /// Whether a transaction the chain names aborted, or has not ended
-    /// (`Database::chained_tx_aborted`), or why that cannot be read; `None`
-    /// where no outcome log is at hand. A chain entry is written before its
-    /// commit, which can still fail (the replication record, a crash before
-    /// the outcome is durable): VERIFY passes over such an entry rather than
-    /// report its rows "missing".
-    pub aborted: Option<&'a (dyn Fn(TxId) -> Result<bool, String> + Sync)>,
+    /// How a transaction the chain names stands at the moment `tables` were
+    /// read ([`Chained`], `Database::ledger_moment`), or why that cannot be
+    /// told; `None` where no outcome log is at hand.
+    pub chained: Option<&'a (dyn Fn(TxId) -> Result<Chained, String> + Sync)>,
+}
+
+/// How a transaction with a chain entry stands at the moment the rows were
+/// read. The entry is written before the commit, so it alone says nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Chained {
+    /// Committed by then: its rows are to be as the chain has them.
+    Committed,
+    /// It ended without a commit (the replication record failed, a crash
+    /// before its outcome was durable): it left no rows.
+    NotCommitted,
+    /// Not over at that moment, however it ended since: what it wrote is not
+    /// among the rows, and what it deleted still is.
+    Later,
 }
 
 /// What a ledger statement returns.
@@ -415,6 +536,11 @@ pub fn keeps_versions(table: &TableSchema) -> bool {
     table.special.is_special() && HOOKS.get().is_some_and(|h| h.keeps_versions(table))
 }
 
+/// [`LedgerHooks::version_leaves`]; none without installed hooks.
+pub fn version_leaves(store: &str, table: &TableSchema, ts: i64, cells: &[(u32, &[u8])]) -> Vec<(u32, [u8; 32])> {
+    HOOKS.get().map_or_else(Vec::new, |h| h.version_leaves(store, table, ts, cells))
+}
+
 /// [`LedgerHooks::prepare_commit`] when anything in `members` is pending;
 /// nothing at all without installed hooks.
 pub fn prepare_commit(store: &str, members: &[(TxId, bool)]) -> Result<(), String> {
@@ -442,10 +568,51 @@ pub fn put_pending_back(store: &str, members: &[(TxId, bool)], kept: &[u8]) -> R
 }
 
 /// [`LedgerHooks::database_opened`]; a no-op without installed hooks.
-pub fn database_opened(store: &str) {
+pub fn database_opened(store: &str, table: &TableSchema) {
     if let Some(h) = HOOKS.get() {
-        h.database_opened(store);
+        h.database_opened(store, table);
     }
+}
+
+/// [`LedgerHooks::forget_store`]; a no-op without installed hooks.
+pub fn forget_store(store: &str) {
+    if let Some(h) = HOOKS.get() {
+        h.forget_store(store);
+    }
+}
+
+/// [`LedgerHooks::copy_chain`]; a no-op without installed hooks, which
+/// serve no ledger table.
+pub fn copy_chain(store: &str, into: &std::path::Path) -> Result<(), String> {
+    match HOOKS.get() {
+        Some(h) => h.copy_chain(store, into),
+        None => Ok(()),
+    }
+}
+
+/// [`LedgerHooks::member_logs`]; none without installed hooks.
+pub fn member_logs(store: &str) -> Result<Vec<(String, SidecarPart)>, String> {
+    HOOKS.get().map_or(Ok(Vec::new()), |h| h.member_logs(store))
+}
+
+/// [`LedgerHooks::member_keys`]; none without installed hooks.
+pub fn member_keys(store: &str) -> Result<Vec<(String, SidecarPart)>, String> {
+    HOOKS.get().map_or(Ok(Vec::new()), |h| h.member_keys(store))
+}
+
+/// [`LedgerHooks::adopt_sidecars`]; a no-op without installed hooks.
+pub fn adopt_sidecars(store: &str, shipped: &[std::path::PathBuf], own: &[std::path::PathBuf]) -> Result<(), String> {
+    HOOKS.get().map_or(Ok(()), |h| h.adopt_sidecars(store, shipped, own))
+}
+
+/// [`LedgerHooks::claim_sidecar_dir`]; [`sidecar_dir`] without installed hooks.
+pub fn claim_sidecar_dir(store: &str) -> Result<std::path::PathBuf, String> {
+    HOOKS.get().map_or_else(|| Ok(default_sidecar_dir(store)), |h| h.claim_sidecar_dir(store))
+}
+
+/// [`LedgerHooks::settle_vault`]; a no-op without installed hooks.
+pub fn settle_vault(store: &str, table: &TableSchema, rows: &[(i64, Vec<(u32, Vec<u8>)>)]) -> Result<(), String> {
+    HOOKS.get().map_or(Ok(()), |h| h.settle_vault(store, table, rows))
 }
 
 /// [`LedgerHooks::highest_chained_tx`]; `None` without installed hooks.
@@ -646,13 +813,12 @@ pub mod policy_sidecar {
 
     /// Every byte of the table's policy sidecar; empty when it has none.
     pub async fn load<S: StorageIO>(schema_io: &Arc<S>) -> std::io::Result<Vec<u8>> {
-        let io = schema_io
-            .create_new(crate::core::torn_tail::sidecar_name(&**schema_io, SUFFIX))
-            .await;
+        let file = crate::core::torn_tail::sidecar_name(&**schema_io, SUFFIX);
+        let io = crate::core::torn_tail::open_sidecar(&**schema_io, file.clone()).await?;
         let len = io.get_len().await;
         let mut bytes = vec![0u8; len as usize];
         if len > 0 {
-            io.read_data_into_buffer(&mut 0, &mut bytes).await?;
+            io.read_data_into_buffer(&mut 0, &mut bytes).await.map_err(|e| crate::core::torn_tail::unread(&file, &e))?;
         }
         Ok(bytes)
     }

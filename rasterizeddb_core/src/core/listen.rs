@@ -28,6 +28,75 @@ pub(crate) fn login_time() -> std::time::Duration {
 tokio::task_local! {
     /// The running connection while it has not logged in.
     static ARRIVAL: std::cell::RefCell<Option<crate::core::arrivals::Arrival>>;
+    /// The end of the running connection.
+    static CONNECTION_END: std::sync::Arc<ConnectionEnd>;
+}
+
+/// Whether a connection is ended by the server ([`end_sessions_of`]), and
+/// the task to wake for it.
+#[derive(Default)]
+struct ConnectionEnd {
+    ended: std::sync::atomic::AtomicBool,
+    task: futures::task::AtomicWaker,
+}
+
+/// The connections logged in to a database that can be dropped, by its id
+/// and a number of their own.
+static ATTACHED: parking_lot::Mutex<std::collections::BTreeMap<(u64, u64), std::sync::Arc<ConnectionEnd>>> =
+    parking_lot::Mutex::new(std::collections::BTreeMap::new());
+
+/// One connection in [`ATTACHED`], out of it when dropped.
+struct Listed((u64, u64));
+
+impl Listed {
+    /// The running connection, logged in to the database `id`. `None` for a
+    /// login no connection of these ports made.
+    fn new(id: u64) -> Option<Listed> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let end = CONNECTION_END.try_with(|end| end.clone()).ok()?;
+        let key = (id, NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+        ATTACHED.lock().insert(key, end);
+        Some(Listed(key))
+    }
+}
+
+impl Drop for Listed {
+    fn drop(&mut self) {
+        ATTACHED.lock().remove(&self.0);
+    }
+}
+
+/// Ends the connections of these ports that are logged in to the database
+/// `id`, as `DROP DATABASE … WITH (FORCE)` ends its SQL sessions: each stops
+/// where it waits ([`until_ended`]) and is closed. How many there were.
+pub(crate) fn end_sessions_of(id: u64) -> usize {
+    let ends: Vec<_> = ATTACHED.lock().range((id, 0)..=(id, u64::MAX)).map(|(_, end)| end.clone()).collect();
+    for end in &ends {
+        end.ended.store(true, std::sync::atomic::Ordering::Release);
+        end.task.wake();
+    }
+    ends.len()
+}
+
+/// What the running connection does for its client, stopped where it waits
+/// once the server ends the connection ([`end_sessions_of`]): `None`. Only
+/// this is stopped, not the connection, which then leaves its subscriptions
+/// and queues as it does when its client goes.
+pub(crate) async fn until_ended<F: std::future::Future>(serving: F) -> Option<F::Output> {
+    let end = CONNECTION_END.try_with(|end| end.clone()).unwrap_or_default();
+    let mut serving = std::pin::pin!(serving);
+    std::future::poll_fn(|cx| {
+        if let std::task::Poll::Ready(out) = serving.as_mut().poll(cx) {
+            return std::task::Poll::Ready(Some(out));
+        }
+        // Before the flag is read: an end between the two wakes it.
+        end.task.register(cx.waker());
+        match end.ended.load(std::sync::atomic::Ordering::Acquire) {
+            true => std::task::Poll::Ready(None),
+            false => std::task::Poll::Pending,
+        }
+    })
+    .await
 }
 
 /// `connection` of `peer`, counted among its address's connections that have
@@ -41,6 +110,7 @@ pub(crate) fn arriving<F: std::future::Future>(
     let from = crate::core::arrivals::address_of(peer);
     let arrival = crate::core::arrivals::arrive(from, port)?;
     let connection = ARRIVAL.scope(std::cell::RefCell::new(Some(arrival)), connection);
+    let connection = CONNECTION_END.scope(Default::default(), connection);
     Some(crate::core::arrivals::FROM.scope(from, connection))
 }
 
@@ -142,7 +212,8 @@ pub async fn bind(addr: &str, port: Option<u16>, socket: Option<&SocketSpec>) ->
     }
 
     let tcp = match port {
-        Some(port) => Some(TcpListener::bind((addr, port)).await?),
+        Some(port) if addr.contains(':') && !addr.starts_with('[') => Some(rastcp::bind::tcp(&format!("[{addr}]:{port}")).await?),
+        Some(port) => Some(rastcp::bind::tcp(&format!("{addr}:{port}")).await?),
         None => None,
     };
 
@@ -356,7 +427,58 @@ pub async fn tls_accept(
     }
 }
 
-/// Accepts connections until a listener fails, running each on one of
+/// Connections being served by the protocols of this module's callers.
+static LIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// One connection counted in [`LIVE`], from its accept to its end.
+pub struct LiveConnection(());
+
+impl LiveConnection {
+    #[allow(clippy::new_without_default)]
+    pub fn new() -> LiveConnection {
+        LIVE.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        LiveConnection(())
+    }
+}
+
+impl Drop for LiveConnection {
+    fn drop(&mut self) {
+        LIVE.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+/// Waits, at most `limit`, for the connections these protocols still serve
+/// once their accept loops ended ([`end_connections`]). Returns how many are
+/// left.
+pub async fn drain(limit: std::time::Duration) -> usize {
+    let deadline = tokio::time::Instant::now() + limit;
+    loop {
+        let left = LIVE.load(std::sync::atomic::Ordering::Acquire);
+        if left == 0 || tokio::time::Instant::now() >= deadline {
+            return left;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
+/// At a stop, after the accept loop: every connection of `listeners` runs
+/// what its client had sent and ends. Waits until all have, for the caller to
+/// keep its I/O threads until then ([`drain`] bounds the process's wait).
+pub async fn end_connections(listeners: &Listeners, name: &str) {
+    #[cfg(unix)]
+    {
+        let ports: Vec<u16> = listeners.tcp_port().into_iter().collect();
+        let paths: Vec<std::path::PathBuf> = listeners.socket_path().into_iter().collect();
+        if let Err(e) = rastcp::handover::end_reads(&ports, &paths) {
+            log::warn!("{name}: the open connections are cut at the end of the process: {e}");
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (listeners, name);
+    drain(std::time::Duration::from_secs(365 * 24 * 3600)).await;
+}
+
+/// Accepts connections until a listener fails or the process stops, running each on one of
 /// `threads` I/O threads named `<name>-io-<n>`. `handler` is called on the
 /// connection's own thread, inside its runtime.
 pub async fn serve_per_core<F, Fut>(
@@ -372,7 +494,7 @@ where
     let threads = threads.max(1);
     let mut workers = Vec::with_capacity(threads);
     for i in 0..threads {
-        let (tx, mut rx) = mpsc::unbounded_channel::<(StdSock, String)>();
+        let (tx, mut rx) = mpsc::unbounded_channel::<(StdSock, String, LiveConnection)>();
         let handler = handler.clone();
         let label = name.to_string();
         std::thread::Builder::new().name(format!("{name}-io-{i}")).spawn(move || {
@@ -385,10 +507,13 @@ where
             };
             let local = tokio::task::LocalSet::new();
             local.block_on(&runtime, async move {
-                while let Some((socket, peer)) = rx.recv().await {
+                while let Some((socket, peer, live)) = rx.recv().await {
                     let Ok(socket) = Sock::from_std(socket) else { continue };
                     if let Some(connection) = arriving(&peer, name, handler(socket, peer.clone())) {
-                        tokio::task::spawn_local(connection);
+                        tokio::task::spawn_local(async move {
+                            let _live = live;
+                            connection.await;
+                        });
                     }
                 }
             });
@@ -397,12 +522,18 @@ where
     }
     let mut next = 0usize;
     loop {
-        let (socket, peer) = listeners.accept().await?;
-        if let Err(refused) = workers[next % threads].send((socket, peer)) {
+        let (socket, peer) = tokio::select! {
+            biased;
+            _ = crate::shutdown::stopping() => break,
+            accepted = listeners.accept() => accepted?,
+        };
+        if let Err(refused) = workers[next % threads].send((socket, peer, LiveConnection::new())) {
             log::error!("{name}: I/O thread {} is gone; refusing a connection from {}", next % threads, refused.0.1);
         }
         next = next.wrapping_add(1);
     }
+    end_connections(&listeners, name).await;
+    Ok(())
 }
 
 /// One I/O thread per CPU this process may run on, unless `threads` says.
@@ -506,6 +637,8 @@ pub struct LoggedIn {
 /// under it, and one of its connections (`core::tenant_limits`).
 #[derive(Default)]
 pub struct Attached {
+    /// Out of the list before the database counts it as gone.
+    _listed: Option<Listed>,
     _session: Option<crate::core::database::catalog::SessionGuard>,
     _place: crate::core::tenant_limits::Place,
 }
@@ -583,7 +716,8 @@ pub async fn login(
     let process_admin = superuser
         && rclite::Arc::ptr_eq(&database, &served.default)
         && crate::core::policy_hooks::tenancy().is_process_admin(&ctx);
-    let session = Attached { _session: session, _place: opened.place };
+    let listed = session.as_ref().and_then(|_| Listed::new(database.id));
+    let session = Attached { _listed: listed, _session: session, _place: opened.place };
     Ok(LoggedIn { database, role: role_name, superuser, process_admin, session })
 }
 
@@ -635,11 +769,17 @@ impl<T> PerDatabase<T> {
 /// plain role of `acme` only.
 #[cfg(test)]
 pub(crate) async fn test_served() -> Served {
+    test_served_in(None).await
+}
+
+/// [`test_served`], its databases in the directory `root`.
+#[cfg(test)]
+pub(crate) async fn test_served_in(root: Option<&str>) -> Served {
     use crate::core::database::catalog::DatabaseCatalog;
     use crate::core::rql::{executor, lexer_s1::recognize_query_purpose};
     let _ = crate::MAX_PERMITS_THREADS.set(4);
     let _ = crate::BATCH_SIZE.set(10_000);
-    let catalog = DatabaseCatalog::open(None, crate::core::database::DEFAULT_DATABASE_NAME).await.expect("a catalogue");
+    let catalog = DatabaseCatalog::open(root, crate::core::database::DEFAULT_DATABASE_NAME).await.expect("a catalogue");
     let default = catalog.get(catalog.default_name()).expect("the default database");
     crate::auth::ensure_role_catalogue(&default, "root", Some("rootpw"), crate::auth::AuthMethod::ScramSha256)
         .await
@@ -698,6 +838,43 @@ mod tests {
             7
         });
         assert_eq!(connection.expect("this machine may have many").await, 7);
+    }
+
+    /// A forced `DROP DATABASE` ends the connections logged in to that
+    /// database, and gives back what they hold of it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_dropped_databases_connections_are_ended() {
+        let served = test_served().await;
+        let catalog = served.catalog.clone().unwrap();
+        let connection = |user: &'static str, password: &'static str| {
+            let (served, main) = (served.clone(), tokio::runtime::Handle::current());
+            let connection = arriving("127.0.0.1:1", "test", async move {
+                let mut session = Attached::default();
+                let ended = until_ended(async {
+                    session = login(&served, &main, user, password, "test", None).await.expect(user).session;
+                    // As one that waits for its client's next command.
+                    std::future::pending::<()>().await
+                });
+                let ended = ended.await;
+                assert!(session._session.is_some() || user == "root", "attached until it has cleaned up");
+                ended
+            });
+            tokio::spawn(connection.expect("this machine may have many"))
+        };
+        let (one, two, other) = (connection("clerk@acme", "clerkpw"), connection("clerk@acme", "clerkpw"), connection("root", "rootpw"));
+        for _ in 0..500 {
+            if catalog.sessions_of("acme") == 2 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(catalog.sessions_of("acme"), 2);
+        catalog.drop_database_force("acme", &served.default.name).await.unwrap();
+        for ended in [one, two] {
+            assert_eq!(ended.await.unwrap(), None, "ended by the server");
+        }
+        assert!(!other.is_finished(), "another database's goes on");
+        other.abort();
     }
 
     /// The turn a login waits for is the name's it gave, found or not.

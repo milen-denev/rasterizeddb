@@ -55,7 +55,7 @@ use rclite::Arc;
 use crate::core::database::Database;
 use crate::core::row::schema::{SchemaField, TableSchema};
 use crate::core::rql::{
-    check, column_default, foreign_key, generated, json_map, nullable, path_index, type_modifier,
+    check, column_default, foreign_key, generated, json_map, nullable, path_index, stored_calls, type_modifier,
     unique_key,
 };
 use crate::core::storage_providers::backend::DbStorageProvider;
@@ -72,29 +72,33 @@ struct Sidecar {
     stride: u64,
     raw: Vec<Vec<u8>>,
     dirty: std::collections::BTreeSet<usize>,
+    /// How many of `raw` the file has; the others go to its end.
+    kept: usize,
 }
 
 impl Sidecar {
     /// `<schema file stem>_<suffix>`, as every sidecar module names its file.
-    async fn read(io_schema: &Arc<DbStorageProvider>, suffix: &str, stride: u64) -> Sidecar {
+    async fn read(io_schema: &Arc<DbStorageProvider>, suffix: &str, stride: u64) -> Result<Sidecar, String> {
         let name = format!("{}_{}", io_schema.get_name().replace(".db", ""), suffix);
-        let io = io_schema.create_new(name).await;
+        let io = crate::core::torn_tail::open_sidecar(&**io_schema, name).await.map_err(|e| e.to_string())?;
         let len = io.get_len().await;
         let mut raw = Vec::new();
         for i in 0..len / stride {
             let mut position = i * stride;
             let mut buffer = vec![0u8; stride as usize];
-            if io.read_data_into_buffer(&mut position, &mut buffer).await.is_err() {
+            // An edit of the records that did read would leave the rest.
+            if !crate::core::torn_tail::read_record(&io, &mut position, &mut buffer).await.map_err(|e| e.to_string())? {
                 break;
             }
             raw.push(buffer);
         }
-        Sidecar {
+        Ok(Sidecar {
             io,
             stride,
+            kept: raw.len(),
             raw,
             dirty: Default::default(),
-        }
+        })
     }
 
     fn set(&mut self, i: usize, bytes: Vec<u8>) {
@@ -108,10 +112,21 @@ impl Sidecar {
     /// Logs every rewritten record under `txn`; the last token handed back.
     async fn write(&self, txn: u64) -> u64 {
         let mut token = 0;
-        for &i in &self.dirty {
+        for &i in self.dirty.range(..self.kept) {
             let t = self
                 .io
                 .write_data_txn(txn, i as u64 * self.stride, &self.raw[i])
+                .await;
+            if t != 0 {
+                token = t;
+            }
+        }
+        // The new ones in one write: the file is as long as it was until the
+        // transaction commits.
+        if self.raw.len() > self.kept {
+            let t = self
+                .io
+                .write_data_txn(txn, self.kept as u64 * self.stride, &self.raw[self.kept..].concat())
                 .await;
             if t != 0 {
                 token = t;
@@ -129,6 +144,42 @@ trait LastWins: Sized + Clone {
     fn set_key(&mut self, key: &str);
     fn deleted(&self) -> bool;
     fn set_deleted(&mut self);
+    /// Every record of the file, one for each of `raw`.
+    fn decode_all(raw: &[Vec<u8>]) -> Vec<Option<Self>> {
+        raw.iter().map(|r| Self::decode(r)).collect()
+    }
+    /// The records that have to stand before this one's own.
+    fn pieces(&self) -> Vec<Vec<u8>> {
+        Vec::new()
+    }
+}
+
+impl LastWins for check::CheckConstraint {
+    fn decode(raw: &[u8]) -> Option<Self> {
+        check::CheckConstraint::from_vec(raw).ok()
+    }
+    fn encode(&self) -> Vec<u8> {
+        self.into_vec()
+    }
+    fn key(&self) -> &str {
+        &self.name
+    }
+    fn set_key(&mut self, key: &str) {
+        self.name = key.to_string();
+    }
+    fn deleted(&self) -> bool {
+        self.is_deleted
+    }
+    fn set_deleted(&mut self) {
+        self.is_deleted = true;
+    }
+    fn decode_all(raw: &[Vec<u8>]) -> Vec<Option<Self>> {
+        let mut pieces = check::Pieces::default();
+        raw.iter().map(|r| pieces.read(r).and_then(Result::ok)).collect()
+    }
+    fn pieces(&self) -> Vec<Vec<u8>> {
+        check::CheckConstraint::pieces(self)
+    }
 }
 
 macro_rules! last_wins {
@@ -159,7 +210,6 @@ last_wins!(column_default::ColumnDefault, column);
 last_wins!(generated::GeneratedColumn, column);
 last_wins!(type_modifier::TypeModifier, column);
 last_wins!(json_map::JsonColumn, column);
-last_wins!(check::CheckConstraint, name);
 last_wins!(path_index::PathIndex, name);
 
 /// The edits of [`LastWins`] records, on one sidecar.
@@ -169,10 +219,10 @@ struct Keyed<T: LastWins> {
 }
 
 impl<T: LastWins> Keyed<T> {
-    async fn read(io_schema: &Arc<DbStorageProvider>, suffix: &str, stride: u64) -> Self {
-        let file = Sidecar::read(io_schema, suffix, stride).await;
-        let records = file.raw.iter().map(|r| T::decode(r)).collect();
-        Keyed { file, records }
+    async fn read(io_schema: &Arc<DbStorageProvider>, suffix: &str, stride: u64) -> Result<Self, String> {
+        let file = Sidecar::read(io_schema, suffix, stride).await?;
+        let records = T::decode_all(&file.raw);
+        Ok(Keyed { file, records })
     }
 
     fn last(&self, key: &str) -> Option<usize> {
@@ -201,8 +251,29 @@ impl<T: LastWins> Keyed<T> {
     }
 
     fn put(&mut self, i: usize, record: T) {
+        let pieces = record.pieces();
+        if !pieces.is_empty() {
+            return self.append(i, pieces, record);
+        }
         self.file.set(i, record.encode());
         self.records[i] = Some(record);
+    }
+
+    /// [`put`](Self::put) for a record of several, which may be more than
+    /// stand before `i`: they go to the end of the file, and what `i` held
+    /// is retired.
+    fn append(&mut self, i: usize, pieces: Vec<Vec<u8>>, record: T) {
+        if let Some(mut old) = self.records[i].take() {
+            old.set_deleted();
+            self.file.set(i, old.encode());
+            self.records[i] = Some(old);
+        }
+        for piece in pieces {
+            self.file.raw.push(piece);
+            self.records.push(None);
+        }
+        self.file.raw.push(record.encode());
+        self.records.push(Some(record));
     }
 
     /// `key` loads as absent.
@@ -252,8 +323,8 @@ struct Listed<T> {
 }
 
 impl Listed<unique_key::UniqueKey> {
-    async fn read(io_schema: &Arc<DbStorageProvider>) -> Self {
-        let file = Sidecar::read(io_schema, "UK.db", unique_key::UNIQUE_KEY_SIZE).await;
+    async fn read(io_schema: &Arc<DbStorageProvider>) -> Result<Self, String> {
+        let file = Sidecar::read(io_schema, "UK.db", unique_key::UNIQUE_KEY_SIZE).await?;
         let mut records: Vec<Option<unique_key::UniqueKey>> =
             file.raw.iter().map(|r| unique_key::UniqueKey::from_vec(r).ok()).collect();
         // A partial key's own record holds only its flag (`predicate:
@@ -270,7 +341,7 @@ impl Listed<unique_key::UniqueKey> {
                 k.predicate = Some(text);
             }
         }
-        Listed { file, records }
+        Ok(Listed { file, records })
     }
     fn put(&mut self, i: usize, record: unique_key::UniqueKey) {
         self.file.set(i, record.into_vec());
@@ -288,10 +359,10 @@ impl Listed<unique_key::UniqueKey> {
 }
 
 impl Listed<foreign_key::ForeignKeyRecord> {
-    async fn read(io_schema: &Arc<DbStorageProvider>) -> Self {
-        let file = Sidecar::read(io_schema, "FK.db", foreign_key::FOREIGN_KEY_SIZE).await;
+    async fn read(io_schema: &Arc<DbStorageProvider>) -> Result<Self, String> {
+        let file = Sidecar::read(io_schema, "FK.db", foreign_key::FOREIGN_KEY_SIZE).await?;
         let records = file.raw.iter().map(|r| foreign_key::ForeignKeyRecord::from_vec(r).ok()).collect();
-        Listed { file, records }
+        Ok(Listed { file, records })
     }
     fn put(&mut self, i: usize, record: foreign_key::ForeignKeyRecord) {
         self.file.set(i, record.into_vec());
@@ -327,13 +398,13 @@ struct Fields {
 }
 
 impl Fields {
-    async fn read(io_schema: &Arc<DbStorageProvider>) -> Self {
+    async fn read(io_schema: &Arc<DbStorageProvider>) -> Result<Self, String> {
         let stride = SchemaField::new(String::new(), crate::core::db_type::DbType::I32, 4, 0, 0, false)
             .into_vec()
             .len() as u64;
-        let file = Sidecar::read(io_schema, "FIELDS.db", stride).await;
+        let file = Sidecar::read(io_schema, "FIELDS.db", stride).await?;
         let records = file.raw.iter().map(|r| SchemaField::from_vec(r).ok()).collect();
-        Fields { file, records }
+        Ok(Fields { file, records })
     }
 
     fn find(&self, name: &str, deleted: bool) -> Vec<usize> {
@@ -489,7 +560,7 @@ async fn other_foreign_keys(
     database: &Arc<Database>,
     table: &str,
     columns: &[&str],
-) -> Vec<(String, Arc<DbStorageProvider>, Listed<foreign_key::ForeignKeyRecord>)> {
+) -> Result<Vec<(String, Arc<DbStorageProvider>, Listed<foreign_key::ForeignKeyRecord>)>, String> {
     let ios: Vec<(String, Arc<DbStorageProvider>)> = database
         .fk_children_on(table, Some(columns))
         .into_iter()
@@ -498,10 +569,10 @@ async fn other_foreign_keys(
         .collect();
     let mut out = Vec::new();
     for (name, io) in ios {
-        let fks = Listed::<foreign_key::ForeignKeyRecord>::read(&io).await;
+        let fks = Listed::<foreign_key::ForeignKeyRecord>::read(&io).await?;
         out.push((name, io, fks));
     }
-    out
+    Ok(out)
 }
 
 /// The key of `column`'s `character(n)` record in the type-modifier sidecar.
@@ -523,12 +594,15 @@ fn varchar_key(column: &str) -> String {
 /// Its compression too (`type_modifier::COMPRESSION_MARKER`): a renamed
 /// column keeps storing its values compressed, and a column added under a
 /// dropped one's name does not inherit it.
-fn other_marker_keys(column: &str) -> [String; 4] {
+///
+/// And that it is of the table's replica identity.
+fn other_marker_keys(column: &str) -> [String; 5] {
     [
         format!("{}{}", type_modifier::PRECISION_MARKER, column),
         format!("{}{}", type_modifier::ELEMENT_MARKER, column),
         format!("{}{}", type_modifier::COMPRESSION_MARKER, column),
         format!("{}{}", type_modifier::DICTIONARY_MARKER, column),
+        format!("{}{}", crate::core::rql::replica_identity::COLUMN_MARKER, column),
     ]
 }
 
@@ -545,17 +619,17 @@ struct Declarations {
 }
 
 impl Declarations {
-    async fn read(io: &Arc<DbStorageProvider>) -> Self {
-        Declarations {
-            defaults: Keyed::read(io, "DEF.db", column_default::COLUMN_DEFAULT_SIZE).await,
-            generated: Keyed::read(io, "GEN.db", generated::GENERATED_SIZE).await,
-            modifiers: Keyed::read(io, "TYP.db", type_modifier::TYPE_MODIFIER_SIZE).await,
-            json: Keyed::read(io, "JSON.db", json_map::JSON_COLUMN_SIZE).await,
-            checks: Keyed::read(io, "CHK.db", check::CHECK_SIZE).await,
-            paths: Keyed::read(io, "PIX.db", path_index::PATH_INDEX_SIZE).await,
-            unique: Listed::<unique_key::UniqueKey>::read(io).await,
-            foreign: Listed::<foreign_key::ForeignKeyRecord>::read(io).await,
-        }
+    async fn read(io: &Arc<DbStorageProvider>) -> Result<Self, String> {
+        Ok(Declarations {
+            defaults: Keyed::read(io, "DEF.db", column_default::COLUMN_DEFAULT_SIZE).await?,
+            generated: Keyed::read(io, "GEN.db", generated::GENERATED_SIZE).await?,
+            modifiers: Keyed::read(io, "TYP.db", type_modifier::TYPE_MODIFIER_SIZE).await?,
+            json: Keyed::read(io, "JSON.db", json_map::JSON_COLUMN_SIZE).await?,
+            checks: Keyed::read(io, "CHK.db", check::CHECK_SIZE).await?,
+            paths: Keyed::read(io, "PIX.db", path_index::PATH_INDEX_SIZE).await?,
+            unique: Listed::<unique_key::UniqueKey>::read(io).await?,
+            foreign: Listed::<foreign_key::ForeignKeyRecord>::read(io).await?,
+        })
     }
 
     fn into_files(self) -> Vec<Sidecar> {
@@ -588,8 +662,19 @@ impl Declarations {
         for key in other_marker_keys(name) {
             self.modifiers.retire(&key);
         }
+        for key in self.not_null_keys(name) {
+            self.modifiers.retire(&key);
+        }
         self.json.retire(name);
         self.retire_constraints(table, name, fields);
+    }
+
+    /// The keys of the records that name `column`'s `NOT NULL`.
+    fn not_null_keys(&self, column: &str) -> Vec<String> {
+        let of = |m: &type_modifier::TypeModifier| {
+            crate::core::rql::not_null_names::of_key(&m.column).is_some_and(|(c, _)| named(c, column))
+        };
+        self.modifiers.live_all().into_iter().filter(of).map(|m| m.column).collect()
     }
 
     /// Retires the UNIQUE keys, this table's foreign keys, CHECKs, path
@@ -615,7 +700,10 @@ impl Declarations {
             }
         }
         for c in self.checks.live_all() {
-            if mentions(&c.expression, table, name) && !check_compiles(&c.expression, fields) {
+            // Named by the client's text alone: an argument the function's
+            // body did not use, which its next body may.
+            let argument = c.written.as_deref().is_some_and(|w| mentions(w, table, name) && !mentions(&c.expression, table, name));
+            if argument || (mentions(&c.expression, table, name) && !check_compiles(&c.expression, fields)) {
                 self.checks.retire(&c.name);
             }
         }
@@ -673,9 +761,9 @@ pub(crate) async fn retire_for_new_column(
     name: &str,
 ) -> Result<(bool, Vec<String>), String> {
     let fields = visible(schema);
-    let mut decl = Declarations::read(io_schema).await;
+    let mut decl = Declarations::read(io_schema).await?;
     decl.retire_leftovers(table, name, &fields);
-    let mut others = other_foreign_keys(database, table, &[name]).await;
+    let mut others = other_foreign_keys(database, table, &[name]).await?;
     retire_parent_side(&mut others, table, name);
     let header = schema
         .primary_key
@@ -717,8 +805,8 @@ pub(crate) async fn drop_column(
     // commit): their keys are gone to it, and hold nothing back.
     dropped: &[String],
 ) -> Result<Vec<String>, String> {
-    let mut decl = Declarations::read(io_schema).await;
-    let mut others = other_foreign_keys(database, table, &[name]).await;
+    let mut decl = Declarations::read(io_schema).await?;
+    let mut others = other_foreign_keys(database, table, &[name]).await?;
     others.retain(|(owner, _, _)| !dropped.iter().any(|d| d.eq_ignore_ascii_case(owner)));
 
     let depends = |fk: &foreign_key::ForeignKeyRecord| {
@@ -747,7 +835,7 @@ pub(crate) async fn drop_column(
         ));
     }
 
-    let mut fields = Fields::read(io_schema).await;
+    let mut fields = Fields::read(io_schema).await?;
     let live = fields.find(name, false);
     if live.is_empty() {
         return Err(format!("column '{}' does not exist", name));
@@ -812,16 +900,17 @@ pub(crate) async fn drop_column(
 
 /// `ALTER COLUMN name TYPE timestamp` or `TYPE timestamptz` on a column of
 /// the other: the field record's `without_time_zone` flag rewritten, in one
-/// log transaction. No row changes. The two are the same eight bytes, and the
-/// session time zone is UTC, so PostgreSQL's conversion between them keeps
-/// every value's microseconds as they are.
+/// log transaction. No row changes: the two are the same eight bytes, and in
+/// a session whose zone is UTC PostgreSQL's conversion between them keeps
+/// every value's microseconds as they are. Another session's rows are
+/// rewritten instead (`executor::retype_using`).
 pub(crate) async fn set_time_zone(
     table: &str,
     io_schema: &Arc<DbStorageProvider>,
     name: &str,
     without_time_zone: bool,
 ) -> Result<Vec<String>, String> {
-    let mut fields = Fields::read(io_schema).await;
+    let mut fields = Fields::read(io_schema).await?;
     let live = fields.find(name, false);
     if live.is_empty() {
         return Err(format!("column '{}' does not exist", name));
@@ -864,7 +953,7 @@ pub(crate) async fn rename_column(
     from: &str,
     to: &str,
 ) -> Result<Vec<String>, String> {
-    let filtered: String = to.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+    let filtered: String = to.chars().filter(|c| c.is_alphanumeric() || *c == '_').collect();
     if filtered != to || to.is_empty() {
         return Err(format!("column name '{}' contains characters that cannot be stored", to));
     }
@@ -900,8 +989,8 @@ pub(crate) async fn rename_column(
         })
         .collect();
 
-    let mut decl = Declarations::read(io_schema).await;
-    let mut others = other_foreign_keys(database, table, &[from, to]).await;
+    let mut decl = Declarations::read(io_schema).await?;
+    let mut others = other_foreign_keys(database, table, &[from, to]).await?;
 
     // Leftovers under `to` first: they name a column no live field has.
     decl.retire_leftovers(table, to, &before);
@@ -918,6 +1007,15 @@ pub(crate) async fn rename_column(
     decl.modifiers.move_key(&varchar_key(from), &varchar_key(to));
     for (old, new) in other_marker_keys(from).into_iter().zip(other_marker_keys(to)) {
         decl.modifiers.move_key(&old, &new);
+    }
+    // The name a client gave its `NOT NULL`. (A derived one follows the
+    // column, as an inline UNIQUE's does.)
+    for old in decl.not_null_keys(from) {
+        let name = crate::core::rql::not_null_names::of_key(&old).map(|(_, name)| name.to_string());
+        match name.and_then(|name| crate::core::rql::not_null_names::record(to, &name)) {
+            Some(record) => decl.modifiers.move_key(&old, &record.column),
+            None => decl.modifiers.retire(&old),
+        }
     }
     decl.json.move_key(from, to);
     // The companion's generation record and the unique keys over it.
@@ -999,10 +1097,15 @@ pub(crate) async fn rename_column(
     }
     for c in decl.checks.live_all() {
         let expression = rewrite(&c.expression);
-        if expression == c.expression {
+        // The client's text follows as well: a call of a function in it is
+        // resolved from there (`stored_calls`).
+        let written = c.written.as_deref().map(&rewrite);
+        // An enum's or a domain's check names the column it types.
+        let typed = crate::core::rql::user_types::renamed_type_check(&c.name, &c.expression, &before, from, to);
+        if expression == c.expression && written == c.written && typed.is_none() {
             continue;
         }
-        if expression.len() > check::MAX_EXPRESSION_LEN {
+        if stored_calls::stored_len(&expression, written.as_deref()) > check::MAX_EXPRESSION_LEN {
             return Err(format!(
                 "cannot rename column {from} to {to}: check constraint {} would exceed {} characters",
                 c.name,
@@ -1017,13 +1120,25 @@ pub(crate) async fn rename_column(
             ));
         }
         let name = c.name.clone();
-        decl.checks.replace(
-            &name,
-            check::CheckConstraint {
-                expression,
-                ..c
-            },
-        );
+        let entry = check::CheckConstraint {
+            name: typed.unwrap_or_else(|| name.clone()),
+            expression,
+            written,
+            ..c
+        };
+        // Over the last record of the new name, if a column had it before.
+        match decl.checks.last(&entry.name) {
+            Some(at) if !named(&entry.name, &name) => {
+                decl.checks.put(at, entry);
+                decl.checks.retire(&name);
+            }
+            None => {
+                decl.checks.replace(&name, entry);
+                // An older record of the old name is not to load again.
+                decl.checks.retire(&name);
+            }
+            _ => decl.checks.replace(&name, entry),
+        }
     }
     // Generation expressions of the *other* live columns. One filed under
     // `to` or under a dead name is a leftover, never rewritten to read the
@@ -1040,10 +1155,13 @@ pub(crate) async fn rename_column(
             continue;
         }
         let expression = rewrite(&g.expression);
-        if expression == g.expression {
+        // The client's text follows as well: a call of a function in it is
+        // resolved from there (`stored_calls`).
+        let written = g.written.as_deref().map(&rewrite);
+        if expression == g.expression && written == g.written {
             continue;
         }
-        if expression.len() > generated::MAX_EXPRESSION_LEN {
+        if stored_calls::stored_len(&expression, written.as_deref()) > generated::MAX_EXPRESSION_LEN {
             return Err(format!(
                 "cannot rename column {from} to {to}: the expression of generated column {} would \
                  exceed {} characters",
@@ -1063,6 +1181,7 @@ pub(crate) async fn rename_column(
             &column,
             generated::GeneratedColumn {
                 expression,
+                written,
                 ..g
             },
         );
@@ -1086,7 +1205,7 @@ pub(crate) async fn rename_column(
     }
 
     // The field and its companion, and dead fields holding either name.
-    let mut fields = Fields::read(io_schema).await;
+    let mut fields = Fields::read(io_schema).await?;
     let (old_flag, new_flag) = (nullable::flag_column_name(from), nullable::flag_column_name(to));
     fields.retire_dead(to)?;
     fields.retire_dead(&new_flag)?;
@@ -1179,7 +1298,7 @@ pub(crate) async fn retarget_parent(
     // Grouped by directory, one transaction each.
     let mut groups: BTreeMap<String, Vec<(String, Arc<DbStorageProvider>, Sidecar)>> = BTreeMap::new();
     for (name, io) in ios {
-        let mut fks = Listed::<foreign_key::ForeignKeyRecord>::read(&io).await;
+        let mut fks = Listed::<foreign_key::ForeignKeyRecord>::read(&io).await?;
         for i in 0..fks.records.len() {
             if let Some(mut fk) = fks.records[i].clone()
                 && !fk.is_deleted

@@ -62,7 +62,7 @@ lenient by default because the default suits development and single nodes.
 | `--memory-limit 90%` | a runaway aggregate, sort or result fails (`53200`) instead of the kernel's out-of-memory killer ending the server and every session: past the limit it first drops the query cache and hands freed pages back, which costs cache misses rather than a statement (and is all it can do when no statement runs); still past it, the client statement holding the most (by what its scans and groups charged) is ended, and a second later every one if memory has not come down | the charge is an estimate taken per scan batch, so a statement whose memory is elsewhere may be missed (the oldest is chosen when none charged); one thread reads the process's memory (without mapped files) ten times a second. Statements of 1 MiB and more, and reads of rows that large, wait for memory under this limit before they start, up to 30 s, then fail with `53200`; `RDB_LARGE_MESSAGE_ROOM=0` turns that off |
 | `--memory-guard-drop-caches on` (the default) | past `--memory-limit` the query cache is dropped and freed pages handed back before any statement is ended | queries the cache would have answered scan again until it refills; `off` ends a statement at once instead |
 | `--query-cache-bytes SIZE` (default automatic) | the query cache holds at most this; automatic is 256 MiB, or a sixteenth of the memory the process may use when that is less (about 120 MiB on a 2 GB machine) | a smaller cache answers fewer repeated predicates from memory |
-| `--statement-memory 1GiB` (not in the profile) | one statement cannot hold more than this: past it, it fails with `53200` before memory runs short for everyone. Per session `SET statement_memory = '256MB'`, per role `ALTER ROLE app SET statement_memory = '256MB'`, per connection `options=-c statement_memory=256MB`; `0` is off | a statement that needs more fails instead of running; the charge is an estimate per scan batch and per 1024 groups |
+| `--statement-memory 1GiB` (not in the profile) | one statement cannot hold more than this: past it, it fails with `53200` before memory runs short for everyone. Per session `SET statement_memory = '256MB'`, per role `ALTER ROLE app SET statement_memory = '256MB'`, per connection `options=-c statement_memory=256MB`; `0` is off | a statement that needs more fails instead of running; the charge is an estimate per scan batch, per 1024 groups and per 256 rows an `UPDATE` or `DELETE` writes |
 | `--profile mission-critical` | all of the above at once, where not given explicitly (docs/profiles.md) | the sum of the above |
 
 Example:
@@ -93,13 +93,19 @@ writes.
 | backup verification | `rdb_backup_verify_last_ok` = 0, `_last_timestamp_seconds` old | any failure, or none in 2 intervals |
 | disk under the write floor | `/readyz` 503, `rdb_write_floor_low` = 1, `rdb_write_floor_free_bytes`, client `53100` | at once: free space or grow the disk; writes resume within a second |
 | statements ended for memory | `rdb_memory_guard_cancels_total`, `rdb_memory_resident_bytes` near `rdb_memory_limit_bytes`, client `53200` | any: find the statement in the log and narrow it |
+| JavaScript workers ended | `rdb_js_workers_ended_total{why="crash"}`, client `38000` | any crash: the server log names the function and the database |
 | checkpoints failing | `rdb_wal_checkpoints_failed_total` | sustained growth (the log is not shrinking) |
 | a panic | server log `panic at …` | any: report it with the backtrace |
 | a disk failing slowly | `rdb_wal_syncs_slow_total` growing, `rdb_wal_sync_max_seconds` in seconds, `rdb_wal_sync_seconds_total / rdb_wal_syncs_total` (mean fsync) rising | check the device (smartctl, kernel log) and plan its replacement |
 | damaged rows | client `XX001`, `rdb_rows_checksum_failed_total`, `rdb_scrub_damaged_rows_total`, `rdb_scrub_unreadable_rows_total`, `rdb_scrub_last_ok` = 0 | at once: `rdb_verify_table` names the rows; with peers, `rdb_scrub_repaired_rows_total` counts those rewritten from a peer and `rdb_scrub_repair_failed_rows_total` those left to restore from a backup; check the disk |
 | storage set up unsafely | `rdb_storage_unsafe_findings` > 0, `storage check:` lines at start | fix the mount before trusting a commit to it |
 
-Liveness probe: `/livez`. Readiness for write traffic: `/readyz`.
+Liveness probe: `/livez`. Readiness for write traffic: `/readyz`. Since 1.3.0
+the port answers from before the databases open to the end of a stop:
+`/readyz` is 503 with `starting: ...` until every SQL listener accepts, and 503
+with `stopping: ...` once the server was told to stop, while `/livez` stays 200.
+Any answer other than 200 is "not ready"; do not take one for a server that is
+up.
 
 ## 4. Checking the data itself
 

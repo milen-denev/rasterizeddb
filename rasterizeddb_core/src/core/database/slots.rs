@@ -445,6 +445,8 @@ const ENGINE_CATALOGUE_TABLES: &[&str] = &[
     // statement whether or not one was ever made.
     "__rdb_mysql_names",
     "__rdb_tds_names",
+    crate::core::rql::collations::COLLATION_TABLE,
+    crate::core::rql::serial_records::RECORD_TABLE,
 ];
 
 const _: () = assert!(ENGINE_CATALOGUE_TABLES.len() <= 32);
@@ -468,7 +470,24 @@ pub(super) fn catalogue_bits(slots: &dashmap::DashMap<String, Arc<Slot>, ahash::
         .fold(0, |bits, (i, _)| bits | (1u32 << i))
 }
 
+/// Whether a name in `slots` has an ASCII capital.
+pub(super) fn any_cased(slots: &dashmap::DashMap<String, Arc<Slot>, ahash::RandomState>) -> bool {
+    slots.iter().any(|slot| is_cased(slot.key()))
+}
+
+/// Whether `name` has an ASCII capital.
+fn is_cased(name: &str) -> bool {
+    name.bytes().any(|b| b.is_ascii_uppercase())
+}
+
 impl Database {
+    /// Notes `name` before it becomes a key of either map. Never taken back.
+    fn note_cased(&self, name: &str) {
+        if is_cased(name) {
+            self.cased_names.store(true, Ordering::Release);
+        }
+    }
+
     /// Brings `name`'s bit in `catalogue_present` up to date with the map,
     /// after a slot was added or removed under it.
     ///
@@ -504,8 +523,26 @@ impl Database {
         if let Some(found) = find(name) {
             return Some(found);
         }
-        let key = self.folded_key(name)?;
-        find(&key)
+        if let Some(key) = self.folded_key(name) {
+            return find(&key);
+        }
+        find(&self.other_spelling(name)?)
+    }
+
+    /// The other form of a name with punctuation in it: as stored
+    /// (`sql_scan::stored_identifier`) for one given as a client writes it,
+    /// and as written for a stored one, which finds a table 1.2.9 or older
+    /// made ([`Database::keeps_name`]). `None` for a name with none.
+    #[cold]
+    pub(super) fn other_spelling(&self, name: &str) -> Option<String> {
+        if self.is_exact_key(name) {
+            return None;
+        }
+        if let std::borrow::Cow::Owned(stored) = crate::core::sql_scan::stored_identifier(name) {
+            return Some(stored);
+        }
+        let written = crate::core::sql_scan::once_stored(name);
+        (written != name).then(|| written.into_owned())
     }
 
     /// The registered key equal to `name` ignoring ASCII case, when exactly
@@ -526,6 +563,13 @@ impl Database {
         // routine, a sequence been made yet?), and the scan below walks every
         // shard of both maps: 5% of a native point query.
         if ENGINE_CATALOGUE_TABLES.contains(&name) {
+            return None;
+        }
+        // Two names that differ only by case have a capital between them. With
+        // none in `name` nor in any key ever made there is no such pair, and
+        // a statement asking for what does not exist (a name in the
+        // partitioned map, a relation of an extension) walks no map.
+        if !self.cased_names.load(Ordering::Acquire) && !is_cased(name) {
             return None;
         }
         let mut found: Option<String> = None;
@@ -556,7 +600,7 @@ impl Database {
     /// for another spelling); every other lookup by name goes through
     /// [`Self::resolve`].
     #[inline]
-    fn is_exact_key(&self, name: &str) -> bool {
+    pub(super) fn is_exact_key(&self, name: &str) -> bool {
         self.table_slots.contains_key(name) || self.partitioned_tables.contains_key(name)
     }
 
@@ -573,12 +617,21 @@ impl Database {
         })
     }
 
-    /// The key a table lock on `name` is taken under. The name itself,
-    /// borrowed (no allocation on the statement path): the lock managers
+    /// The key a table lock on `name` is taken under. The name itself for all
+    /// but one with punctuation, borrowed (no allocation on the statement
+    /// path): the lock managers
     /// fold it (`mvcc::fold_lock_name`), so two spellings that resolve to
     /// one table lock one entry.
     #[inline]
     pub(crate) fn lock_key<'n>(&self, name: &'n str) -> std::borrow::Cow<'n, str> {
+        // A name with punctuation has two spellings ([`Self::other_spelling`]):
+        // one lock for both.
+        if (name.contains("_0x") || matches!(crate::core::sql_scan::stored_identifier(name), std::borrow::Cow::Owned(_)))
+            && !self.is_exact_key(name)
+            && let Some(key) = self.other_spelling(name).filter(|key| self.is_exact_key(key))
+        {
+            return std::borrow::Cow::Owned(key);
+        }
         std::borrow::Cow::Borrowed(name)
     }
 
@@ -794,6 +847,7 @@ impl Database {
     /// moves nothing.
     pub(crate) fn install_table(&self, name: String, table: Arc<DbTable>) {
         let name = Self::canonical_key(name);
+        self.note_cased(&name);
         // The statement that makes a table may open it (`core::rights`).
         crate::core::rights::made(&name);
         let private = super::table_for::lock_exempt(&name);
@@ -862,6 +916,7 @@ impl Database {
         shell: Option<Arc<DbTable>>,
     ) {
         let name = Self::canonical_key(name);
+        self.note_cased(&name);
         crate::core::rights::made(&name);
         self.partitioned_tables.insert(name.clone(), table);
         if let Some(shell) = shell {
@@ -878,6 +933,7 @@ impl Database {
     /// then broken and shell-less, as at a startup that could not read it.
     pub(crate) fn swap_partitioned(&self, name: &str, table: Arc<PartitionedTable>, shell: Option<Arc<DbTable>>) {
         let key = self.resolve_key(name).unwrap_or_else(|| Self::canonical_key(name.to_string()));
+        self.note_cased(&key);
         self.partitioned_tables.insert(key.clone(), table);
         match shell {
             Some(shell) => {

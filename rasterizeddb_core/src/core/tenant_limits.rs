@@ -20,12 +20,17 @@
 //!   the broker's) are given one from the files the process may open
 //!   ([`unnumbered`]).
 //! - **Statement time** is a ceiling: [`Opened::statement_timeout_ms`] is
-//!   what the session's own `statement_timeout` is held under.
+//!   what the session's own `statement_timeout` is held under. It is asked
+//!   for as each statement starts, and what is running already is held to a
+//!   shorter one too (`cancel::end_past_limits`); a longer one begins with
+//!   the next statement.
 //! - **Bytes** are measured in the background ([`start`]), more often the
 //!   nearer a database is to its limit. A write asks one flag that is set
 //!   while any database is past its own; only then is the session's looked
 //!   up. Refused with `53100` are the statements the write floor refuses
-//!   (`core::write_floor`): what gives space back still runs. Files do not
+//!   (`core::write_floor`): what gives space back still runs, and one that
+//!   was let in and is still writing when its database passes the limit is
+//!   ended ([`end_writes`]). Files do not
 //!   shrink when a VACUUM frees rows in them, so what it freed for new rows
 //!   is taken off.
 //!
@@ -335,14 +340,23 @@ const FAR: Duration = Duration::from_secs(60);
 /// What one is taken to write in a second at most.
 const FILL_RATE: u64 = 200 << 20;
 
+/// How often one is measured whose statements write as it nears its limit.
+const WRITING: Duration = Duration::from_secs(1);
+/// How often what runs is held against its database's statement time as it is
+/// now: a limit set while a statement runs ends it this much later at most.
+const LOWERED: Duration = Duration::from_secs(1);
+
 /// When a database that holds `bytes` of `limit` is measured again: before
-/// it could have filled what is left.
-fn again_after(bytes: u64, limit: u64) -> Duration {
+/// it could have filled what is left. `writing`: a statement adds to it now.
+fn again_after(bytes: u64, limit: u64, writing: bool) -> Duration {
     if bytes > limit {
         return NEAR;
     }
-    Duration::from_secs((limit - bytes) / FILL_RATE).clamp(NEAR, FAR)
+    Duration::from_secs((limit - bytes) / FILL_RATE).clamp(if writing { WRITING } else { NEAR }, FAR)
 }
+
+/// When a database was measured last, and the bytes found.
+type Measured = HashMap<u64, (Instant, u64)>;
 
 /// Measures the databases that have a limit, for as long as the server runs.
 /// Called once, on its runtime.
@@ -350,18 +364,29 @@ pub fn start(catalog: Arc<DatabaseCatalog>) {
     if !policy_hooks::installed() {
         return;
     }
+    // On its own: a look at the files of many databases takes a while.
+    tokio::spawn(hold_running());
     tokio::spawn(async move {
-        let mut due: HashMap<u64, Instant> = HashMap::new();
+        let mut last = Measured::new();
         loop {
-            measure(&catalog, &mut due).await;
-            tokio::time::sleep(NEAR).await;
+            measure(&catalog, &mut last).await;
+            tokio::time::sleep(WRITING).await;
         }
     });
 }
 
-async fn measure(catalog: &Arc<DatabaseCatalog>, due: &mut HashMap<u64, Instant>) {
+/// Holds what runs to the time its database gives a statement now.
+pub async fn hold_running() {
+    loop {
+        tokio::time::sleep(LOWERED).await;
+        crate::core::cancel::end_past_limits(|name| policy_hooks::tenancy().limits(name).statement_timeout_ms);
+    }
+}
+
+async fn measure(catalog: &Arc<DatabaseCatalog>, last: &mut Measured) {
     let databases = catalog.all();
-    due.retain(|id, _| databases.iter().any(|d| d.id == *id));
+    let running = crate::core::cancel::running_by_database();
+    last.retain(|id, _| databases.iter().any(|d| d.id == *id));
     let known: Vec<String> = OVER.read().unwrap_or_else(PoisonError::into_inner).keys().cloned().collect();
     for name in known.iter().filter(|n| !databases.iter().any(|d| d.name == **n)) {
         note(name, 0, None);
@@ -369,23 +394,51 @@ async fn measure(catalog: &Arc<DatabaseCatalog>, due: &mut HashMap<u64, Instant>
     for database in databases {
         let Some(limit) = policy_hooks::tenancy().limits(&database.name).max_bytes else {
             note(&database.name, 0, None);
-            due.remove(&database.id);
+            last.remove(&database.id);
             continue;
         };
-        // One past its limit is judged at once by a limit raised since.
-        if due.get(&database.id).is_some_and(|at| Instant::now() < *at) {
-            continue;
-        }
-        let bytes = stored_bytes(&database).await;
+        let writing = running.iter().any(|(name, s)| s.adds() && *name == *database.name);
+        let known = last.get(&database.id).filter(|(at, bytes)| at.elapsed() < again_after(*bytes, limit, writing));
+        let bytes = match known {
+            Some((_, bytes)) => *bytes,
+            None => {
+                let bytes = stored_bytes(&database).await;
+                last.insert(database.id, (Instant::now(), bytes));
+                bytes
+            }
+        };
+        // Judged each time: the limit may have changed since, and a write
+        // that was let in may have begun after the last look.
         note(&database.name, bytes, Some(limit));
-        due.insert(database.id, Instant::now() + again_after(bytes, limit));
+        if bytes > limit {
+            end_writes(&database.name, &running);
+        }
+    }
+}
+
+/// Ends the statements that add to `database`, which is past its limit: they
+/// were let in before it was, and may write for as long as they like.
+fn end_writes(database: &str, running: &[(String, std::sync::Arc<crate::core::cancel::StatementCancel>)]) {
+    for (name, statement) in running {
+        if name == database && statement.adds() {
+            statement.flag(crate::core::cancel::CancelReason::StorageLimit);
+        }
+    }
+}
+
+/// The running statement, which was let in, adds rows or objects: it is
+/// among those [`end_writes`] ends. Never the operator's.
+#[inline]
+pub(crate) fn adding() {
+    if policy_hooks::installed() && !crate::core::cancel::VIEWER.try_with(|v| v.superuser).unwrap_or(false) {
+        crate::core::cancel::note_adds();
     }
 }
 
 /// What `database` holds on disk: its relations, as `pg_database_size`
 /// counts them, less what a VACUUM freed in them for new rows, and its
 /// broker's topics.
-async fn stored_bytes(database: &Arc<Database>) -> u64 {
+pub(crate) async fn stored_bytes(database: &Arc<Database>) -> u64 {
     let mut bytes = 0u64;
     for name in database.relation_names() {
         // Not a running statement's own, as there.
@@ -591,11 +644,31 @@ mod tests {
         crate::pgwire::with_session_cancel(session, async { assert_eq!(refused_here(), None) }).await;
     }
 
+    /// A write that was let in is ended when its database passes the limit;
+    /// a read, and another database's write, are not.
+    #[tokio::test]
+    async fn a_long_write_ends_when_its_database_is_full() {
+        use crate::core::cancel::{CancelReason, STATEMENT_CANCEL, StatementCancel, go_on, note_adds};
+        let signal = || std::sync::Arc::new(StatementCancel::new(None));
+        let (write, read, other) = (signal(), signal(), signal());
+        for adding in [&write, &other] {
+            STATEMENT_CANCEL.scope(adding.clone(), async { note_adds() }).await;
+        }
+        let running = [("full", &write), ("full", &read), ("not full", &other)].map(|(d, s)| (d.to_string(), s.clone()));
+        end_writes("full", &running);
+        assert_eq!(write.tripped(), Some(CancelReason::StorageLimit));
+        assert_eq!((read.tripped(), other.tripped()), (None, None));
+        let said = STATEMENT_CANCEL.scope(write, async { go_on() }).await.unwrap_err();
+        assert_eq!(crate::pgwire::sqlstate_for(&said), "53100");
+        assert_eq!(crate::pgwire::sqlstate_for(&format!("could not materialise g: {said}")), "53100");
+    }
+
     #[test]
     fn a_database_is_measured_before_it_could_have_filled_up() {
-        assert_eq!(again_after(0, 1 << 40), FAR);
-        assert_eq!(again_after(0, 1 << 30), NEAR);
-        assert_eq!(again_after(2, 1), NEAR);
-        assert_eq!(again_after(0, 20 * FILL_RATE), Duration::from_secs(20));
+        assert_eq!(again_after(0, 1 << 40, false), FAR);
+        assert_eq!(again_after(0, 1 << 30, false), NEAR);
+        assert_eq!(again_after(0, 1 << 28, true), WRITING);
+        assert_eq!(again_after(2, 1, true), NEAR);
+        assert_eq!(again_after(0, 20 * FILL_RATE, true), Duration::from_secs(20));
     }
 }

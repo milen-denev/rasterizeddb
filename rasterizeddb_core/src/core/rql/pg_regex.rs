@@ -286,11 +286,16 @@ pub fn compile(pattern: &str, flags: &str) -> Result<PgRegex, PgRegexError> {
         full.push_str("(?m)");
     }
     full.push_str(&translated);
+    // From milliseconds to a second for some short patterns, so measured: a
+    // statement may make one for every row (`cancel::worked`, in
+    // nanoseconds).
+    let started = std::time::Instant::now();
     let re = regex::RegexBuilder::new(&full)
         .size_limit(1 << 24)
         .build()
-        .map_err(|e| PgRegexError::Unsupported(format!("a pattern this engine cannot compile ({})", e.to_string().lines().last().unwrap_or("").trim())))?;
-    Ok(PgRegex { re, ascii_only })
+        .map_err(|e| PgRegexError::Unsupported(format!("a pattern this engine cannot compile ({})", e.to_string().lines().last().unwrap_or("").trim())));
+    crate::core::cancel::worked(started.elapsed().as_nanos() as usize);
+    Ok(PgRegex { re: re?, ascii_only })
 }
 
 struct Parser<'a> {

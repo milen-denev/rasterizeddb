@@ -71,22 +71,6 @@ async fn a_search_with_an_argument_left_out_is_an_error() {
     ok(&db, &mut s, "SELECT id FROM t WHERE search(body, 'x')").await;
 }
 
-/// The rows proposed for a page are not the clause's answer: a count of it
-/// after the page counts every row.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_page_is_not_kept_as_the_clause_s_answer() {
-    let db = db().await;
-    let mut s = session(&db);
-    ok(&db, &mut s, "CREATE TABLE many (id int PRIMARY KEY, body search_text)").await;
-    ok(&db, &mut s, "INSERT INTO many SELECT g, 'harbour ' || g FROM generate_series(1, 3000) AS g").await;
-    for _ in 0..3 {
-        let page = ids(&db, &mut s, "SELECT id FROM many WHERE search(body, 'harbour') ORDER BY search_score() DESC LIMIT 5").await;
-        assert_eq!(page.len(), 5);
-        assert_eq!(one(&db, &mut s, "SELECT count(*) FROM many WHERE search(body, 'harbour')").await, "3000");
-        assert_eq!(ids(&db, &mut s, "SELECT id FROM many WHERE search(body, 'harbour')").await.len(), 3000);
-    }
-}
-
 /// A prepared search is described as it runs: a driver that asks for the
 /// portal's description gets the score's, the highlight's and the snippet's
 /// columns, with or without a placeholder for the text.
@@ -132,6 +116,34 @@ async fn words_are_completed_stemmed_excluded_and_phrased() {
     // Typos off: the word as typed, which no text has.
     assert_eq!(one(&db, &mut s, "SELECT count(*) FROM films WHERE search(title, 'knigth', typos => false, prefix => false)").await, "0");
     assert_eq!(one(&db, &mut s, "SELECT count(*) FROM films WHERE search(title, 'knigth', prefix => false)").await, "2");
+}
+
+/// Punctuation that is part of a word is looked for, whichever way the rows
+/// are read: by the index, by its ranks, counted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_word_is_found_with_its_punctuation() {
+    let db = db().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE tools (id int PRIMARY KEY, name search_text)").await;
+    ok(&db, &mut s, "INSERT INTO tools VALUES (1, 'Notepad++ 8'), (2, 'Notepad'), (3, 'Learn C++'), (4, 'Learn C#'), (5, 'Vitamin C'), (6, 'ASP.NET')").await;
+    for (query, expected) in [
+        ("notepad++", vec!["1"]),
+        ("notepad", vec!["1", "2"]),
+        ("c++", vec!["3"]),
+        ("c#", vec!["4"]),
+        ("learn -c++", vec!["4"]),
+        (".net", vec!["6"]),
+    ] {
+        assert_eq!(ids(&db, &mut s, &format!("SELECT id FROM tools WHERE search(name, '{query}') ORDER BY id")).await, expected, "{query}");
+        assert_eq!(
+            one(&db, &mut s, &format!("SELECT count(*) FROM tools WHERE search(name, '{query}')")).await,
+            expected.len().to_string(),
+            "{query}"
+        );
+        let mut best = ids(&db, &mut s, &format!("SELECT id FROM tools WHERE search(name, '{query}') ORDER BY search_score() DESC LIMIT 10")).await;
+        best.sort();
+        assert_eq!(best, expected, "{query}: ranked");
+    }
 }
 
 /// The found words are marked, and a long text is cut around them.
@@ -424,7 +436,7 @@ async fn a_vector_is_stored_beside_the_text_it_was_made_from() {
     let mut s = session(&db);
     ok(&db, &mut s, "CREATE TABLE memo (id int PRIMARY KEY, body search_text('english', semantic))").await;
     ok(&db, &mut s, "INSERT INTO memo VALUES (1, 'first text'), (2, 'second text'), (3, ''), (4, NULL)").await;
-    let pending = "SELECT id::text, body FROM memo WHERE __sv_body IS NULL AND body IS NOT NULL AND body <> '' ORDER BY id LIMIT 64";
+    let pending = "SELECT id::text, body FROM memo WHERE __sv_body IS NULL AND body IS NOT NULL AND body <> '' ORDER BY memo.id LIMIT 64";
     assert_eq!(ids(&db, &mut s, pending).await, ["1", "2"]);
     let vector = format!("[{}]", vec!["0.05"; 384].join(","));
     let store = |id: u32, text: &str| format!("UPDATE memo SET __sv_body = __rdb_search_store('{vector}') WHERE id = '{id}' AND __sv_body IS NULL AND body = '{text}'");
@@ -441,6 +453,15 @@ async fn a_vector_is_stored_beside_the_text_it_was_made_from() {
     ok(&db, &mut s, &store(1, "first text, edited")).await;
     ok(&db, &mut s, "UPDATE memo SET id = 10 WHERE id = 1").await;
     assert_eq!(ids(&db, &mut s, pending).await, ["2"]);
+    // The same text assigned again keeps its vector, by an UPDATE and by an
+    // upsert of every column.
+    ok(&db, &mut s, "UPDATE memo SET body = 'first text, edited' WHERE id = 10").await;
+    assert_eq!(ids(&db, &mut s, pending).await, ["2"]);
+    ok(&db, &mut s, "INSERT INTO memo VALUES (10, 'first text, edited') ON CONFLICT (id) DO UPDATE SET body = excluded.body").await;
+    assert_eq!(ids(&db, &mut s, pending).await, ["2"]);
+    ok(&db, &mut s, "INSERT INTO memo VALUES (10, 'another text') ON CONFLICT (id) DO UPDATE SET body = excluded.body").await;
+    assert_eq!(ids(&db, &mut s, pending).await, ["2", "10"]);
+    ok(&db, &mut s, "UPDATE memo SET body = 'first text, edited' WHERE id = 10").await;
     // A vector of another width, or any other value, is refused.
     q(&db, &mut s, "UPDATE memo SET __sv_body = __rdb_search_store('[1,2,3]') WHERE id = 2").await.expect_err("three numbers");
     q(&db, &mut s, "UPDATE memo SET __sv_body = '[1,2,3]' WHERE id = 2").await.expect_err("a generated column");
@@ -687,4 +708,20 @@ async fn the_best_rows_come_from_the_index_and_are_the_same_rows() {
     check(&db, &mut s).await;
     // Phrases are read in the rows.
     page_is_exact(&db, &mut s, "shop", "search(body, '\"harbour lantern\"')", 5, 0).await;
+}
+
+/// The rows proposed for a page are not the clause's answer: a count of it
+/// after the page counts every row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_page_is_not_kept_as_the_clause_s_answer() {
+    let db = db().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE many (id int PRIMARY KEY, body search_text)").await;
+    ok(&db, &mut s, "INSERT INTO many SELECT g, 'harbour ' || g FROM generate_series(1, 3000) AS g").await;
+    for _ in 0..3 {
+        let page = ids(&db, &mut s, "SELECT id FROM many WHERE search(body, 'harbour') ORDER BY search_score() DESC LIMIT 5").await;
+        assert_eq!(page.len(), 5);
+        assert_eq!(one(&db, &mut s, "SELECT count(*) FROM many WHERE search(body, 'harbour')").await, "3000");
+        assert_eq!(ids(&db, &mut s, "SELECT id FROM many WHERE search(body, 'harbour')").await.len(), 3000);
+    }
 }

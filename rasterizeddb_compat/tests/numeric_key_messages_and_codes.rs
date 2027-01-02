@@ -43,7 +43,7 @@ async fn a_duplicate_key_is_named_at_its_declared_scale() {
     run(&c, "INSERT INTO k5 VALUES (1, 1.5)").await;
     let (code, message) = refusal(&c, "INSERT INTO k5 VALUES (1, 1.5)").await;
     assert_eq!(code, "23505");
-    assert!(message.contains("b = 1.500"), "{message}");
+    assert!(message.ends_with(" DETAIL: Key (a, b)=(1, 1.500) already exists."), "{message}");
 
     // The same when a UNIQUE constraint is added over rows that break it.
     run(&c, "CREATE TABLE k6 (a INT, b NUMERIC(10,2))").await;
@@ -54,7 +54,7 @@ async fn a_duplicate_key_is_named_at_its_declared_scale() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn returning_over_the_from_list_is_unsupported_not_undefined() {
+async fn returning_over_the_from_list_reads_it_and_an_unknown_name_is_undefined() {
     let server = TestServer::start().await.expect("server");
     let c = client(&server).await;
     run(&c, "CREATE TABLE u1 (id INT PRIMARY KEY, v INT)").await;
@@ -79,8 +79,11 @@ async fn returning_over_the_from_list_is_unsupported_not_undefined() {
     let mut returned = rows(returned);
     returned.sort();
     assert_eq!(returned, ["0", "1"]);
-    // Unqualified, a joined relation's column is still refused.
-    assert_eq!(refusal(&c, "UPDATE u1 SET v = 5 FROM u2 WHERE u1.id = u2.id RETURNING v / z").await.0, "0A000");
+    // Unqualified, a joined relation's column is the same (PostgreSQL's
+    // answers: 22012 over both rows, 5 and 1 over the second).
+    assert_eq!(refusal(&c, "UPDATE u1 SET v = 5 FROM u2 WHERE u1.id = u2.id RETURNING v / z").await.0, "22012");
+    let one = c.simple_query("UPDATE u1 SET v = 5 FROM u2 WHERE u1.id = u2.id AND z = 1 RETURNING v / z").await.unwrap();
+    assert_eq!(rows(one), ["5"]);
     // A name no relation has is still an undefined column, qualified or not.
     for sql in [
         "UPDATE u1 SET v = 5 FROM u2 WHERE u1.id = u2.id RETURNING nosuch",

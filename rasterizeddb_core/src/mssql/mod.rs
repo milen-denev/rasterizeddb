@@ -16,11 +16,17 @@
 
 pub(crate) mod accounts;
 pub(crate) mod applock;
+pub(crate) mod catalog;
+pub(crate) mod cursors;
 pub(crate) mod conn;
 pub(crate) mod fulltext;
+// (Until `conn` keeps its cursors' rows there.)
+#[allow(dead_code)]
+pub(crate) mod kept_rows;
 pub(crate) mod lex;
 pub(crate) mod merge;
 pub(crate) mod openjson;
+pub(crate) mod plan;
 pub(crate) mod routines;
 pub(crate) mod tds;
 pub(crate) mod translate;
@@ -125,7 +131,7 @@ pub(crate) struct Shared {
     pub(crate) active: AtomicUsize,
     /// Those of `active` that have not logged in yet.
     pub(crate) logging_in: StdArc<AtomicUsize>,
-    pub(crate) stopping: tokio::sync::watch::Sender<bool>,
+    pub(crate) stopping: tokio::sync::watch::Sender<u8>,
     /// Databases' names as CREATE DATABASE declared them, by the engine's
     /// (folded) name: read once from the default database's
     /// `translate::NAMES_TABLE`, kept up to date by this listener's
@@ -183,7 +189,7 @@ pub async fn bind(config: MsConfig) -> io::Result<MsListener> {
         ));
     }
     let tcp = match &config.tcp {
-        Some((addr, port)) => Some(tokio::net::TcpListener::bind(format!("{addr}:{port}")).await?),
+        Some((addr, port)) => Some(rastcp::bind::tcp(&format!("{addr}:{port}")).await?),
         None => None,
     };
     Ok(MsListener {
@@ -205,12 +211,12 @@ pub async fn serve(listener: MsListener, catalog: Arc<DatabaseCatalog>) -> io::R
         || config.socket.as_ref().and_then(|s| s.auth) == Some(MsAuth::Password)
     {
         for database in catalog.all() {
-            crate::auth::ensure_role_catalogue(
+            crate::replication::Replication::at_start(crate::auth::ensure_role_catalogue(
                 &database,
                 &config.bootstrap_user,
                 config.bootstrap_password.as_deref(),
                 crate::auth::AuthMethod::ScramSha256,
-            )
+            ))
             .await
             .map_err(io::Error::other)?;
         }
@@ -236,7 +242,7 @@ pub async fn serve(listener: MsListener, catalog: Arc<DatabaseCatalog>) -> io::R
             );
         }
     }
-    let (stopping, _) = tokio::sync::watch::channel(false);
+    let (stopping, _) = tokio::sync::watch::channel(GOING);
     let shared = StdArc::new(Shared {
         config,
         catalog,
@@ -246,8 +252,25 @@ pub async fn serve(listener: MsListener, catalog: Arc<DatabaseCatalog>) -> io::R
         stopping,
         database_names: parking_lot::Mutex::new(None),
     });
+    // A `##table`'s name says no run: one that is there before the first
+    // connection of this process is an earlier one's.
+    static SERVED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let first = !SERVED.swap(true, Ordering::AcqRel);
+    let global = format!("{}tds_global_", crate::sqlcompat::TEMP_PREFIX);
+    crate::pgwire::left_tables::sweep(&shared.catalog, shared.stopping.subscribe(), |table| {
+        crate::sqlcompat::of_another_run("tds", table) || (first && table.starts_with(&global))
+    })
+    .await;
     let serving = shared.clone();
-    let task = tokio::spawn(async move { accept_loop(listener, serving).await });
+    // The accepting ends with the process's stop, not when `drain` is
+    // reached: a connection taken after that would only be cut.
+    let task = tokio::spawn(async move {
+        tokio::select! {
+            _ = crate::shutdown::stopping() => {}
+            _ = accept_loop(listener, serving.clone()) => {}
+        }
+        let _ = serving.stopping.send(CLOSING);
+    });
     if let Some((addr, port)) = shared.config.tcp.as_ref() {
         log::info!("SQL Server protocol listening on {addr}:{port}");
     }
@@ -260,15 +283,25 @@ pub async fn serve(listener: MsListener, catalog: Arc<DatabaseCatalog>) -> io::R
     Ok(MsServer { shared, task })
 }
 
+/// `Shared::stopping`: serving; closing each connection outside a
+/// transaction; closing every one. Each at its next idle moment.
+pub(crate) const GOING: u8 = 0;
+pub(crate) const CLOSING: u8 = 1;
+pub(crate) const CLOSING_ALL: u8 = 2;
+
 impl MsServer {
     /// Stops accepting and waits up to `grace` for connections to close at
     /// their next idle moment.
     pub async fn drain(self, grace: Duration) {
-        let _ = self.shared.stopping.send(true);
         self.task.abort();
-        let deadline = Instant::now() + grace;
-        while self.shared.active.load(Ordering::Acquire) > 0 && Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(20)).await;
+        // Those in a transaction have until the deadline to end it; then
+        // each closes at its next idle moment, its transaction rolled back.
+        for (state, limit) in [(CLOSING, grace), (CLOSING_ALL, Duration::from_secs(5))] {
+            let _ = self.shared.stopping.send(state);
+            let deadline = Instant::now() + limit;
+            while self.shared.active.load(Ordering::Acquire) > 0 && Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
         }
         let left = self.shared.active.load(Ordering::Acquire);
         if left > 0 {

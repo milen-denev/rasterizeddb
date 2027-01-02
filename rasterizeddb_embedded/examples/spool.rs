@@ -109,7 +109,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         let filled = rss_mb();
         let path = format!("{dir}/drain-{cycle:04}.crdb");
-        let written = client.export_crdb("spool", &path, &Export::new().drain(true).meta(format!("cycle {cycle}").into_bytes())).await?;
+        let written = client.export_crdb("spool", &path, &Export::new().drain(true).replace(true).meta(format!("cycle {cycle}").into_bytes())).await?;
         let drained = rss_mb();
         peak = peak.max(filled).max(drained);
         bytes += written.bytes;

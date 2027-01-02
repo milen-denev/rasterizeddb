@@ -382,3 +382,38 @@ async fn three_hundred_keys_across_partitions_are_stored_once_under_concurrent_u
         assert!(dups.is_empty() && rows == ROWS as i64, "{table}: {rows} rows for {ROWS} keys; duplicated: {dups:?}");
     }
 }
+
+/// The same rows from several sessions at once wait for each other and are
+/// never ended by a deadlock: every statement takes the keys in one order.
+/// Mutation: after a partition that refused its rows, `insert_together` goes
+/// on with the next.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn one_statement_from_several_sessions_is_no_deadlock() {
+    let dir = root("one_statement");
+    let server = TestServer::start_file_backed(&dir.0).await.expect("server should start");
+    let pool = server.connect_sqlx().await.expect("should connect");
+    for round in 0..12 {
+        let table = format!("r{round}");
+        create(&pool, &table).await;
+        let mut handles = Vec::new();
+        for c in 0..4 {
+            let values: Vec<String> =
+                (0..300).map(|i| format!("({}, {}, {}, 'm{i}', 1)", i % 10 + 1, i / 10 % 3 + 1, c * 1000 + i)).collect();
+            let sql = format!(
+                "INSERT INTO {table} (tenant_id, grp, id, email, n) VALUES {} ON CONFLICT (tenant_id, grp, email) DO NOTHING",
+                values.join(",")
+            );
+            let url = server.url();
+            handles.push(tokio::spawn(async move {
+                let mut conn = PgConnection::connect(&url).await.expect("connect");
+                conn.execute(AssertSqlSafe(sql)).await.map(|_| ()).map_err(|e| e.to_string())
+            }));
+        }
+        for h in handles {
+            h.await.expect("task").unwrap_or_else(|e| panic!("round {round}: {e}"));
+        }
+        let rows: i64 =
+            sqlx::query_scalar(AssertSqlSafe(format!("SELECT COUNT(*) FROM {table}"))).fetch_one(&pool).await.unwrap();
+        assert_eq!(rows, 300);
+    }
+}

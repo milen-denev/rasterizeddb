@@ -81,8 +81,8 @@ async fn the_catalogue_describes_tables_as_postgresql_does() {
     assert_eq!(
         columns,
         [
-            "id|bigint|nextval('items_id_seq')|t",
-            "name|character varying(40)|'x'|t",
+            "id|bigint|nextval('items_id_seq'::regclass)|t",
+            "name|character varying(40)|'x'::character varying|t",
             "price|numeric(10,2)|NULL|f",
             "tags|text[]|NULL|f",
         ]
@@ -98,9 +98,9 @@ async fn the_catalogue_describes_tables_as_postgresql_does() {
         )
         .await,
         [
-            "items_name_key|f|t|CREATE UNIQUE INDEX items_name_key ON public.items USING btree (name)",
-            "items_pkey|t|t|CREATE UNIQUE INDEX items_pkey ON public.items USING btree (id)",
-            "items_price|f|f|CREATE INDEX items_price ON public.items USING btree (price)",
+            "items_name_key|f|t|CREATE UNIQUE INDEX items_name_key ON items USING btree (name)",
+            "items_pkey|t|t|CREATE UNIQUE INDEX items_pkey ON items USING btree (id)",
+            "items_price|f|f|CREATE INDEX items_price ON items USING btree (price)",
         ]
     );
     assert_eq!(
@@ -139,7 +139,7 @@ async fn the_catalogue_describes_tables_as_postgresql_does() {
     // Over the extended protocol, a join of catalogue relations is described
     // before its rows (it was NoData, then DataRows).
     let described = c
-        .query("SELECT t.typname, n.nspname FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace WHERE t.oid = $1", &[&20i64])
+        .query("SELECT t.typname, n.nspname FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace WHERE t.oid = $1", &[&20u32])
         .await
         .expect("extended catalogue join");
     assert_eq!(described.len(), 1);

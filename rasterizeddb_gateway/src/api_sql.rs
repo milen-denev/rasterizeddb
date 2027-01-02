@@ -483,6 +483,7 @@ pub async fn handle(ctx: &ApiContext, body: &Value, held: &mut Option<crate::pg:
     let mut kept: Option<MuxClient> = open.into_iter().find(|(id, _)| *id == shard).map(|(_, c)| c);
 
     // The database's share of this gateway, as a session and a statement.
+    shared.count_elsewhere(&req.database).await;
     let Ok(slot) = shared.hooks.limits.of(&req.database).session() else {
         return refuse(429, "53300", crate::limits::too_many_sessions(&req.database));
     };

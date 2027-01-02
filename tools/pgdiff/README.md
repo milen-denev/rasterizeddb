@@ -32,6 +32,9 @@ python3 tools/pgdiff/cmp.py /tmp/d                  # report.txt: WRONG / OURS_R
 `errq.py` and `errpair.py` triage a report; `up.sh BIN` and `pq.sh 'SQL'`
 give a live side-by-side for probing one statement.
 
+`builtin_rows.sh` writes PostgreSQL 18's built-in rows of `pg_proc` and
+`pg_operator` into `rasterizeddb_core/src/pgwire/`, for the catalogues here.
+
 Generators: `gen.py` (every common type, joins, CTEs, windows, set
 operations, DML in rolled-back blocks), `gen2.py` (wider types), `gen3.py`
 (function surface, DISTINCT ON, FILTER), `gen4.py` (writes under

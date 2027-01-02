@@ -302,6 +302,35 @@ async fn an_older_binary_finds_no_schema_under_the_logical_name() {
     close(db, root);
 }
 
+/// With no file handle left, the catalogue's schema is not written anew over
+/// the one that is there, and a partitioned table's reopen says why.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_handle_left_is_an_error_of_what_opens_a_table() {
+    use crate::core::storage_providers::file_sync::open_test_hooks;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let db = open(root).await;
+    create(&db, "acct", 4).await;
+    let old = partitioned(&db, "acct");
+
+    open_test_hooks::fail_after(&path_str(root), 0);
+    let catalogue_schema = load_db_data_schema(db.db_io_schema.clone()).await;
+    let (shell, table) = db.reopen_partitioned("acct", &old).await;
+    open_test_hooks::clear(&path_str(root));
+    let e = catalogue_schema.err().expect("the catalogue's schema was read without its files").to_string();
+    assert!(crate::core::storage_providers::handles::says_none_left(&e), "{e}");
+    let why = table.check().err().expect("the table opened without its files").to_string();
+    assert!(shell.is_none() && crate::core::storage_providers::handles::says_none_left(&why), "{why}");
+    drop((shell, table));
+
+    assert_eq!(catalogue(&db).await.len(), 1);
+    let (shell, table) = db.reopen_partitioned("acct", &old).await;
+    assert!(shell.is_some());
+    table.check().unwrap();
+    drop((shell, table, old));
+    close(db, root);
+}
+
 /// Two live rows sharing a name refuse the start when either is a
 /// partitioned table's, naming both; so do two rows sharing a uid. Two plain
 /// rows under one name are only logged (user decision): they share files and
@@ -406,9 +435,26 @@ async fn a_mirrored_pool_refuses_partitioning() {
     let db = open(&root).await;
     let uid = create(&db, "early", 4).await;
     db.add_table(acct("side")).await.unwrap();
-    db.storage
-        .add_location(&path_str(&backup), crate::core::storage::LocationRole::Backup, 1, true)
-        .unwrap();
+    // Every way to a mirror is refused while the database has one: accepted,
+    // the table was gone after the restart.
+    use crate::core::storage::LocationRole;
+    let at = path_str(&backup);
+    let e = db.storage.add_location(&at, LocationRole::Backup, 1, true).unwrap_err();
+    assert!(e.contains("1 partitioned table(s)"), "{e}");
+    db.storage.add_location(&at, LocationRole::Primary, 1, true).unwrap();
+    let e = db.storage.set_role(&at, LocationRole::Backup).unwrap_err();
+    assert!(e.contains("1 partitioned table(s)"), "{e}");
+    db.storage.drop_location(&at).unwrap();
+    assert!(db.storage.mirrors().is_empty());
+    close(db, &root);
+
+    // The pool as an earlier version left it: the mirror is in its file.
+    let pool = root.join("db_storage.cfg");
+    let mut text = std::fs::read_to_string(&pool).unwrap();
+    text.push_str(&format!("location\tbackup\t1\tenabled\t{at}\n"));
+    std::fs::write(&pool, text).unwrap();
+    let db = open(&root).await;
+    assert_eq!(db.storage.mirrors(), [at.clone()]);
     let e = db.create_partitioned_table(acct("acct"), &["tenant_id"], 4).await.unwrap_err();
     assert_eq!(e.kind(), io::ErrorKind::Unsupported, "{e}");
     assert!(e.to_string().contains("backup mirrors"), "{e}");
@@ -424,6 +470,12 @@ async fn a_mirrored_pool_refuses_partitioning() {
     assert!(matches!(db.relation("side"), Some(Relation::Plain(_))));
     assert_eq!(uid_files(&backup, uid), Vec::<String>::new(), "opening wrote into the backup");
     drop(early);
+    // Disabled it is no mirror, and it is not enabled again beside the table.
+    db.storage.set_enabled(&at, false).unwrap();
+    assert!(db.storage.set_enabled(&at, true).unwrap_err().contains("partitioned table(s)"));
+    close(db, &root);
+    let db = open(&root).await;
+    assert_eq!(partitioned(&db, "early").broken(), None, "without the mirror it opens");
     close(db, &root);
 }
 
@@ -630,6 +682,7 @@ async fn partitioned_names_are_guarded() {
         parent_columns: vec!["n".into()],
         match_full: false,
         deferral: Default::default(),
+        not_valid: false,
         on_delete_columns: Vec::new(),
         on_delete: crate::core::rql::foreign_key::ReferentialAction::NoAction,
         on_update: crate::core::rql::foreign_key::ReferentialAction::NoAction,
@@ -678,6 +731,7 @@ async fn partitioned_names_are_guarded() {
     generated.generated.push(crate::core::rql::generated::GeneratedColumn {
         column: "tenant_id".into(),
         expression: "n + 1".into(),
+        written: None,
         is_deleted: false,
     });
     let e = db.create_partitioned_table(generated, &["tenant_id"], 4).await.unwrap_err();

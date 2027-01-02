@@ -167,18 +167,22 @@ async fn each_form_answers_as_postgresql_does() {
     assert!(rows(&c, "SHOW TABLES").await.iter().all(|t| !t.contains("__cte_")));
 }
 
-/// What is refused: `*` (it would show the keys), RIGHT and FULL joins, two
-/// outer items; and an item's own error is PostgreSQL's.
+/// What is refused: a RIGHT or FULL join's item that reads the other side;
+/// and an item's own error is PostgreSQL's. A `*` shows the items' columns, and no key beside them.
 #[tokio::test(flavor = "multi_thread")]
 async fn refusals_and_errors() {
     let (_server, c) = server().await;
     for (sql, sqlstate) in [
-        ("SELECT * FROM lc c CROSS JOIN LATERAL (SELECT total FROM lo WHERE lo.cid = c.id) o", "0A000"),
-        ("SELECT c.name FROM lc c RIGHT JOIN LATERAL (SELECT 1 AS x) s ON true", "0A000"),
+        ("SELECT c.name FROM lc c RIGHT JOIN LATERAL (SELECT c.id AS x) s ON true", "42P10"),
+        ("SELECT c.name FROM lc c FULL JOIN LATERAL generate_series(1, c.id) s ON true", "42P10"),
         ("SELECT c.name, o.v FROM lc c CROSS JOIN LATERAL (SELECT 1 / (c.id - 2) AS v) o", "22012"),
     ] {
         assert_eq!(code(&c, sql).await, sqlstate, "{sql}");
     }
+    assert_eq!(
+        rows(&c, "SELECT * FROM lc c CROSS JOIN LATERAL (SELECT total FROM lo WHERE lo.cid = c.id) o ORDER BY 1, 3").await,
+        ["1|a|10", "1|a|20", "1|a|30", "2|b|5", "2|b|50"]
+    );
     // An item reading two outer items is run for each pair: once refused.
     // ln2's row 2 is customer 1's, and order 2 is the one with its id.
     assert_eq!(

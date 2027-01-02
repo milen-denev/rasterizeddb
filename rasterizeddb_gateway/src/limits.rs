@@ -33,6 +33,13 @@
 //! (the configuration API, `/v1/databases/{db}/limits`) override them.
 //! A changed cap applies to the next statement and the next login; sessions
 //! already over a lowered session cap are not closed.
+//!
+//! # A customer's part of a link
+//!
+//! The clients of every database on a shard share a link to it, which takes
+//! `max_in_flight` requests at once. On a gateway with routed logins one
+//! database has a part of them ([`LinkShare`]), whatever its own limits: past
+//! it its statements wait, and the others' do not.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -61,6 +68,9 @@ pub struct Defaults {
 pub struct DbLimit {
     max_sessions: AtomicUsize,
     sessions: AtomicUsize,
+    /// Its sessions on the process this one took over from
+    /// ([`Limits::set_elsewhere`]): they take their places in the cap.
+    elsewhere: AtomicUsize,
     max_in_flight: AtomicUsize,
     wait_ms: AtomicU64,
     /// Waiting statements, in order. Its capacity follows `max_in_flight`
@@ -97,6 +107,7 @@ impl DbLimit {
         let l = DbLimit {
             max_sessions: AtomicUsize::new(0),
             sessions: AtomicUsize::new(0),
+            elsewhere: AtomicUsize::new(0),
             max_in_flight: AtomicUsize::new(0),
             wait_ms: AtomicU64::new(0),
             sem: Arc::new(Semaphore::new(0)),
@@ -152,7 +163,7 @@ impl DbLimit {
     pub fn session(self: &Arc<Self>) -> Result<SessionSlot, ()> {
         let max = self.max_sessions.load(Ordering::Relaxed);
         let before = self.sessions.fetch_add(1, Ordering::AcqRel);
-        if max > 0 && before >= max {
+        if max > 0 && before.saturating_add(self.elsewhere.load(Ordering::Relaxed)) >= max {
             self.sessions.fetch_sub(1, Ordering::AcqRel);
             self.refused_logins.fetch_add(1, Ordering::Relaxed);
             return Err(());
@@ -183,6 +194,11 @@ impl DbLimit {
         }
     }
 
+    /// How long a statement waits for its turn.
+    pub fn wait(&self) -> Duration {
+        Duration::from_millis(self.wait_ms.load(Ordering::Relaxed))
+    }
+
     /// The database's share of the memory for large messages.
     pub fn large(&self) -> &Arc<crate::pg::Share> {
         &self.large
@@ -202,10 +218,63 @@ impl DbLimit {
         self.sessions.load(Ordering::Relaxed)
     }
 
+    /// Whether the cap is reached, and would not be without the sessions
+    /// elsewhere.
+    pub fn is_full_with_others(&self) -> bool {
+        let others = self.elsewhere.load(Ordering::Relaxed);
+        if others == 0 {
+            return false;
+        }
+        let max = self.max_sessions.load(Ordering::Relaxed);
+        max > 0 && self.sessions() < max && self.sessions() + others >= max
+    }
+
     /// Statements holding a turn now.
     pub fn in_flight(&self) -> usize {
         let cap = *self.capacity.lock().unwrap_or_else(|e| e.into_inner());
         (cap + self.owed.load(Ordering::Acquire)).saturating_sub(self.sem.available_permits())
+    }
+}
+
+/// What one database's statements may take of a link that takes `takes`
+/// requests at once: a quarter for work that starts, and half more for the
+/// statements of transactions open on the shard. Those have places of their
+/// own, as the transaction the others wait for is one of them.
+pub struct LinkShare {
+    starts: Semaphore,
+    inside: Semaphore,
+}
+
+impl LinkShare {
+    pub fn new(takes: usize) -> LinkShare {
+        LinkShare { starts: Semaphore::new((takes / 4).max(1)), inside: Semaphore::new((takes / 2).max(1)) }
+    }
+
+    /// A statement's place, held until its answer is there: at once, or after
+    /// one of the database's others has ended; `Err` after `wait`.
+    pub async fn place(&self, inside: bool, wait: Duration) -> Result<tokio::sync::SemaphorePermit<'_>, Refused> {
+        let places = if inside { &self.inside } else { &self.starts };
+        if let Ok(place) = places.try_acquire() {
+            return Ok(place);
+        }
+        // (Never closed.)
+        tokio::time::timeout(wait, places.acquire()).await.ok().and_then(Result::ok).ok_or(Refused { wait })
+    }
+}
+
+/// The [`LinkShare`]s of one front end's links, by shard and database: found
+/// once per session.
+#[derive(Default)]
+pub struct LinkShares(Mutex<HashMap<(u32, String), Arc<LinkShare>>>);
+
+impl LinkShares {
+    pub fn of(&self, shard: u32, database: &str, takes: usize) -> Arc<LinkShare> {
+        let mut all = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        // Those no session has any more.
+        if all.len() >= 64 && all.len().is_power_of_two() {
+            all.retain(|_, share| Arc::strong_count(share) > 1);
+        }
+        all.entry((shard, database.to_string())).or_insert_with(|| Arc::new(LinkShare::new(takes))).clone()
     }
 }
 
@@ -229,6 +298,83 @@ impl Refused {
 /// The refusal of a login over its database's session cap.
 pub fn too_many_sessions(database: &str) -> String {
     format!("too many connections for database \"{database}\"")
+}
+
+/// The sessions at a port of the gateway's that has no other number for them
+/// (the native one), counted over all cores: as a shard counts those at its
+/// own ports (`core::tenant_limits`), so that no customer, and no two of
+/// them, shut the others out.
+#[cfg(feature = "native")]
+#[derive(Default)]
+pub struct Port(Mutex<AtPort>);
+
+#[cfg(feature = "native")]
+#[derive(Default)]
+struct AtPort {
+    /// All of them, the operator's too.
+    sessions: usize,
+    /// The customers'. None is kept at zero.
+    by_database: HashMap<String, usize>,
+}
+
+/// A database that holds fewer sessions at a port than this may have one of
+/// its last places.
+#[cfg(feature = "native")]
+const FEW: usize = 5;
+
+#[cfg(feature = "native")]
+impl Port {
+    /// A place for a session of `customer`'s, a database, or of the operator
+    /// (`None`), at a port that takes `takes`; or why there is none. A
+    /// customer has three quarters of them at most. The last fifth is for
+    /// databases with few there, and the very last two are the operator's.
+    pub fn seat(self: &Arc<Self>, takes: usize, customer: Option<&str>) -> Result<Seat, String> {
+        let mut at = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let most = match customer {
+            None => takes,
+            Some(database) => {
+                let held = at.by_database.get(database).copied().unwrap_or(0);
+                let max = (takes - takes / 4).max(1);
+                if held >= max {
+                    return Err(format!("too many connections for database \"{database}\" (its limit is {max})"));
+                }
+                let few = takes - [0, 1, 2][usize::from(takes > 3) + usize::from(takes > 9)];
+                if held < FEW { few } else { few.min(takes - takes / 5) }
+            }
+        };
+        // Said as a full server says it: not who fills it.
+        if at.sessions >= most {
+            return Err("sorry, too many clients already".to_string());
+        }
+        at.sessions += 1;
+        if let Some(database) = customer {
+            *at.by_database.entry(database.to_string()).or_default() += 1;
+        }
+        Ok(Seat { port: self.clone(), database: customer.map(str::to_string) })
+    }
+}
+
+/// One of a [`Port`]'s sessions; given back when dropped.
+#[cfg(feature = "native")]
+pub struct Seat {
+    port: Arc<Port>,
+    database: Option<String>,
+}
+
+#[cfg(feature = "native")]
+impl Drop for Seat {
+    fn drop(&mut self) {
+        let mut at = self.port.0.lock().unwrap_or_else(|e| e.into_inner());
+        at.sessions -= 1;
+        if let Some(database) = &self.database
+            && let Some(n) = at.by_database.get_mut(database)
+        {
+            *n -= 1;
+            if *n == 0 {
+                at.by_database.remove(database);
+            }
+        }
+    }
 }
 
 /// A session's place in its database's count; released when dropped.
@@ -276,6 +422,8 @@ pub struct Limits {
     defaults: RwLock<Defaults>,
     by_db: RwLock<HashMap<String, Arc<DbLimit>>>,
     overrides: RwLock<HashMap<String, Override>>,
+    /// Sessions on another process of this gateway, by database.
+    elsewhere: RwLock<HashMap<String, usize>>,
     /// Each database's shares of the memory for large messages
     /// (`Config::database_large_share` and its neighbours).
     shares: RwLock<Shares>,
@@ -283,7 +431,7 @@ pub struct Limits {
 
 impl Limits {
     pub fn new(defaults: Defaults) -> Limits {
-        Limits { defaults: RwLock::new(defaults), by_db: RwLock::new(HashMap::new()), overrides: RwLock::new(HashMap::new()), shares: RwLock::new(Shares { messages: usize::MAX, replies: usize::MAX, kept: usize::MAX }) }
+        Limits { defaults: RwLock::new(defaults), by_db: RwLock::new(HashMap::new()), overrides: RwLock::new(HashMap::new()), elsewhere: RwLock::default(), shares: RwLock::new(Shares { messages: usize::MAX, replies: usize::MAX, kept: usize::MAX }) }
     }
 
     /// Each database's shares of the memory for large messages (at start).
@@ -319,7 +467,37 @@ impl Limits {
         let mut g = self.by_db.write().unwrap_or_else(|e| e.into_inner());
         let d = self.defaults();
         let shares = *self.shares.read().unwrap_or_else(|e| e.into_inner());
-        g.entry(database.to_string()).or_insert_with(|| Arc::new(DbLimit::new(d, o, shares))).clone()
+        // Read under the table's lock, which `set_elsewhere` takes after it has
+        // written this: one of the two reaches the new entry.
+        let others = self.elsewhere.read().unwrap_or_else(|e| e.into_inner()).get(database).copied().unwrap_or(0);
+        g.entry(database.to_string())
+            .or_insert_with(|| {
+                let l = DbLimit::new(d, o, shares);
+                l.elsewhere.store(others, Ordering::Relaxed);
+                Arc::new(l)
+            })
+            .clone()
+    }
+
+    /// The sessions each database has on the process this one took over from,
+    /// all of them (none for a database not named).
+    pub fn set_elsewhere(&self, sessions: HashMap<String, usize>) {
+        {
+            let mut g = self.elsewhere.write().unwrap_or_else(|e| e.into_inner());
+            if *g == sessions {
+                return;
+            }
+            *g = sessions.clone();
+        }
+        for (db, l) in self.by_db.read().unwrap_or_else(|e| e.into_inner()).iter() {
+            l.elsewhere.store(sessions.get(db).copied().unwrap_or(0), Ordering::Relaxed);
+        }
+    }
+
+    /// The sessions here of each database that has any.
+    pub fn sessions(&self) -> HashMap<String, usize> {
+        let g = self.by_db.read().unwrap_or_else(|e| e.into_inner());
+        g.iter().map(|(db, l)| (db.clone(), l.sessions())).filter(|(_, n)| *n > 0).collect()
     }
 
     /// `database` was dropped: its own values and its counts go, and the
@@ -379,7 +557,7 @@ impl Limits {
             max_in_flight: eff.max_in_flight.unwrap_or(d.max_in_flight),
             wait_ms: eff.wait_ms.unwrap_or(d.wait_ms),
             own,
-            sessions: n(|l| l.sessions() as u64),
+            sessions: n(|l| (l.sessions() + l.elsewhere.load(Ordering::Relaxed)) as u64),
             in_flight: n(|l| l.in_flight() as u64),
             waited: n(|l| l.waited.load(Ordering::Relaxed)),
             refused_statements: n(|l| l.refused.load(Ordering::Relaxed)),
@@ -445,6 +623,22 @@ mod tests {
         assert_eq!(limits.of("a").sessions(), 0);
         drop(other);
         assert_eq!(limits.of("b").sessions(), 0);
+    }
+
+    #[test]
+    fn sessions_elsewhere_take_their_places() {
+        let limits = Limits::new(d(3, 0, 0));
+        let a = limits.of("a");
+        limits.set_elsewhere([("a".to_string(), 2), ("b".to_string(), 3)].into());
+        assert!(!a.is_full_with_others());
+        let one = a.session().unwrap();
+        assert!(a.session().is_err() && a.is_full_with_others());
+        assert!(limits.of("b").session().is_err(), "an entry made later has them too");
+        assert_eq!((limits.report("a").sessions, limits.sessions()), (3, [("a".to_string(), 1)].into()));
+        limits.set_elsewhere(HashMap::new());
+        let _more = (a.session().unwrap(), a.session().unwrap());
+        assert!(a.session().is_err() && !a.is_full_with_others(), "full by itself");
+        drop(one);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -597,5 +791,30 @@ mod tests {
         let _a = l.session().unwrap();
         let _b = l.session().unwrap();
         assert!(l.session().is_err());
+    }
+
+    #[tokio::test]
+    async fn a_database_takes_a_part_of_a_link() {
+        let all = LinkShares::default();
+        let shop = all.of(1, "shop", 16);
+        assert!(Arc::ptr_eq(&shop, &all.of(1, "shop", 16)) && !Arc::ptr_eq(&shop, &all.of(2, "shop", 16)));
+        let wait = Duration::from_millis(20);
+        let mut held = Vec::new();
+        for _ in 0..4 {
+            held.push(shop.place(false, wait).await.unwrap());
+        }
+        let refused = shop.place(false, wait).await.unwrap_err();
+        assert!(refused.message("shop").contains("too many statements in flight for database \"shop\""));
+        assert!(all.of(1, "other", 16).place(false, wait).await.is_ok(), "another database has its own");
+        // The transaction that would end their wait goes on.
+        let commit = shop.place(true, wait).await.unwrap();
+        held.pop();
+        assert!(shop.place(false, wait).await.is_ok(), "one ended");
+        drop((commit, held));
+        for i in 0..200 {
+            all.of(1, &format!("d{i}"), 16);
+        }
+        let kept = all.0.lock().unwrap();
+        assert!(kept.len() < 200 && kept.contains_key(&(1, "shop".to_string())), "{}", kept.len());
     }
 }

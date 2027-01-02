@@ -1,7 +1,7 @@
 // The library's limit (`lib.rs`): the native listener's server is
 // instantiated here with the database's handler, and proving its futures
 // `Send` runs as deep as the library's own.
-#![recursion_limit = "256"]
+#![recursion_limit = "512"]
 
 use std::env;
 
@@ -68,6 +68,9 @@ mod kv_args;
 #[cfg(feature = "broker")]
 mod broker_args;
 mod shard_args;
+/// `--kv-warm-restart` and `--stats-warm-restart`.
+#[cfg(any(feature = "kv_cache", feature = "query_stats"))]
+mod warm_args;
 
 #[derive(Clone, Debug, ValueEnum)]
 enum PgTlsMode {
@@ -285,7 +288,8 @@ struct Args {
     list_profiles_json: bool,
 
     /// Serve `/livez`, `/readyz` and `/metrics` (Prometheus) over HTTP at
-    /// this address (default: off). `/readyz` answers 503 while a log is
+    /// this address (default: off). `/readyz` answers 503 until the server
+    /// has started, from the moment it is told to stop, and while a log is
     /// poisoned or, under strict replication, too few peers stream. No
     /// authentication: bind it to loopback or a management network.
     #[cfg(feature = "ops_http")]
@@ -376,8 +380,8 @@ struct Args {
     auto_compact_time_share_pct: Option<u64>,
 
     /// How long an automatic compaction retries the log checkpoint, its table
-    /// stopped, before keeping the file tails (default: 250; 0 never
-    /// checkpoints)
+    /// stopped, before cutting the files without one (default: 250; 0 never
+    /// checkpoints and never cuts them, so the pointer file only grows)
     #[arg(long = "auto-compact-checkpoint-wait-ms", value_name = "MS")]
     auto_compact_checkpoint_wait_ms: Option<u64>,
 
@@ -430,6 +434,21 @@ struct Args {
     /// the flag is not given.
     #[arg(long = "partition-max-open", value_name = "N")]
     partition_max_open: Option<usize>,
+
+    /// How many databases open at once when the server starts. 0 (the
+    /// default) decides from the cores and the memory, 8 at most; 1 opens
+    /// them one after the other, as through 1.2.9. The default database
+    /// opens first and alone, and those that share a storage location or
+    /// have key/value stores open in turn.
+    #[arg(long = "open-parallel", value_name = "N", default_value_t = 0)]
+    open_parallel: usize,
+
+    /// How long a starting server reads what each database's first statement
+    /// needs of its catalogue (types, domains, views, functions, triggers and
+    /// grants) before it serves, in milliseconds. What is not read by then is
+    /// read while it serves. 0 serves at once.
+    #[arg(long = "warm-ready-wait-ms", value_name = "MILLISECONDS", default_value_t = 1000)]
+    warm_ready_wait_ms: u64,
 
     /// Cache size in number of entries (default: 100_000)
     #[arg(long = "cache-size", alias = "cache_size", value_name = "N")]
@@ -732,6 +751,67 @@ struct Args {
     )]
     idle_session_timeout: std::time::Duration,
 
+    // --- replacing a running server (SIGUSR2, docs/zero-downtime.md) -------
+    /// On SIGUSR2 the binary now at this server's path takes its place, and
+    /// no connection is refused meanwhile: how many seconds open
+    /// transactions and running statements have to end before they are
+    /// closed. New connections wait that long at most, plus the time the
+    /// data directory takes to close and open. Counted from the moment the
+    /// server closes, after `--handover-wait-secs`.
+    #[arg(long = "handover-drain-secs", value_name = "SECONDS", default_value_t = 10)]
+    handover_drain_secs: u64,
+
+    /// How long this server may prepare a handover while it still serves, in
+    /// seconds: it writes the index snapshots and checkpoints the logs before
+    /// the sessions are told to go, so that closing the data directory takes
+    /// a moment. 0 leaves all of it to the close.
+    #[arg(
+        long = "handover-prepare-secs",
+        value_name = "SECONDS",
+        default_value_t = rasterizeddb_core::prepare::DEFAULT_SECS
+    )]
+    handover_prepare_secs: u64,
+
+    /// How long a stop may take in all, in seconds: ending the sessions, the
+    /// index snapshots, the last upload to S3 and the checkpoint. What does
+    /// not fit is left out, which loses nothing and makes the next start
+    /// slower. Keep it below the service manager's stop timeout. 0: each part has only its own limit.
+    #[arg(long = "stop-deadline-secs", value_name = "SECONDS", default_value_t = 50)]
+    stop_deadline_secs: u64,
+
+    /// How long a server being replaced goes on serving, new connections
+    /// included, for the transactions open at that moment to end. Nothing is
+    /// closed before they have. 0: it closes at once, and they have
+    /// `--handover-drain-secs`.
+    #[arg(long = "handover-wait-secs", value_name = "SECONDS", default_value_t = 30)]
+    handover_wait_secs: u64,
+
+    /// What happens when one of them has not ended by then: `give-up` (the
+    /// default) calls the update off and the server serves on; `end` goes on
+    /// with it, and the transaction is closed after the drain.
+    #[arg(long = "handover-overrun", value_name = "end|give-up", default_value = "give-up")]
+    handover_overrun: rasterizeddb_core::handover::Overrun,
+
+    /// How long the new server has to open the data directory. Past it, it
+    /// is ended and this server's binary serves again.
+    #[arg(long = "handover-open-secs", value_name = "SECONDS", default_value_t = 600)]
+    handover_open_secs: u64,
+
+    /// Replaces a running server by the program now at its path, and exits:
+    /// 0 when the new process serves, 1 when the update was called off and
+    /// the server serves on, 3 when only a restart can update it, 2 when the
+    /// outcome is not known. Names the server by its process id or its
+    /// systemd unit. Linux.
+    #[arg(long = "update-running", value_name = "PID|UNIT")]
+    update_running: Option<String>,
+
+    /// After the stop signal, how many seconds the server still serves while
+    /// `/readyz` (`--ops-listen`) answers 503, so that a load balancer sends
+    /// its clients elsewhere first. Must be below the service manager's stop
+    /// timeout. 0: it stops at once.
+    #[arg(long = "stop-delay-secs", value_name = "SECONDS", default_value_t = 0)]
+    stop_delay_secs: u64,
+
     // --- native (rastcp) protocol authentication --------------------------
     /// How native connections authenticate: `scram-sha-256` (default) or
     /// `trust`.
@@ -988,6 +1068,13 @@ struct Args {
     #[arg(long = "storage-min-free", value_name = "SIZE")]
     storage_min_free: Option<String>,
 
+    /// Whether a database over the storage limit its tenancy policy gives it
+    /// (`CREATE TENANT … LIMITS (storage = '20GB')`, enterprise builds) has
+    /// its writes refused with 53100 (default on). Off, the limits only
+    /// reserve room at `CREATE TENANT`.
+    #[arg(long = "tenant-quotas", value_name = "on|off", default_value = "on")]
+    tenant_quotas: String,
+
     /// Refuse writes (53100) while the data disk has less free space than
     /// this, keeping the rest for the log, checkpoints and the statements that
     /// free space. Reads continue. `512MB`, `2GiB` or bytes; `0` is off
@@ -1033,8 +1120,9 @@ struct Args {
     /// End the statement holding the most memory (the oldest when none has
     /// charged any) with 53200 when the server's resident memory passes this, then every running one if it stays above, before
     /// the kernel's out-of-memory killer ends the server. `8GiB`, bytes, or
-    /// `N%` of the memory this process may use; `0` is off (default off; the
-    /// mission-critical profile sets 90%). Linux and Windows.
+    /// `N%` of the memory this process may use; `0` is off (default off, but
+    /// 80% where customers share the server; the mission-critical profile
+    /// sets 90%). Linux and Windows.
     #[arg(long = "memory-limit", value_name = "SIZE|N%")]
     memory_limit: Option<String>,
 
@@ -1101,7 +1189,7 @@ struct Args {
     replication_compression: Option<String>,
 
     /// How long a commit waits for its peers: `async` (default), `sync`,
-    /// `quorum:N` or `all`.
+    /// `majority` (of the cluster, this node counted), `quorum:N` or `all`.
     #[arg(long = "replication-mode", value_name = "MODE")]
     replication_mode: Option<String>,
 
@@ -1199,6 +1287,10 @@ struct Args {
     #[command(flatten)]
     kv: kv_args::KvArgs,
 
+    #[cfg(any(feature = "kv_cache", feature = "query_stats"))]
+    #[command(flatten)]
+    warm: warm_args::WarmArgs,
+
     #[cfg(feature = "broker")]
     #[command(flatten)]
     broker: broker_args::BrokerArgs,
@@ -1253,6 +1345,8 @@ fn apply_storage_flags(config: &Configuration, location: &str) -> Result<(), Str
 
     for spec in &config.storage_locations {
         let (path, role, weight) = parse_location_spec(spec)?;
+        // One there under another name of the directory is there.
+        let path = pool.as_named(&path);
         // Already present (the root included): reported at info rather than
         // refused, since the flag describes intent and the intent is satisfied.
         if pool.role_of(&path).is_some() {
@@ -1394,7 +1488,7 @@ fn replication_config(
     if let Some(mode) = args.replication_mode.as_deref() {
         config.sync_mode = SyncMode::parse(mode).ok_or_else(|| {
             format!(
-                "--replication-mode {:?}: expected async, sync, quorum:N or all",
+                "--replication-mode {:?}: expected async, sync, majority, quorum:N or all",
                 mode
             )
         })?;
@@ -1908,8 +2002,10 @@ fn apply_profile(args: &mut Args) -> Result<Option<String>, String> {
             "raft-mode" => (args.shard.raft_mode != "leader").then(|| args.shard.raft_mode.clone()),
             #[cfg(feature = "sharding_raft")]
             "raft-fsync" => (!args.shard.raft_fsync.eq_ignore_ascii_case("on")).then(|| args.shard.raft_fsync.clone()),
+            #[cfg(feature = "sharding_raft")]
+            "raft-reads" => (!args.shard.raft_reads.eq_ignore_ascii_case("lease")).then(|| args.shard.raft_reads.clone()),
             #[cfg(not(feature = "sharding_raft"))]
-            "raft-mode" | "raft-fsync" => continue,
+            "raft-mode" | "raft-fsync" | "raft-reads" => continue,
             #[cfg(feature = "ops_http")]
             "ops-listen" => args.ops_listen.map(|a| a.to_string()),
             #[cfg(not(feature = "ops_http"))]
@@ -1971,6 +2067,8 @@ fn apply_profile(args: &mut Args) -> Result<Option<String>, String> {
             "raft-mode" => args.shard.raft_mode = value.to_string(),
             #[cfg(feature = "sharding_raft")]
             "raft-fsync" => args.shard.raft_fsync = value.to_string(),
+            #[cfg(feature = "sharding_raft")]
+            "raft-reads" => args.shard.raft_reads = value.to_string(),
             #[cfg(feature = "ops_http")]
             "ops-listen" => args.ops_listen = value.parse().ok(),
             #[cfg(feature = "s3_backup")]
@@ -1993,6 +2091,56 @@ fn apply_profile(args: &mut Args) -> Result<Option<String>, String> {
 }
 
 fn main() -> std::io::Result<()> {
+    // Before all else: started as a worker for JavaScript functions, this
+    // process becomes one here and does nothing of what follows.
+    rasterizeddb_core::core::js::run_if_asked();
+    // `--supports handover`: exit 0 when this build can take over from a
+    // running server (`rasterizeddb_core::handover`).
+    if std::env::args().nth(1).as_deref() == Some("--supports") {
+        // `--supports snapshots=<versions>`: exit 0 when it loads the index
+        // snapshots of a build of those versions, and `--supports snapshots`
+        // prints its own (`index_store::versions`).
+        use rasterizeddb_core::core::index_store::versions;
+        std::process::exit(match std::env::args().nth(2).as_deref() {
+            Some("handover") if cfg!(unix) => 0,
+            // It tells `--update-running` what becomes of one.
+            Some("handover-report") if cfg!(target_os = "linux") => 0,
+            Some("snapshots") => {
+                println!("{}", versions::tuple());
+                0
+            }
+            Some(what) => match what.strip_prefix("snapshots=").map(versions::loads) {
+                Some(Ok(())) => 0,
+                Some(Err(why)) => {
+                    eprintln!("the index snapshots would be rebuilt: {why}");
+                    1
+                }
+                None => 1,
+            },
+            None => 1,
+        });
+    }
+    // `--data-dir-oldest DIR`: the oldest version that can open what is in
+    // DIR, alone on standard output. No answer is exit 1 and nothing there.
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--data-dir-oldest")) {
+        let Some(dir) = std::env::args_os().nth(2) else {
+            eprintln!("--data-dir-oldest needs a data directory");
+            std::process::exit(2);
+        };
+        match rasterizeddb_core::core::database::incompat::oldest_version(std::path::Path::new(&dir)) {
+            Ok(version) => {
+                println!("{version}");
+                std::process::exit(0);
+            }
+            Err(e) => {
+                eprintln!("the oldest version that can open {} is not known: {e}", dir.to_string_lossy());
+                std::process::exit(1);
+            }
+        }
+    }
+    // Before anything else is open: the sockets of the server this one
+    // replaces, if it does.
+    rasterizeddb_core::handover::begin();
     // `pg_postmaster_start_time()` answers this moment.
     rasterizeddb_core::core::rql::pg_functions::server_started();
     // First, before anything compiled for x86-64-v3 has a chance to run: on a
@@ -2027,14 +2175,31 @@ fn main() -> std::io::Result<()> {
         }
         return Ok(());
     }
+    if let Some(which) = &args.update_running {
+        std::process::exit(rasterizeddb_core::update_running::run(which));
+    }
+    rasterizeddb_core::shutdown::set_stop_delay(args.stop_delay_secs);
+    // The clone split this shard came from, if it came from one.
+    #[cfg(feature = "sharding_raft")]
+    let mut raft_split_off = None;
     // A Raft snapshot fetched before the last restart: swapped in now,
     // before anything reads the data directory (saved settings, the shard
     // marker, the catalogue).
     #[cfg(feature = "sharding_raft")]
     if args.shard.raft_id.is_some()
+        && !rasterizeddb_core::handover::taking_over()
         && let Some(root) = args.location.as_deref()
     {
-        match rasterizeddb_core::core::shard::raft_snapshot::finish_install(std::path::Path::new(root)) {
+        use rasterizeddb_core::core::shard::raft_snapshot;
+        // Or the group of the shard this node was cloned from, left.
+        match raft_snapshot::finish_detach(std::path::Path::new(root)) {
+            Ok(off) => raft_split_off = off,
+            Err(e) => {
+                eprintln!("leaving the source shard's raft group: {e}");
+                std::process::exit(2);
+            }
+        }
+        match raft_snapshot::finish_install(std::path::Path::new(root), args.shard.raft_clone && raft_split_off.is_none()) {
             Ok(true) => println!("Installed the raft snapshot fetched before the restart"),
             Ok(false) => {}
             Err(e) => {
@@ -2220,6 +2385,16 @@ fn main() -> std::io::Result<()> {
             std::process::exit(2);
         }
     }
+    // Where the ledgers' files are is known now, and nothing has read one.
+    #[cfg(feature = "sharding_raft")]
+    if args.shard.raft_id.is_some()
+        && !rasterizeddb_core::handover::taking_over()
+        && let Some(root) = args.location.as_deref()
+        && let Err(e) = rasterizeddb_core::core::shard::raft_snapshot::adopt_ledgers(std::path::Path::new(root))
+    {
+        eprintln!("the ledger files of the raft snapshot just installed: {e}");
+        std::process::exit(2);
+    }
 
     // Before the database opens: a shard's directory is marked, its map
     // epoch checked and its ownership installed, so no statement ever runs
@@ -2310,6 +2485,9 @@ fn main() -> std::io::Result<()> {
             Err(e) => return Err(std::io::Error::other(format!("--query-stats: {}", e))),
         }
     }
+    // Before any database opens: each reads what the last stop left it.
+    #[cfg(any(feature = "kv_cache", feature = "query_stats"))]
+    args.warm.apply().map_err(std::io::Error::other)?;
     // The same runtime state `SET CONFIG auto_compact.*` writes; before any
     // catalogue opens, so its task's first pass sees them.
     if let Some(spec) = args.log_statement_values.as_deref() {
@@ -2593,6 +2771,10 @@ fn main() -> std::io::Result<()> {
             }));
         }
 
+        // SIGUSR2: this server's place taken by the binary now at its path.
+        rasterizeddb_core::handover::watch_signal(handover_options(&args));
+        rasterizeddb_core::shutdown::set_stop_deadline(args.stop_deadline_secs);
+
         // Freed heap goes back to the kernel once the server has been quiet
         // for a few seconds (`idle_trim`); `RDB_IDLE_TRIM=0` turns it off.
         rasterizeddb_core::idle_trim::server_runtime();
@@ -2663,6 +2845,36 @@ fn main() -> std::io::Result<()> {
         };
         #[cfg(debug_assertions)]
         let _ = standalone_restore;
+
+        // While nothing is waited for yet: the first login needs it.
+        rasterizeddb_core::auth::seed_random_early();
+
+        // Everything above only read. A server taking over from a running
+        // one waits here until that one has closed the data directory.
+        rasterizeddb_core::handover::take_data(std::path::Path::new(db_location));
+
+        // The probes and metrics, before the databases: opening them can take
+        // long, and from outside a server that does it must not look dead.
+        // Not for a run that serves nothing.
+        #[cfg(feature = "ops_http")]
+        let ops = {
+            let one_shot = standalone_restore;
+            #[cfg(feature = "pg_import")]
+            let one_shot = one_shot || args.pg_import.wants_import();
+            match args.ops_listen {
+                Some(addr) if !one_shot => match rasterizeddb_core::ops_http::open(addr).await {
+                    Ok(ops) => {
+                        println!("Ops endpoints (/livez, /readyz, /metrics) on http://{addr}");
+                        Some(ops)
+                    }
+                    Err(e) => {
+                        eprintln!("--ops-listen {addr}: {e}");
+                        std::process::exit(2);
+                    }
+                },
+                _ => None,
+            }
+        };
 
         // Before anything opens a table: a restore rewrites the files the
         // engine is about to memory-map, and the WAL recovery that
@@ -2742,7 +2954,8 @@ fn main() -> std::io::Result<()> {
             paths.extend(args.storage_location.iter().filter_map(|spec| parse_location_spec(spec).ok().map(|(p, _, _)| p)));
             rasterizeddb_core::core::write_floor::start(floor, paths);
         }
-        if let Some(limit) = args.memory_limit.as_deref() {
+        let shared = rasterizeddb_core::core::policy_hooks::installed();
+        if let Some(limit) = rasterizeddb_core::core::memory_guard::limit_or_default(args.memory_limit.as_deref(), shared) {
             match rasterizeddb_core::core::memory_guard::parse_limit(limit) {
                 Some(bytes) => rasterizeddb_core::core::memory_guard::start(bytes),
                 // A share of memory this platform cannot read (a profile's
@@ -2767,6 +2980,8 @@ fn main() -> std::io::Result<()> {
                 }
             }
         }
+
+        rasterizeddb_core::core::database::opening::set_open_parallel(args.open_parallel);
 
         // One catalogue, holding the default database and every other database
         // found under the location. The root directory *is* the default
@@ -2846,21 +3061,36 @@ fn main() -> std::io::Result<()> {
             }
         }
 
-        // The probes and metrics, once there is a catalogue to report on.
+        // The probes are about the databases from here on; `/readyz` waits
+        // for the listeners.
         #[cfg(feature = "ops_http")]
-        if let Some(addr) = args.ops_listen {
-            if let Err(e) = rasterizeddb_core::ops_http::spawn(addr, catalog.clone()).await {
-                eprintln!("--ops-listen {addr}: {e}");
+        if let Some(ops) = &ops {
+            ops.serves(catalog.clone());
+        }
+
+        // Commit timestamps (`core::shard::clock`), before the first commit
+        // or replicated entry of this run.
+        #[cfg(feature = "sharding")]
+        match args.shard.stamps_commits() {
+            Ok(false) => {}
+            Ok(true) => {
+                let root = catalog.root_path().ok_or_else(|| "the shard has no data directory".to_string());
+                if let Err(e) = root.and_then(|r| rasterizeddb_core::core::shard::clock::activate(&r, &catalog)) {
+                    eprintln!("--commit-timestamps: {e}");
+                    std::process::exit(2);
+                }
+            }
+            Err(e) => {
+                eprintln!("{e}");
                 std::process::exit(2);
             }
-            println!("Ops endpoints (/livez, /readyz, /metrics) on http://{addr}");
         }
 
         // The shard's Raft group (sharding-plan.md B3): its store, its
         // runtime, the apply into the catalogue, and the peers' listener.
         #[cfg(feature = "sharding_raft")]
         match args.shard.raft() {
-            Ok(Some((id, net))) => {
+            Ok(Some((id, mut net))) => {
                 use rasterizeddb_core::core::shard::{raft_apply, raft_group, raft_net, raft_store};
                 match args.shard.raft_fsync.to_ascii_lowercase().as_str() {
                     "on" | "true" | "1" => raft_store::set_sync(true),
@@ -2870,6 +3100,18 @@ fn main() -> std::io::Result<()> {
                         std::process::exit(2);
                     }
                 }
+                let lease = match args.shard.raft_reads() {
+                    Ok((mode, lease)) => {
+                        raft_apply::set_read_mode(mode);
+                        // Certified members serve reads at their own
+                        // snapshots: no lease to keep.
+                        lease.filter(|_| args.shard.raft_mode != "certified")
+                    }
+                    Err(e) => {
+                        eprintln!("{e}");
+                        std::process::exit(2);
+                    }
+                };
                 let dir = std::path::Path::new(args.location.as_deref().unwrap_or(".")).join("raft");
                 let (store, restored) = match raft_store::RaftStore::open(&dir) {
                     Ok(s) => s,
@@ -2878,6 +3120,21 @@ fn main() -> std::io::Result<()> {
                         std::process::exit(2);
                     }
                 };
+                // A clone that split off begins a group of its own, alone;
+                // `--raft-join` still names the source's, which may go on
+                // sending to it.
+                let split_off = args.shard.raft_clone && raft_split_off.is_some();
+                let mut refused: Vec<u64> = raft_split_off.iter().flat_map(|o| o.source.iter().copied()).collect();
+                if split_off {
+                    refused.extend(net.peers.keys().copied());
+                    net.peers.clear();
+                }
+                let joining = !args.shard.raft_join.is_empty() && !split_off;
+                if joining && args.shard.raft_clone {
+                    let shard = args.shard.shard_id.unwrap_or(0);
+                    raft_apply::set_clone(shard);
+                    println!("Raft learner {id}: copying the shard of {:?} to become shard {shard}", args.shard.raft_join);
+                }
                 let peer_ids: Vec<u64> = net.peers.keys().copied().collect();
                 let leadership = match args.shard.raft_leadership(id, &peer_ids) {
                     Ok(l) => l,
@@ -2895,6 +3152,21 @@ fn main() -> std::io::Result<()> {
                     eprintln!("the raft snapshot just installed: {e}");
                     std::process::exit(2);
                 }
+                if let Some(root) = args.location.as_deref()
+                    && let Err(e) = rasterizeddb_core::core::shard::raft_snapshot::settle_vaults(std::path::Path::new(root), &catalog).await
+                {
+                    eprintln!("the vaults of the raft snapshot just installed: {e}");
+                    std::process::exit(2);
+                }
+                if restored.snapshot.is_some()
+                    && let Err(e) = rasterizeddb_core::core::shard::raft_snapshot::drop_prepared_once(
+                        std::path::Path::new(args.location.as_deref().unwrap_or(".")),
+                        &catalog,
+                    )
+                {
+                    eprintln!("the raft snapshot just installed: {e}");
+                    std::process::exit(2);
+                }
                 let machine: Box<dyn raft_group::StateMachine> = if witness {
                     println!("Raft witness {id}: votes and keeps the log, holds no data and serves no sessions");
                     Box::new(raft_apply::WitnessMachine::default())
@@ -2907,7 +3179,13 @@ fn main() -> std::io::Result<()> {
                         }
                     }
                 };
-                let transport = raft_net::RastcpTransport::new(net.clone());
+                let transport = match raft_net::RastcpTransport::new(net.clone(), &dir) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        eprintln!("the raft group's members: {e}");
+                        std::process::exit(2);
+                    }
+                };
                 let ask: rasterizeddb_core::core::shard::raft_snapshot::ChunkFetcher = {
                     let transport = transport.clone();
                     std::sync::Arc::new(move |to, bytes| {
@@ -2917,18 +3195,23 @@ fn main() -> std::io::Result<()> {
                 };
                 let snapshots: std::sync::Arc<dyn raft_group::Snapshots> =
                     std::sync::Arc::new(rasterizeddb_core::core::shard::raft_snapshot::NodeSnapshots { catalog: catalog.clone(), node: id, ask });
-                let voters = std::iter::once(id).chain(net.peers.keys().copied());
+                let initial = if joining {
+                    rasterizeddb_raft::Config { voters: net.peers.keys().copied().collect(), learners: [id].into() }
+                } else {
+                    rasterizeddb_raft::Config::new(std::iter::once(id).chain(net.peers.keys().copied()))
+                };
                 let group = raft_group::Group::start(
                     id,
                     store,
                     restored,
-                    rasterizeddb_raft::Config::new(voters),
+                    initial,
                     rasterizeddb_raft::Timing::default(),
                     machine,
-                    std::sync::Arc::new(raft_net::Sender(transport)),
-                    raft_group::Options { leadership, log_keep: args.shard.raft_log_keep, snapshots: Some(snapshots) },
+                    std::sync::Arc::new(raft_net::Sender(transport.clone())),
+                    raft_group::Options { leadership, log_keep: args.shard.raft_log_keep, snapshots: Some(snapshots), lease, joining, refused },
                 );
                 raft_apply::install(group.clone(), id, catalog.clone());
+                rasterizeddb_core::core::shard::members::start(transport, &dir);
                 // Certified multi-primary: every member takes writes, and
                 // sequences interleave by this member's place among the
                 // voters (docs/certified-replication.md).
@@ -2943,18 +3226,40 @@ fn main() -> std::io::Result<()> {
                     let mut voters: Vec<u64> = std::iter::once(id).chain(net.peers.keys().copied()).collect();
                     voters.sort_unstable();
                     let slot = voters.iter().position(|v| *v == id).unwrap_or(0) as u64;
+                    rasterizeddb_core::core::shard::certified::set_leader_wait(args.shard.raft_leader_wait_ms);
                     rasterizeddb_core::core::shard::certified::activate(args.shard.raft_seq_stride, slot);
+                    // The other members commit through this one while it
+                    // leads. It hands leadership over as it begins to stop,
+                    // and again when it comes back (`--raft-preferred-leader`)
+                    // before the last session has ended.
+                    let leading = group.clone();
+                    rasterizeddb_core::shutdown::on_termination(move || {
+                        tokio::spawn(async move {
+                            loop {
+                                leading.step_down(RAFT_STEP_DOWN).await;
+                                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                            }
+                        });
+                    });
                     println!(
                         "Certified multi-primary replication: member {id} of {} (sequence class {slot} of {})",
                         voters.len(),
                         args.shard.raft_seq_stride
                     );
                 }
-                tokio::spawn(async move {
-                    if let Err(e) = raft_net::serve(net, group).await {
-                        log::error!("the raft listener stopped: {e}");
+                // Bound here, not in the task: a socket handed over by the
+                // server before this one is closed if nobody has taken it
+                // when this one says it serves.
+                match raft_net::bind(&net).await {
+                    Ok(server) => {
+                        tokio::spawn(async move {
+                            if let Err(e) = raft_net::serve(server, group).await {
+                                log::error!("the raft listener stopped: {e}");
+                            }
+                        });
                     }
-                });
+                    Err(e) => log::error!("the raft listener stopped: {e}"),
+                }
             }
             Ok(None) => {}
             Err(e) => {
@@ -2973,15 +3278,23 @@ fn main() -> std::io::Result<()> {
                 // before effect, so a gateway holds them for the process
                 // that starts next; those running finish (`drain`, below).
                 rasterizeddb_core::shutdown::on_termination(rasterizeddb_core::core::shard::rshard::stop_admitting);
+                // A shard the gateways cannot reach only looks alive: its
+                // own pgwire answers, every routed statement fails. Its
+                // listener failing (a port in use, a bad certificate)
+                // ends the process, for the supervisor to see.
+                let stopped = |e: std::io::Error| -> ! {
+                    log::error!("the rshard listener stopped: {e}; a shard cannot run without it, exiting");
+                    eprintln!("the rshard listener stopped: {e}; a shard cannot run without it, exiting");
+                    std::process::exit(2);
+                };
+                // Bound before the start goes on, as the raft listener is.
+                let server = match rasterizeddb_core::core::shard::rshard::bind(&config).await {
+                    Ok(server) => server,
+                    Err(e) => stopped(e),
+                };
                 tokio::spawn(async move {
-                    // A shard the gateways cannot reach only looks alive: its
-                    // own pgwire answers, every routed statement fails. Its
-                    // listener failing (a port in use, a bad certificate)
-                    // ends the process, for the supervisor to see.
-                    if let Err(e) = rasterizeddb_core::core::shard::rshard::serve(catalog, config).await {
-                        log::error!("the rshard listener stopped: {e}; a shard cannot run without it, exiting");
-                        eprintln!("the rshard listener stopped: {e}; a shard cannot run without it, exiting");
-                        std::process::exit(2);
+                    if let Err(e) = rasterizeddb_core::core::shard::rshard::serve_on(catalog, server).await {
+                        stopped(e);
                     }
                 });
             }
@@ -3005,7 +3318,19 @@ fn main() -> std::io::Result<()> {
         // the configuration below, which does not change what they hold.
         rasterizeddb_core::core::database::catalog::register_served(catalog.clone());
         // Databases held to a number of bytes by a tenancy policy.
-        rasterizeddb_core::core::tenant_limits::start(catalog.clone());
+        match args.tenant_quotas.to_ascii_lowercase().as_str() {
+            "on" | "true" | "1" => {
+                if rasterizeddb_core::core::policy_hooks::installed() {
+                    tokio::spawn(rasterizeddb_core::core::tenant_quota::run(catalog.clone()));
+                }
+                rasterizeddb_core::core::tenant_limits::start(catalog.clone());
+            }
+            "off" | "false" | "0" => rasterizeddb_core::core::tenant_quota::set_enabled(false),
+            other => {
+                eprintln!("--tenant-quotas {other}: write on or off");
+                std::process::exit(2);
+            }
+        }
         // Every database's, each in its own directory: they all replicate.
         for database in catalog.all() {
             if database.has_replication_files() {
@@ -3481,6 +3806,16 @@ fn main() -> std::io::Result<()> {
                 eprintln!("{e}");
                 std::process::exit(2);
             }
+            // Messages of transactions that committed just before the last
+            // stop, under the broker's settings as given.
+            for database in catalog.all() {
+                rasterizeddb_core::pgwire::broker_outbox::drain_at_start(&database).await;
+            }
+            #[cfg(feature = "sharding_raft")]
+            {
+                let catalog = catalog.clone();
+                tokio::spawn(rasterizeddb_core::pgwire::broker_outbox::follow_leadership(move || catalog.all()));
+            }
             let (socket_mode, socket_group) = socket_permissions(&args);
             match args.broker.native(socket_mode, socket_group, args.pg_cert.as_deref(), args.pg_key.as_deref()) {
                 Ok(Some(config)) => match rasterizeddb_core::core::broker::net::bind(&config).await {
@@ -3652,6 +3987,17 @@ fn main() -> std::io::Result<()> {
             }
         };
 
+        // What each database's first statement would read of its catalogue.
+        rasterizeddb_core::core::database::opening::read_registries(
+            &catalog,
+            std::time::Duration::from_millis(args.warm_ready_wait_ms),
+        )
+        .await;
+
+        // Before a hand-over may begin, which asks it for the databases.
+        rasterizeddb_core::prepare::set_handover_secs(args.handover_prepare_secs);
+        rasterizeddb_core::prepare::serve(catalog.clone());
+        rasterizeddb_core::handover::expect_listeners(native.is_some() as usize + pgwire.is_some() as usize);
         let sealing = catalog.clone();
         let native_catalog = catalog.clone();
         let native_side = async move {
@@ -3674,35 +4020,82 @@ fn main() -> std::io::Result<()> {
                 None => Ok(()),
             }
         };
-        if let Err(e) = futures::future::try_join(native_side, pgwire_side).await {
+        // Once the stop begins, all the others drain beside these two: one
+        // after another, each of them added its grace to the stop.
+        let others = async move {
+            let mysql = async move {
+                #[cfg(feature = "mysql_wire")]
+                {
+                    if let Some(server) = mysql_server {
+                        server.drain(rasterizeddb_core::shutdown::drain_grace(std::time::Duration::from_secs(10))).await;
+                    }
+                }
+            };
+            let mssql = async move {
+                #[cfg(feature = "mssql_wire")]
+                {
+                    if let Some(server) = mssql_server {
+                        server.drain(rasterizeddb_core::shutdown::drain_grace(std::time::Duration::from_secs(10))).await;
+                    }
+                }
+            };
+            // The gateways' requests that were running answer, then their
+            // connections close.
+            let shard = async {
+                #[cfg(feature = "sharding")]
+                rasterizeddb_core::core::shard::rshard::drain(rasterizeddb_core::shutdown::drain_grace(std::time::Duration::from_secs(10))).await;
+            };
+            // The Redis and broker connections, which finish what they were
+            // sent.
+            let lines = async {
+                #[cfg(any(feature = "kv_cache", feature = "broker"))]
+                {
+                    let left = rasterizeddb_core::core::listen::drain(rasterizeddb_core::shutdown::drain_grace(std::time::Duration::from_secs(5))).await;
+                    if left > 0 {
+                        log::warn!("{left} Redis or broker connection(s) still open at the end; they are cut");
+                    }
+                }
+            };
+            tokio::join!(mysql, mssql, shard, lines);
+        };
+        let sides = futures::future::try_join(native_side, pgwire_side);
+        tokio::pin!(sides);
+        let stopped = tokio::select! {
+            // Before the stop only an error ends them.
+            ended = &mut sides => {
+                if ended.is_ok() {
+                    others.await;
+                }
+                ended
+            }
+            _ = rasterizeddb_core::shutdown::stopping() => tokio::join!(&mut sides, others).0,
+        };
+        if let Err(e) = stopped {
             log::error!("{}", e);
             eprintln!("{e}");
             rasterizeddb_core::shutdown::finalize();
             std::process::exit(2);
         }
-        #[cfg(feature = "mysql_wire")]
-        if let Some(server) = mysql_server {
-            server.drain(std::time::Duration::from_secs(10)).await;
+        // This member's own writes are done: another one leads from here on,
+        // rather than the group finding out by an election timeout. Where its
+        // sequences are goes before, which only a leader can write.
+        #[cfg(feature = "sharding_raft")]
+        if rasterizeddb_core::core::shard::raft_apply::group().is_some() {
+            rasterizeddb_core::shutdown::record_before_step_down(&sealing).await;
         }
-        #[cfg(feature = "mssql_wire")]
-        if let Some(server) = mssql_server {
-            server.drain(std::time::Duration::from_secs(10)).await;
+        #[cfg(feature = "sharding_raft")]
+        if let Some((group, _)) = rasterizeddb_core::core::shard::raft_apply::group()
+            && !group.step_down(RAFT_STEP_DOWN).await
+        {
+            log::warn!("no other voter took the raft group's leadership; the group elects a leader when it can");
         }
-        // The gateways' requests that were running answer, then their
-        // connections close.
-        #[cfg(feature = "sharding")]
-        rasterizeddb_core::core::shard::rshard::drain(std::time::Duration::from_secs(10)).await;
+        rasterizeddb_core::prepare::end(std::time::Duration::from_secs(3)).await;
         // Every listener has drained and ended its sessions: the shutdown
         // clean point (docs/persistent-indexes.md §3).
         rasterizeddb_core::shutdown::seal_all(&sealing).await;
 
-        // The last commits to the bucket, waited for: the flush the signal
-        // started is a task the runtime's end would cancel. 30 s, inside
-        // a 60 s stop timeout (the cloud units') with the drain and the seal.
         #[cfg(feature = "s3_backup")]
-        if let Some(service) = rasterizeddb_core::core::backup::service() {
-            service.finish_on_shutdown(std::time::Duration::from_secs(30)).await;
-        }
+        rasterizeddb_core::shutdown::last_upload().await;
 
         // Both servers return once they have drained, so this is the last thing
         // the process does: flush what the WAL still holds so the next start-up
@@ -3710,7 +4103,36 @@ fn main() -> std::io::Result<()> {
         rasterizeddb_core::shutdown::finalize();
     });
 
+    // Replaced by another process: this one lets it have the directory and
+    // stands by until it serves.
+    rasterizeddb_core::handover::finish();
     Ok(())
+}
+
+/// How long a stop tries to hand the Raft group's leadership over.
+#[cfg(feature = "sharding_raft")]
+const RAFT_STEP_DOWN: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// How this server hands over on SIGUSR2, and what of its configuration
+/// cannot be: starting the same command line again must open the same
+/// server, beside this one until the directory is free.
+fn handover_options(args: &Args) -> rasterizeddb_core::handover::Options {
+    let mut refused = args.in_memory.then(|| "an in-memory server's data ends with it".to_string());
+    #[cfg(feature = "s3_backup")]
+    if args.backup.wants_restore() {
+        refused = Some("it was started with a restore, which starting it again would repeat; restart it without the restore's flags".into());
+    }
+    #[cfg(feature = "sharding_raft")]
+    if args.shard.raft_id.is_some() {
+        refused = Some("a Raft member is updated by restarting it, one member at a time: the others serve meanwhile".into());
+    }
+    rasterizeddb_core::handover::Options {
+        wait: std::time::Duration::from_secs(args.handover_wait_secs),
+        overrun: args.handover_overrun,
+        drain: std::time::Duration::from_secs(args.handover_drain_secs),
+        open: std::time::Duration::from_secs(args.handover_open_secs.max(1)),
+        refused,
+    }
 }
 
 #[cfg(all(test, feature = "storage_pools"))]
@@ -3795,6 +4217,25 @@ mod args_tests {
         #[cfg(feature = "pg_import")]
         assert_eq!(parse(&["--pg-import-json", "text"]).unwrap().pg_import.json, "text");
         <Args as clap::CommandFactory>::command().debug_assert();
+    }
+
+    /// An update waits for the open transactions, and is called off rather
+    /// than cut one, unless it is told otherwise.
+    #[test]
+    fn a_handover_waits_and_gives_up_by_default() {
+        use rasterizeddb_core::handover::Overrun;
+        let parse = |extra: &[&str]| {
+            let mut argv = vec!["rasterizeddb_core", "--location", "/tmp/x"];
+            argv.extend_from_slice(extra);
+            Args::try_parse_from(argv)
+        };
+        let options = super::handover_options(&parse(&[]).unwrap());
+        assert_eq!((options.wait.as_secs(), options.drain.as_secs(), options.overrun), (30, 10, Overrun::GiveUp));
+        let options = super::handover_options(&parse(&["--handover-wait-secs", "0", "--handover-overrun", "end"]).unwrap());
+        assert_eq!((options.wait.as_secs(), options.overrun), (0, Overrun::End));
+        assert!(parse(&["--handover-overrun", "maybe"]).is_err());
+        let args = parse(&[]).unwrap();
+        assert_eq!((args.stop_delay_secs, args.update_running), (0, None));
     }
 
     /// Mission-critical on one unprotected node says what it is missing;

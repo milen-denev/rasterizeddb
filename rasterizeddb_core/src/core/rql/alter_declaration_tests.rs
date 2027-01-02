@@ -250,6 +250,7 @@ async fn leftover_constraints_naming_a_free_name_are_retired_when_it_is_taken() 
                 parent_columns: vec!["id".into()],
                 match_full: false,
                 deferral: Default::default(),
+                not_valid: false,
                 on_delete_columns: Vec::new(),
                 on_delete: foreign_key::ReferentialAction::Cascade,
                 on_update: foreign_key::ReferentialAction::NoAction,
@@ -263,6 +264,8 @@ async fn leftover_constraints_naming_a_free_name_are_retired_when_it_is_taken() 
             &check::CheckConstraint {
                 name: format!("{table}_g_check"),
                 expression: "g > 0".into(),
+                written: None,
+                not_valid: false,
                 is_deleted: false,
             },
         )
@@ -285,6 +288,7 @@ async fn leftover_constraints_naming_a_free_name_are_retired_when_it_is_taken() 
                 parent_columns: vec!["g".into()],
                 match_full: false,
                 deferral: Default::default(),
+                not_valid: false,
                 on_delete_columns: Vec::new(),
                 on_delete: foreign_key::ReferentialAction::Cascade,
                 on_update: foreign_key::ReferentialAction::NoAction,
@@ -627,6 +631,7 @@ async fn a_stale_generated_record_under_the_target_does_not_capture_the_renamed_
         &GeneratedColumn {
             column: "b".into(),
             expression: "a * 2".into(),
+            written: None,
             is_deleted: false,
         },
     )

@@ -91,6 +91,33 @@ pub fn lint(text: &str, context: Context<'_>) -> Vec<Diagnostic> {
     out
 }
 
+/// A statement that cannot be taken back by looking at it again: it drops
+/// something, or writes every row of a table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Danger {
+    /// What it does, for the question before it is sent.
+    pub what: String,
+    /// The statement's first line, shortened.
+    pub statement: String,
+}
+
+/// The statements of `text` worth asking about before they are sent, and how
+/// many statements it holds. An `EXPLAIN` without `ANALYZE` runs nothing.
+pub fn dangers(text: &str) -> (Vec<Danger>, usize) {
+    let lexed = sqllex::lex(text);
+    let tokens: Vec<Tok<'_>> = significant(&lexed);
+    let (mut found, mut count) = (Vec::new(), 0);
+    for part in tokens.split(|token| token.is(";")).filter(|part| !part.is_empty()) {
+        count += 1;
+        let statement = Statement::new(part);
+        let Some(what) = statement.danger() else { continue };
+        let first = lexed.lines[part[0].line];
+        let from = first.get(part[0].start..).unwrap_or(first).trim();
+        found.push(Danger { what, statement: crate::views::elide(from, 120).into_owned() });
+    }
+    (found, count)
+}
+
 /// A token with what the rules need of it precomputed.
 #[derive(Debug, Clone)]
 struct Tok<'a> {
@@ -447,6 +474,45 @@ impl<'s, 'a> Statement<'s, 'a> {
         Some(at)
     }
 
+    /// What the statement drops or overwrites, in words.
+    fn danger(&self) -> Option<String> {
+        if self.tokens[0].word("EXPLAIN")
+            && !self.tokens.iter().any(|t| t.any_word(&["ANALYZE", "ANALYSE"]))
+        {
+            return None;
+        }
+        let mut unfiltered = Vec::new();
+        self.unfiltered_writes(&mut unfiltered);
+        if let Some(first) = unfiltered.into_iter().next() {
+            return Some(first.message);
+        }
+        let at = self.verb()?;
+        let word = |at: usize| self.get(at).map(|t| t.upper.clone()).unwrap_or_default();
+        match self.tokens[at].upper.as_str() {
+            "DROP" => {
+                let kind = match word(at + 1).as_str() {
+                    "MATERIALIZED" => "MATERIALIZED VIEW".to_string(),
+                    kind => kind.to_string(),
+                };
+                Some(format!("DROP {kind} removes it and what it holds"))
+            }
+            "TRUNCATE" => Some("TRUNCATE removes every row of the table".to_string()),
+            "ALTER" => (at + 1..self.tokens.len())
+                .find(|&i| {
+                    self.depth[i] == 0
+                        && self.tokens[i].word("DROP")
+                        // These change what a column takes, not what it holds.
+                        && !matches!(word(i + 1).as_str(), "DEFAULT" | "NOT" | "IDENTITY" | "EXPRESSION")
+                })
+                .map(|i| match word(i + 1).as_str() {
+                    "" => "ALTER … DROP removes a column and its values".to_string(),
+                    "CONSTRAINT" => "ALTER … DROP CONSTRAINT removes the constraint".to_string(),
+                    kind => format!("ALTER … DROP {kind} removes it and what it holds"),
+                }),
+            _ => None,
+        }
+    }
+
     /// `UPDATE t SET …` and `DELETE FROM t` with no `WHERE` touch every row.
     /// Checked for the statement's verb and for data-modifying CTEs inside it.
     fn unfiltered_writes(&self, out: &mut Vec<Diagnostic>) {
@@ -776,6 +842,40 @@ mod tests {
         assert_eq!(messages("EXPLAIN ANALYZE DELETE FROM t").len(), 1);
         // A data-modifying CTE.
         assert_eq!(messages("WITH d AS (DELETE FROM t RETURNING *) SELECT * FROM d").len(), 1);
+    }
+
+    #[test]
+    fn what_is_asked_about_before_it_is_sent() {
+        let asked = |sql: &str| dangers(sql).0.len();
+        for sql in [
+            "DELETE FROM t",
+            "update t set a = 1",
+            "DROP TABLE t",
+            "drop index i",
+            "TRUNCATE t",
+            "ALTER TABLE t DROP COLUMN c",
+            "ALTER TABLE t DROP c",
+            "EXPLAIN ANALYZE DELETE FROM t",
+            "WITH d AS (DELETE FROM t RETURNING *) SELECT * FROM d",
+        ] {
+            assert_eq!(asked(sql), 1, "{sql}");
+        }
+        for sql in [
+            "SELECT * FROM t",
+            "DELETE FROM t WHERE a = 1",
+            "UPDATE t SET a = 1 WHERE b = 2",
+            "EXPLAIN DELETE FROM t",
+            "ALTER TABLE t ALTER COLUMN c DROP NOT NULL",
+            "ALTER TABLE t ALTER COLUMN c DROP DEFAULT",
+            "INSERT INTO t VALUES ('DROP TABLE t; DELETE FROM t')",
+            "-- DROP TABLE t\nSELECT 1",
+            "",
+        ] {
+            assert_eq!(asked(sql), 0, "{sql}");
+        }
+        let (found, statements) = dangers("SELECT 1;\n  DROP TABLE a;\nDELETE FROM b;");
+        assert_eq!(statements, 3);
+        assert_eq!(found.iter().map(|d| d.statement.as_str()).collect::<Vec<_>>(), ["DROP TABLE a;", "DELETE FROM b;"]);
     }
 
     #[test]

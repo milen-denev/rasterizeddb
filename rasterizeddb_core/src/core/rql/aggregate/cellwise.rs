@@ -260,7 +260,7 @@ fn fixed_by_its_columns(expr: &Expr) -> bool {
         Expr::Cast(inner, ty) => plain_type(ty) && fixed_by_its_columns(inner),
         Expr::NumericCast { value, .. } | Expr::TypmodCast { value, .. } => fixed_by_its_columns(value),
         Expr::Call(f, args) => function_is_fixed(f) && all(args),
-        Expr::JsonPath { .. } | Expr::DynamicPath { .. } | Expr::PathOf { .. } => false,
+        Expr::JsonPath { .. } | Expr::DynamicPath { .. } | Expr::PathOf { .. } | Expr::ByKey(_) => false,
     }
 }
 
@@ -348,9 +348,12 @@ impl Node {
                     return None;
                 }
                 let c = Condition {
-                    left: Box::new(constant_folded(&c.left, schema)),
+                    left: Box::new(match &c.right {
+                        Some(r) => constant_beside(&c.left, r, schema),
+                        None => constant_folded(&c.left, schema),
+                    }),
                     cmp: c.cmp,
-                    right: c.right.as_ref().map(|r| Box::new(constant_folded(r, schema))),
+                    right: c.right.as_ref().map(|r| Box::new(constant_beside(r, &c.left, schema))),
                     wide: Default::default(),
                 };
                 if let Some(node) = Node::over_a_column(&c, slot_of) {
@@ -446,6 +449,7 @@ impl Node {
         two_valued: bool,
     ) -> Result<Vec<u8>, String> {
         let rows = chunk.rows;
+        crate::core::cancel::turn(rows * 4)?;
         Ok(match self {
             Node::Not(inner) => {
                 let mut mask = inner.mask(sources, chunk, wanted, false)?;
@@ -601,6 +605,37 @@ fn constant_folded(expr: &Expr, schema: &[SchemaField]) -> Expr {
     }
 }
 
+/// [`constant_folded`] for one side of a comparison. A folded timestamp no
+/// longer says whether it is a `timestamp` or a `timestamptz`, and is compared
+/// as the number it is. In a zone other than UTC the two kinds are different
+/// numbers, so beside the other kind the constant is converted here.
+fn constant_beside(expr: &Expr, other: &Expr, schema: &[SchemaField]) -> Expr {
+    use crate::core::rql::zoned::is_wall;
+    let folded = constant_folded(expr, schema);
+    let zone = crate::core::session_zone::current();
+    if zone.is_utc() || matches!(expr, Expr::Literal { .. }) {
+        return folded;
+    }
+    let Expr::Literal { bytes, db_type: DbType::DATETIME } = &folded else { return folded };
+    let Ok(us) = <[u8; 8]>::try_from(&bytes[..]).map(i64::from_le_bytes) else { return expr.clone() };
+    if crate::core::rql::expr::columns_of(other).is_empty() {
+        return expr.clone();
+    }
+    let other_is_wall = match crate::core::rql::expr::static_type(other) {
+        DbType::DATETIME => is_wall(other),
+        DbType::DATE => true,
+        _ => return expr.clone(),
+    };
+    match (is_wall(expr), other_is_wall) {
+        (true, false) => Expr::Literal { bytes: zone.to_utc(us).to_le_bytes().to_vec(), db_type: DbType::DATETIME },
+        // The column is converted, not the constant: where the clock goes
+        // forward, wall clocks and instants are not in one order. The cast
+        // says that the constant is an instant.
+        (false, true) => Expr::Cast(Box::new(folded), DbType::DATETIME),
+        _ => folded,
+    }
+}
+
 /// What one aggregate needs evaluated.
 #[derive(Default)]
 struct Extra {
@@ -644,23 +679,33 @@ impl Choice {
             return None;
         }
         let width = ty.get_size() as usize;
+        // The `CASE` that gives a constant below: made once, not once a
+        // branch, each time with all the others copied.
+        let mut alone: Option<ArgExpression> = None;
         let mut pick = |result: Option<&Expr>| -> Option<Pick> {
             match result {
                 None | Some(Expr::Null) => Some(Pick::Null),
                 Some(Expr::Column(f)) => (f.db_type == *ty).then(|| Pick::Column(slot_of(f.write_order))),
                 Some(constant) if crate::core::rql::expr::columns_of(constant).is_empty() && fixed_by_its_columns(constant) => {
+                    // Every branch is copied for each constant.
+                    crate::core::cancel::must_turn(256 * (whens.len() + 1));
                     // What the `CASE` gives when this branch is taken: the
                     // constant in the type of them all.
-                    let one = || Box::new(Expr::Literal { bytes: 1i32.to_le_bytes().to_vec(), db_type: DbType::I32 });
-                    let taken = Cond::Cmp(Condition { left: one(), cmp: Cmp::Eq, right: Some(one()), wide: Default::default() });
-                    let mut all = vec![(taken, constant.clone())];
-                    all.extend(whens.iter().cloned());
-                    let alone = ArgExpression {
-                        expr: Expr::Case { whens: all, otherwise: otherwise.clone() },
-                        schema: argument.schema.clone(),
-                    };
+                    let alone = alone.get_or_insert_with(|| {
+                        let one = || Box::new(Expr::Literal { bytes: 1i32.to_le_bytes().to_vec(), db_type: DbType::I32 });
+                        let taken = Cond::Cmp(Condition { left: one(), cmp: Cmp::Eq, right: Some(one()), wide: Default::default() });
+                        let mut all = vec![(taken, Expr::Null)];
+                        all.extend(whens.iter().cloned());
+                        ArgExpression {
+                            expr: Expr::Case { whens: all, otherwise: otherwise.clone() },
+                            schema: argument.schema.clone(),
+                        }
+                    });
+                    if let Expr::Case { whens, .. } = &mut alone.expr {
+                        whens[0].1 = constant.clone();
+                    }
                     let row = Row { position: 0, columns: Default::default(), length: 0 };
-                    match evaluated_argument(&alone, declared, &row).ok()? {
+                    match evaluated_argument(alone, declared, &row).ok()? {
                         Some(bytes) if bytes.len() == width => Some(Pick::Constant(bytes)),
                         Some(_) => None,
                         None => Some(Pick::Null),
@@ -701,6 +746,7 @@ impl Choice {
             None => vec![1; rows],
         };
         for (node, pick) in &mut self.whens {
+            crate::core::cancel::turn(rows * 4)?;
             let mask = node.mask(sources, chunk, Some(&open), true)?;
             let taken: Vec<u8> = mask.iter().zip(&open).map(|(m, o)| (*m == TRUE && *o != 0) as u8).collect();
             put(&mut self.values, &mut self.nulls, self.width, pick, &taken, sources, chunk)?;
@@ -959,7 +1005,7 @@ impl Cellwise {
         let Some(Some(key)) = self.keys.get_mut(k) else {
             return Err("a computed grouping key cannot be folded from cells".to_string());
         };
-        key.of(sources, chunk, r, |row| crate::core::rql::expr::eval(&computed.expr, row, &computed.schema))
+        key.of(sources, chunk, r, |row| crate::core::rql::expr::eval_output_planned(&computed.expr, computed.wide, row, &computed.schema))
     }
 }
 
@@ -994,6 +1040,7 @@ fn fold_extra(
     sources: &CellSources,
     chunk: &ColumnChunk,
 ) -> Result<(), String> {
+    crate::core::cancel::turn(chunk.rows * 4)?;
     let mask: Option<&[u8]> = extra.filter.map(|f| &masks[f][..]);
     let place = |r: usize| gids.map_or(0, |gids| gids[r] as usize * stride) + at;
     let Some(field) = input.arg else {
@@ -1046,6 +1093,9 @@ fn fold_extra(
     for r in 0..chunk.rows {
         if mask.is_some_and(|m| m[r] != TRUE) {
             continue;
+        }
+        if r % 256 == 255 {
+            crate::core::cancel::turn(256 * 32)?;
         }
         let acc = &mut accs[place(r)];
         match (&mut extra.arg, input.program, input.arg_expr) {
@@ -1140,5 +1190,39 @@ mod tests {
         })
         .collect();
         assert!(refused.is_empty(), "{}", refused.join("\n"));
+    }
+
+    /// A timestamp constant beside a column of the other kind is converted in
+    /// the session's zone, and still compared in a loop where it can be.
+    #[test]
+    fn a_timestamp_constant_is_compared_in_the_sessions_zone() {
+        use crate::core::statement_clock::{StatementClock, on_thread};
+        let mut schema: Vec<SchemaField> = ["w", "p"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, name)| SchemaField::new(name.to_string(), DbType::DATETIME, 8, 0, i as u64, false))
+            .collect();
+        schema[1].without_time_zone = true;
+        let compiled = |zone: &str, text: &str| {
+            let zone = crate::core::session_zone::parse(zone).expect("a zone").0;
+            on_thread(Some(StatementClock { zone, ..Default::default() }), || {
+                let cond = crate::core::rql::expr::parse_cond(text, &schema).expect(text);
+                match Node::compile(&cond, &schema, &mut |order| order as usize).expect(text) {
+                    Node::Int { value, .. } => Some(value),
+                    _ => None,
+                }
+            })
+        };
+        const HOUR: i128 = 3_600_000_000;
+        let ten = crate::core::value_codec::parse_timestamp_local_us("2026-07-01 10:00").expect("a timestamp") as i128;
+        let (stamp, instant) = ("'2026-07-01 10:00'::timestamp", "'2026-07-01 10:00+00'::timestamptz");
+        for (zone, east) in [("UTC", 0), ("Europe/Sofia", 3)] {
+            assert_eq!(compiled(zone, &format!("w >= {stamp}")), Some(ten - east * HOUR), "{zone}");
+            assert_eq!(compiled(zone, &format!("{stamp} < w")), Some(ten - east * HOUR), "{zone}");
+            assert_eq!(compiled(zone, &format!("p >= {stamp}")), Some(ten), "{zone}");
+            assert_eq!(compiled(zone, &format!("w >= {instant}")), Some(ten), "{zone}");
+        }
+        assert_eq!(compiled("UTC", &format!("p >= {instant}")), Some(ten));
+        assert_eq!(compiled("Europe/Sofia", &format!("p >= {instant}")), None, "the column is converted");
     }
 }

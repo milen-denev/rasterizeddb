@@ -33,6 +33,12 @@ tokio::task_local! {
     pub(crate) static MYSQL_BOOLEAN_AGGREGATES: ();
 }
 
+/// Whether this session's statements may: the MySQL front end's is here, or
+/// on a node that told this one (`statement_clock::lenient_booleans`).
+pub(crate) fn booleans_are_numbers() -> bool {
+    MYSQL_BOOLEAN_AGGREGATES.try_with(|_| ()).is_ok() || crate::core::statement_clock::lenient_booleans()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AggFunc {
     Count,
@@ -144,6 +150,28 @@ impl AggFunc {
         )
     }
 
+    /// Whether an `ORDER BY` inside the call says anything: a collecting
+    /// aggregate's order, or which value `any_value` gives.
+    pub(crate) fn reads_order(&self) -> bool {
+        self.collects() || *self == AggFunc::AnyValue
+    }
+
+    /// Whether this call keeps its values until the group is done:
+    /// `any_value(x ORDER BY y)` does, `any_value(x)` holds one.
+    fn keeps_values(&self, call: Option<&AggCall>) -> bool {
+        self.collects() || *self == AggFunc::AnyValue && call.is_some_and(|c| !c.order.is_empty())
+    }
+
+    /// [`Self::check_argument`], of an argument written as `written`: the
+    /// `max` that stands for a key a grouping set leaves out reads no value,
+    /// and is a NULL of any type (`ROLLUP` over a boolean was refused).
+    pub fn check_argument_as_written(&self, arg: Option<&SchemaField>, written: &str) -> Result<(), String> {
+        if *self == AggFunc::Max && crate::core::rql::grouping_sets::absent_key(written).is_some() {
+            return Ok(());
+        }
+        self.check_argument(arg)
+    }
+
     /// Refuses an aggregate over a type PostgreSQL has no such aggregate
     /// for (42883): `sum` and `avg` over a legacy `CHAR` or text, `sum`,
     /// `avg`, `min`, `max` over a boolean or a document, and the rest below. They folded nothing (its four bytes are no number) and
@@ -190,14 +218,35 @@ impl AggFunc {
                 AggFunc::Sum | AggFunc::Avg if f.db_type == DbType::STRING => {
                     return Err(format!("function {}({}) does not exist", self.name(), shown()));
                 }
+                // Nor is a date, a timestamp (summed as its microseconds), a
+                // uuid, bytes or an address. (MySQL's `SUM(ts)` is a number.)
+                AggFunc::Sum | AggFunc::Avg
+                    if matches!(
+                        f.db_type,
+                        DbType::DATE | DbType::DATETIME | DbType::TIMESTAMP | DbType::UUID | DbType::BYTEA | DbType::INET | DbType::CIDR
+                            | DbType::ARRAY
+                    ) && !crate::core::statement_clock::front_end() =>
+                {
+                    let ty = match f.db_type {
+                        DbType::DATETIME if !f.without_time_zone => "timestamp with time zone",
+                        DbType::DATETIME | DbType::TIMESTAMP => "timestamp without time zone",
+                        _ => shown(),
+                    };
+                    return Err(format!("function {}({ty}) does not exist", self.name()));
+                }
+                // PostgreSQL's are of the interval a time is cast to; a NULL
+                // was answered.
+                AggFunc::Sum | AggFunc::Avg if f.db_type == DbType::TIME && !crate::core::statement_clock::front_end() => {
+                    return Err(format!("0A000: {0}() of a time is not supported: cast it, as in {0}(t::interval)", self.name()));
+                }
                 // PostgreSQL has no `sum`, `avg`, `min` or `max` of a
                 // boolean (`bool_and`, `bool_or` and `count(*) FILTER` are
                 // its forms); these answered a number and a boolean. MySQL
                 // has them — its BOOLEAN is TINYINT(1), and `SUM(active)`
                 // is how it counts — so a statement its front end sends keeps
-                // them ([`MYSQL_BOOLEAN_AGGREGATES`]).
+                // them ([`booleans_are_numbers`]).
                 AggFunc::Sum | AggFunc::Avg | AggFunc::Min | AggFunc::Max
-                    if f.db_type == DbType::BOOL && MYSQL_BOOLEAN_AGGREGATES.try_with(|_| ()).is_err() =>
+                    if f.db_type == DbType::BOOL && !booleans_are_numbers() =>
                 {
                     return Err(format!("function {}(boolean) does not exist", self.name()));
                 }
@@ -205,7 +254,7 @@ impl AggFunc {
                 // aggregate by: `sum` and `avg` answered NULL over one, and
                 // `min` and `max` a document picked by its bytes.
                 AggFunc::Sum | AggFunc::Avg | AggFunc::Min | AggFunc::Max
-                    if matches!(f.db_type, DbType::JSONB | DbType::JSON | DbType::JSONTEXT) =>
+                    if matches!(f.db_type, DbType::JSONB | DbType::JSON | DbType::JSONTEXT) || f.literal_type() == DbType::JSONTEXT =>
                 {
                     let document = if f.db_type == DbType::JSONB { "jsonb" } else { "json" };
                     return Err(format!("function {}({}) does not exist", self.name(), document));
@@ -405,6 +454,59 @@ pub struct ArgExpression {
     pub schema: Vec<SchemaField>,
 }
 
+/// The delimiter that says each value `string_agg` collects has its own with
+/// it ([`with_delimiter`]). Of a DISTINCT the order of the pairs follows,
+/// three letters a key: `v` for the value or `d` for the delimiter, `a` or `z`
+/// for its direction, `f` or `l` for where a NULL goes.
+pub(crate) const OWN_DELIMITERS: &str = "__rdb\u{1}own";
+
+/// Where the delimiter of a value is NULL. It sorts behind every text, as a
+/// NULL does.
+const NO_DELIMITER: &str = "\u{10FFFF}\0";
+
+/// A value for `string_agg` with the delimiter that goes before it, in one
+/// text: the value, a zero byte, which no text holds, and the delimiter. They
+/// sort as the pair does, and a DISTINCT tells pairs apart by both.
+pub(crate) fn with_delimiter(value: &str, delimiter: Option<&str>) -> String {
+    format!("{value}\0{}", delimiter.unwrap_or(NO_DELIMITER))
+}
+
+/// The same of a `bytea`, which may hold any byte: the value's length first,
+/// its top bit for a delimiter that is NULL.
+pub(crate) fn bytes_with_delimiter(value: &[u8], delimiter: Option<&[u8]>) -> Vec<u8> {
+    let len = value.len() as u64 | if delimiter.is_none() { 1 << 63 } else { 0 };
+    [&len.to_be_bytes()[..], value, delimiter.unwrap_or_default()].concat()
+}
+
+/// The value and the delimiter of [`with_delimiter`].
+fn own_delimiter(held: &[u8], bytes: bool) -> Option<(&[u8], Option<&[u8]>)> {
+    if bytes {
+        let len = u64::from_be_bytes(held.get(..8)?.try_into().ok()?);
+        let (value, delimiter) = held[8..].split_at_checked(usize::try_from(len & !(1 << 63)).ok()?)?;
+        return Some((value, (len >> 63 == 0).then_some(delimiter)));
+    }
+    let at = held.iter().position(|b| *b == 0)?;
+    let delimiter = &held[at + 1..];
+    Some((&held[..at], (delimiter != NO_DELIMITER.as_bytes()).then_some(delimiter)))
+}
+
+/// Two such pairs in the order [`OWN_DELIMITERS`] is followed by.
+fn pairs_in_order(keys: &str, x: &(&[u8], Option<&[u8]>), y: &(&[u8], Option<&[u8]>)) -> std::cmp::Ordering {
+    for key in keys.as_bytes().chunks_exact(3) {
+        let (a, b) = if key[0] == b'v' { (Some(x.0), Some(y.0)) } else { (x.1, y.1) };
+        let found = match (a, b) {
+            (Some(a), Some(b)) if key[1] == b'z' => b.cmp(a),
+            (Some(a), Some(b)) => a.cmp(b),
+            (None, None) => std::cmp::Ordering::Equal,
+            (none, _) => if none.is_none() == (key[2] == b'f') { std::cmp::Ordering::Less } else { std::cmp::Ordering::Greater },
+        };
+        if found.is_ne() {
+            return found;
+        }
+    }
+    std::cmp::Ordering::Equal
+}
+
 /// What an aggregate call holds besides its argument and FILTER: a second
 /// argument and an `ORDER BY` written inside the parentheses.
 #[derive(Debug, Clone, Default)]
@@ -502,7 +604,18 @@ pub(crate) fn build_call(
         }
         // The fraction, a constant between 0 and 1, kept as its text.
         (AggFunc::PercentileCont | AggFunc::PercentileDisc, Some(text)) => {
-            let fraction: f64 = text
+            // `0.5::float8`, as a bound value is written: the number alone.
+            let number = match text.rsplit_once("::") {
+                Some((number, ty))
+                    if ["float8", "double precision", "float", "numeric", "decimal", "real", "float4"]
+                        .iter()
+                        .any(|t| ty.trim().eq_ignore_ascii_case(t)) =>
+                {
+                    number
+                }
+                _ => text,
+            };
+            let fraction: f64 = number
                 .trim()
                 .trim_matches('\'')
                 .parse()
@@ -525,9 +638,20 @@ pub(crate) fn build_call(
                 .unwrap_or(text);
             if text.eq_ignore_ascii_case("NULL") {
                 None
-            } else if text.len() >= 2 && text.starts_with('\'') && text.ends_with('\'') {
+            } else if text.len() >= 2
+                && text.starts_with('\'')
+                && crate::core::rql::expr::closing_quote(text) == Some(text.len() - 1)
+            {
                 Some(crate::core::value_codec::unquote_sql(text).into_owned())
             } else {
+                if distinct && let Some(order) = order {
+                    let listed = [same_expression_text(argument), same_expression_text(second.unwrap_or(text))];
+                    if !crate::core::rql::order_by::parse(order)?.iter().all(|t| listed.contains(&same_expression_text(&t.token))) {
+                        return Err(
+                            "in an aggregate with DISTINCT, ORDER BY expressions must appear in argument list".to_string(),
+                        );
+                    }
+                }
                 return Err(format!(
                     "string_agg with the delimiter {text}, not a constant, is not supported yet"
                 ));
@@ -570,8 +694,8 @@ pub(crate) fn build_call(
                     }
                 }
             }
-            // Only the aggregates that keep their values in order read it.
-            if !func.collects() {
+            // Only the aggregates whose answer it changes read it.
+            if !func.reads_order() {
                 continue;
             }
             let (expr, schema) = match parsed {
@@ -722,6 +846,99 @@ pub enum SelectItem {
 /// collides with a real column: a schema cannot hold a name with this prefix.
 pub(crate) const COMPUTED_INPUT_PREFIX: &str = "__agg_";
 
+/// The type `array_agg` of an argument is described as: an array of the
+/// argument's type, or of its elements' when it is an array itself;
+/// [`DbType::ARRAY`] (`text[]`) where that type has no array of its own here.
+pub(super) fn collected_array_type(arg: Option<&SchemaField>, arg_expr: Option<&ArgExpression>) -> DbType {
+    use crate::core::rql::expr;
+    let element = match (arg_expr, arg) {
+        (Some(computed), _) => match expr::static_type(&computed.expr) {
+            DbType::ARRAY => return expr::typed_array_element(&computed.expr).map_or(DbType::ARRAY, DbType::ARRAYOF),
+            DbType::DATETIME if expr::yields_timestamp(&computed.expr) => DbType::TIMESTAMP,
+            ty => ty,
+        },
+        (None, Some(field)) => field.declared_type(),
+        (None, None) => return DbType::ARRAY,
+    };
+    match element {
+        DbType::ARRAYOF(code) => DbType::ARRAYOF(code),
+        element => crate::core::value_codec::element_read_type(&element).map_or(DbType::ARRAY, |t| DbType::ARRAYOF(t.to_byte())),
+    }
+}
+
+/// The length of the `character(n)` an aggregate that picks one of its values
+/// gives, 0 for one of no length; `None` for any other value.
+pub(crate) fn picked_character(func: AggFunc, arg: Option<&SchemaField>, arg_expr: Option<&ArgExpression>) -> Option<u32> {
+    use crate::core::rql::type_modifier::TextTypmod;
+    if !matches!(func, AggFunc::Min | AggFunc::Max | AggFunc::AnyValue | AggFunc::Mode) {
+        return None;
+    }
+    match (arg_expr, arg) {
+        (Some(computed), _) => crate::core::rql::expr::bpchar_width(&computed.expr),
+        (None, Some(field)) if field.db_type == DbType::STRING => match field.text_typmod() {
+            Some(TextTypmod::Bpchar(n)) => Some(n),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The column aggregate `slot` of a computed expression is read as: its result
+/// type and scale, named `__agg_<slot>`. One place for the computed select item
+/// and the computed `HAVING` condition.
+pub(crate) fn computed_input_field(
+    slot: usize,
+    func: AggFunc,
+    arg: Option<&SchemaField>,
+    arg_expr: Option<&ArgExpression>,
+) -> SchemaField {
+    let ty = func.result_type(arg.map(|f| &f.db_type));
+    let mut synth_field = SchemaField::new(
+        format!("{COMPUTED_INPUT_PREFIX}{slot}"),
+        ty.clone(),
+        ty.get_size(),
+        0,
+        slot as u64,
+        false,
+    );
+    // SUM, MIN and MAX of a `NUMERIC(p, s)` column fold its stored
+    // integers, so their result is at the column's scale; AVG divides at
+    // the engine scale or wider (`AggFunc::decimal_output_scale`). Carried
+    // here so the expression lifts it to the engine scale like a column
+    // read — `MIN(v) + 1` over a `NUMERIC(10,2)` added 1 to 100 as 10^9
+    // to 10^4.
+    if matches!(ty, DbType::DECIMAL) {
+        synth_field.scale = func.synthetic_scale(arg);
+    }
+    // `array_agg(n)` is an array of its argument's type, so an element
+    // of it is one: `(array_agg(n ORDER BY ts DESC))[1]` over a bigint
+    // was described (and sent) as text, and a driver reading an integer
+    // refused the column. An array that is picked from others (`max(a)`)
+    // is one of its argument's elements.
+    let picked = matches!(func, AggFunc::Min | AggFunc::Max | AggFunc::AnyValue | AggFunc::Mode | AggFunc::PercentileDisc);
+    if (matches!(func, AggFunc::ArrayAgg) || picked && ty == DbType::ARRAY)
+        && let DbType::ARRAYOF(code) = collected_array_type(arg, arg_expr)
+    {
+        synth_field.set_text_typmod(crate::core::rql::type_modifier::element_typmod(code, None));
+    }
+    // The greatest `character(n)` is one: compared without its blanks, and
+    // measured and matched with them, as the column is.
+    if ty == DbType::STRING
+        && let Some(n) = picked_character(func, arg, arg_expr)
+    {
+        synth_field.set_text_typmod(Some(crate::core::rql::type_modifier::TextTypmod::Bpchar(n)));
+    }
+    // MIN and MAX of a `timestamp` (without time zone) column are one
+    // too, so `max(a)::text` has no offset (`expr::yields_timestamp`).
+    if picked && ty == DbType::DATETIME {
+        synth_field.without_time_zone = match arg_expr {
+            Some(computed) => crate::core::rql::expr::yields_timestamp(&computed.expr),
+            None => arg.is_some_and(|f| f.without_time_zone),
+        };
+    }
+    synth_field
+}
+
 #[derive(Debug, Clone)]
 pub struct ComputedInput {
     pub func: AggFunc,
@@ -813,6 +1030,14 @@ pub enum ScalarFunc {
     /// `version()`: the server's name and version, as `SELECT version()`
     /// answers it, inside an expression too (`version() IS NOT NULL`).
     Version,
+}
+
+/// A field of [`Acc::IntervalSum`] that an infinite interval has marked.
+const ENDLESS: i64 = i64::MAX;
+
+/// Two such fields as one: a mark stays.
+fn onward(a: i64, b: i64) -> i64 {
+    if a == ENDLESS || b == ENDLESS { ENDLESS } else { a.saturating_add(b) }
 }
 
 /// The last `uuidv7()` timestamp handed out, in nanoseconds since the epoch.
@@ -918,7 +1143,7 @@ impl ScalarFunc {
             ScalarFunc::ClockTimestamp => crate::core::statement_clock::wall_us().to_le_bytes().to_vec(),
             // The transaction's date, as `now()` is the transaction's instant.
             ScalarFunc::CurrentDate => {
-                let micros = crate::core::statement_clock::transaction_us();
+                let micros = crate::core::session_zone::current().to_local(crate::core::statement_clock::transaction_us());
                 const DAY: i64 = 86_400_000_000;
                 // `rem_euclid` rather than `%`: a pre-epoch instant has a
                 // negative remainder, which would round the day *up* and put
@@ -946,6 +1171,15 @@ impl SelectItem {
             SelectItem::Computed { label, .. } => label,
             SelectItem::RowExpr { label, .. } => label,
             SelectItem::Window { label, .. } => label,
+        }
+    }
+
+    /// The type an item is described as, a column's as it is declared: a
+    /// `timestamp` told from a `timestamptz`, an array with its elements.
+    pub fn declared_type(&self) -> DbType {
+        match self {
+            SelectItem::Column { field, .. } => field.declared_type(),
+            _ => self.reported_type(),
         }
     }
 
@@ -987,7 +1221,7 @@ impl SelectItem {
             // `MIN`/`MAX` of a typed array column is that array type, as the
             // column is (`integer[]`), and its cells go out in that type's
             // binary form from this one type.
-            SelectItem::Aggregate { func: AggFunc::Min | AggFunc::Max, arg: Some(field), arg_expr: None, .. }
+            SelectItem::Aggregate { func: AggFunc::Min | AggFunc::Max | AggFunc::AnyValue | AggFunc::Mode | AggFunc::PercentileDisc, arg: Some(field), arg_expr: None, .. }
                 if field.db_type == DbType::ARRAY && matches!(field.text_typmod(), Some(TextTypmod::Element(_))) =>
             {
                 match field.text_typmod() {
@@ -996,11 +1230,18 @@ impl SelectItem {
                     _ => self.result_type(),
                 }
             }
+            SelectItem::Aggregate { func: AggFunc::ArrayAgg, arg, arg_expr, .. } => {
+                collected_array_type(arg.as_ref(), arg_expr.as_ref())
+            }
+            // `first_value(a) OVER (…)` of a typed array: the array's type.
+            SelectItem::Window { spec, .. } if self.result_type() == DbType::ARRAY => {
+                spec.array_element().map_or(DbType::ARRAY, DbType::ARRAYOF)
+            }
             // `MIN`/`MAX` of a `timestamp` (without time zone) column is a
             // `timestamp`, as the column is. Its result type is the column's
             // storage type, `timestamptz`'s; described from that, the value
             // was shown with a `+00` it does not have.
-            SelectItem::Aggregate { func: AggFunc::Min | AggFunc::Max, arg: Some(field), arg_expr: None, .. }
+            SelectItem::Aggregate { func: AggFunc::Min | AggFunc::Max | AggFunc::AnyValue | AggFunc::Mode | AggFunc::PercentileDisc, arg: Some(field), arg_expr: None, .. }
                 if field.literal_type() == DbType::TIMESTAMP =>
             {
                 DbType::TIMESTAMP
@@ -1008,8 +1249,15 @@ impl SelectItem {
             // And of an expression that yields one: `max(greatest(ts, d))`,
             // `min(coalesce(ts, d))`, `max(ts + interval '1 day')` were
             // described and shown as `timestamptz`.
-            SelectItem::Aggregate { func: AggFunc::Min | AggFunc::Max, arg_expr: Some(arg), .. }
+            SelectItem::Aggregate { func: AggFunc::Min | AggFunc::Max | AggFunc::AnyValue | AggFunc::Mode | AggFunc::PercentileDisc, arg_expr: Some(arg), .. }
                 if self.result_type() == DbType::DATETIME && crate::core::rql::expr::yields_timestamp(&arg.expr) =>
+            {
+                DbType::TIMESTAMP
+            }
+            // `lag(p) OVER (…)`: described and shown as `timestamptz`, and in
+            // a session whose zone is not UTC as another time.
+            SelectItem::Window { spec, .. }
+                if self.result_type() == DbType::DATETIME && spec.yields_timestamp() =>
             {
                 DbType::TIMESTAMP
             }
@@ -1039,69 +1287,228 @@ impl SelectItem {
     }
 }
 
-/// Resolves an `ORDER BY` term against the labels a fold will produce.
+/// PostgreSQL's refusal of a `json` value where values are told apart: a
+/// `GROUP BY` key (`keys` and the computed ones among them), an item of a
+/// `SELECT DISTINCT`, the argument of an aggregate over `DISTINCT` values.
+/// `jsonb` has an equality; `json` does not.
+pub(crate) fn refuse_json_equality(
+    items: &[SelectItem],
+    keys: &[SchemaField],
+    computed: &[ComputedKey],
+    distinct: bool,
+) -> Result<(), String> {
+    use crate::core::rql::expr::lacks_equality;
+    let is_json = |f: &SchemaField| f.literal_type() == DbType::JSONTEXT;
+    let counted = |distinct: bool, arg: &Option<SchemaField>, expr: &Option<ArgExpression>| {
+        distinct
+            && match expr {
+                Some(e) => lacks_equality(&e.expr),
+                None => arg.as_ref().is_some_and(is_json),
+            }
+    };
+    let refused = keys.iter().any(is_json)
+        || computed.iter().any(|k| lacks_equality(&k.expr))
+        || items.iter().any(|item| {
+            let called = match item {
+                SelectItem::Aggregate { arg, arg_expr, distinct, .. } => counted(*distinct, arg, arg_expr),
+                SelectItem::Computed { inputs, .. } => inputs.iter().any(|i| counted(i.distinct, &i.arg, &i.arg_expr)),
+                _ => false,
+            };
+            // `ROW(js)`: a row is told apart by its values.
+            let made = matches!(item, SelectItem::RowExpr { expr, .. } | SelectItem::Computed { expr, .. } if lacks_equality(expr));
+            called || distinct && (made || item.declared_type() == DbType::JSONTEXT)
+        });
+    if refused { Err(crate::core::rql::set_ops::NO_JSON_EQUALITY.to_string()) } else { Ok(()) }
+}
+
+/// Resolves an `ORDER BY` term against the labels a fold will produce: an
+/// `order_by` key of its plan, or `None` for a term that is no item.
 ///
 /// A grouped query can only sort by something it selected — the input rows are
 /// gone once the fold has run — so the term has to name an output item. Three
 /// ways it can, in order of precision:
 ///
 /// 1. the item's label, which is how an alias is written;
-/// 2. the aggregate call itself, matched on **function and argument** —
-///    `ORDER BY SUM(a.slow_calls)` against `SUM(a.slow_calls)::bigint AS
-///    slow_calls`. The cast makes that item [`SelectItem::Computed`] rather
-///    than an `Aggregate`, so a matcher that only knew labels and bare
-///    aggregates refused a statement whose select list plainly carried the
-///    term. Computed items are searched through their `inputs`, which is
-///    where the aggregates a wrapping expression reads are kept;
-/// 3. the function alone, ignoring the argument — kept last because it is
-///    ambiguous when a statement sums two different columns, and only reached
-///    when nothing more precise matched.
-pub fn resolve_order_label(token: &str, items: &[SelectItem]) -> Option<String> {
-    let bare = crate::core::rql::lexer_query::column_name(token);
-    if let Some(item) = items.iter().find(|i| i.label().eq_ignore_ascii_case(bare)) {
+/// 2. the aggregate call itself: its function, argument, `DISTINCT`, second
+///    argument and `ORDER BY`, of an item with no `FILTER`;
+/// 3. that call under casts alone that keep its order, `ORDER BY
+///    SUM(a.slow_calls)` against `SUM(a.slow_calls)::bigint AS slow_calls`.
+///    The cast makes that item [`SelectItem::Computed`] rather than an
+///    `Aggregate`, its call one of the `inputs`.
+///
+/// Nothing less: an item of the same function over another argument, or
+/// `coalesce(sum(x), 0)` for `sum(x)`, sorted the groups by another value and
+/// said nothing. Over pgwire such a term is computed beside the items before
+/// this is reached (`distinct_on::rewrite_grouped_order`).
+///
+/// `position_of` is where a column argument is read from, for a fold over a
+/// join: its rows hold the columns by position, and `sum(a.v)` and `sum(b.v)`
+/// both read a `v`. `None` for a fold over one table.
+pub fn resolve_order_label(token: &str, items: &[SelectItem], position_of: &dyn Fn(&str) -> Option<u64>) -> Option<String> {
+    use crate::core::rql::distinct_on::norm;
+    use crate::core::rql::lexer_query::{column_name, leading_word};
+
+    // Two items can share a label (`sum(a), sum(b)`), which finds the first.
+    let key_of = |at: usize| output_key(at, items);
+
+    let bare = column_name(token);
+    // `b.k` of a join is its own column, not an item `a.k` named `k`.
+    let column = if bare.len() < token.trim().trim_matches('"').len() { position_of(token) } else { None };
+    let is_column = |i: &SelectItem| matches!(i, SelectItem::Column { field, .. } if Some(field.write_order) == column);
+    if column.is_some()
+        && let Some(at) = items.iter().position(is_column)
+    {
+        return Some(key_of(at));
+    }
+    let another = |i: &SelectItem| column.is_some() && matches!(i, SelectItem::Column { .. });
+    if let Some(item) = items.iter().find(|i| i.label().eq_ignore_ascii_case(bare) && !another(i)) {
         return Some(item.label().to_string());
     }
 
     let call = token.trim();
     let open = call.find('(')?;
     let func = AggFunc::parse(call[..open].trim())?;
-    let close = call.rfind(')')?;
-    let argument = call[open + 1..close].trim();
-    // `COUNT(*)` and `COUNT()` read no column.
-    let wanted: Option<String> = if argument.is_empty() || argument == "*" {
-        None
-    } else {
-        Some(
-            crate::core::rql::lexer_query::column_name(argument).to_ascii_lowercase(),
-        )
-    };
-
-    let same_arg = |arg: &Option<SchemaField>| match (&wanted, arg) {
-        (None, None) => true,
-        (Some(name), Some(field)) => field.name.eq_ignore_ascii_case(name),
-        _ => false,
-    };
-
-    let matched = items.iter().find(|item| match item {
-        SelectItem::Aggregate { func: f, arg, .. } => *f == func && same_arg(arg),
-        SelectItem::Computed { inputs, .. } => inputs
-            .iter()
-            .any(|input| input.func == func && same_arg(&input.arg)),
-        _ => false,
-    });
-    if let Some(item) = matched {
-        return Some(item.label().to_string());
+    // The whole term is the call: `sum(x) * -1` is another value.
+    if crate::core::rql::expr::matching_paren(call, open) != Some(call.len() - 1) {
+        return None;
     }
+    let inner = call[open + 1..call.len() - 1].trim();
+    let (distinct, inner) = match leading_word(inner, "DISTINCT") {
+        Some(rest) => (true, rest),
+        None => (false, leading_word(inner, "ALL").unwrap_or(inner)),
+    };
+    // `COUNT(*)` and `COUNT()` read no column.
+    let reads_rows = inner.is_empty() || inner == "*";
+    let (argument, second, order) = if reads_rows { (inner, None, None) } else { split_call_arguments(inner).ok()? };
+    let position = if reads_rows { None } else { position_of(argument) };
 
-    // Argument-blind fallback.
-    items
-        .iter()
-        .find(|item| match item {
-            SelectItem::Aggregate { func: f, .. } => *f == func,
-            SelectItem::Computed { inputs, .. } => inputs.iter().any(|i| i.func == func),
-            _ => false,
+    // A computed argument is named by its text.
+    let same_arg = |arg: &Option<SchemaField>| match arg {
+        None => reads_rows,
+        Some(_) if reads_rows => false,
+        Some(field) => match position {
+            Some(at) => field.write_order == at,
+            None => field.name.eq_ignore_ascii_case(column_name(argument)) || norm(&field.name) == norm(argument),
+        },
+    };
+    // `sum(x ORDER BY y)` is `sum(x)`: its item keeps no order (`build_call`).
+    let order = order.filter(|_| func.reads_order());
+    let none = AggCall::default();
+    for under_casts in [false, true] {
+        for (at, item) in items.iter().enumerate() {
+            let extras = match item {
+                SelectItem::Aggregate { func: f, arg, filter: None, distinct: d, call, .. }
+                    if !under_casts && *f == func && *d == distinct && same_arg(arg) =>
+                {
+                    call
+                }
+                SelectItem::Computed { expr, inputs, .. } if under_casts => match inputs.as_slice() {
+                    [ComputedInput { func: f, arg, filter: None, distinct: d, call, .. }]
+                        if *f == func
+                            && *d == distinct
+                            && same_arg(arg)
+                            && casts_keep_order(expr, func, arg.as_ref()) =>
+                    {
+                        call
+                    }
+                    _ => continue,
+                },
+                _ => continue,
+            };
+            let extras = extras.as_deref().unwrap_or(&none);
+            if same_second_argument(second, extras.delimiter.as_deref()) && same_order(order, &extras.order) {
+                return Some(key_of(at));
+            }
+        }
+    }
+    None
+}
+
+/// The `order_by` key of the item of the select list `list` that `token` is
+/// written as: `sum(x) / count(*)` or `sum(x)::text`, selected and sorted by.
+/// For a term that [`resolve_order_label`] does not know.
+pub(crate) fn resolve_order_text(token: &str, list: &str, items: &[SelectItem]) -> Option<String> {
+    use crate::core::rql::distinct_on::norm;
+
+    let written = crate::core::rql::lexer_ct::split_definitions(list);
+    if written.len() != items.len() {
+        return None;
+    }
+    let term = norm(token);
+    let at = written.iter().position(|item| norm(crate::core::rql::lexer_query::split_alias(item.trim()).0) == term)?;
+    Some(output_position_key(at))
+}
+
+/// Whether the second argument written in a call is the one an item has
+/// ([`AggCall::delimiter`]).
+fn same_second_argument(written: Option<&str>, delimiter: Option<&str>) -> bool {
+    let (text, d) = match (written, delimiter) {
+        (None, d) => return d.is_none(),
+        (Some(text), None) => return text.get(..4).is_some_and(|w| w.eq_ignore_ascii_case("NULL")),
+        (Some(text), Some(d)) => (text, d),
+    };
+    if text.starts_with('\'') {
+        return crate::core::rql::expr::closing_quote(text)
+            .is_some_and(|end| crate::core::value_codec::unquote_sql(&text[..=end]) == d);
+    }
+    matches!((text.parse::<f64>(), d.parse::<f64>()), (Ok(a), Ok(b)) if a == b)
+}
+
+/// Whether the `ORDER BY` written inside a call is the one an item has. Not
+/// where a key is an expression, which is not kept as it was written.
+fn same_order(written: Option<&str>, keys: &[AggOrderKey]) -> bool {
+    let Some(written) = written else { return keys.is_empty() };
+    let terms = crate::core::rql::lexer_ct::split_definitions(written);
+    terms.len() == keys.len()
+        && terms.iter().zip(keys).all(|(term, key)| {
+            let Some((expr, modifiers)) = crate::core::rql::distinct_on::sort_term(term) else { return false };
+            let descending = modifiers.starts_with(" DESC");
+            let nulls_first = if modifiers.contains("NULLS") { modifiers.ends_with("FIRST") } else { descending };
+            descending == key.descending
+                && nulls_first == key.nulls_first
+                && matches!(&key.expr, crate::core::rql::expr::Expr::Column(f)
+                    if f.name.eq_ignore_ascii_case(crate::core::rql::lexer_query::column_name(expr)))
         })
-        .map(|item| item.label().to_string())
+}
+
+/// Whether `expr` is casts around the one aggregate it reads, `func` of
+/// `arg`, that sort as the aggregate does. A number's text does not (`10` is
+/// before `9`), and a cast that rounds makes groups equal: of whole numbers
+/// `bigint` and `numeric(p, s)` keep the order, of a numeric with a fraction
+/// only a `numeric(p, s)` with the column's places.
+fn casts_keep_order(expr: &crate::core::rql::expr::Expr, func: AggFunc, arg: Option<&SchemaField>) -> bool {
+    use crate::core::rql::expr::Expr;
+    let value = func.result_type(arg.map(|a| &a.db_type));
+    let number = |ty: &DbType| {
+        matches!(ty, DbType::I16 | DbType::I32 | DbType::I64 | DbType::F32 | DbType::F64 | DbType::DECIMAL)
+    };
+    // The places the value has; `None` when they are not known.
+    let places = match (func, arg) {
+        (AggFunc::Count, _) => Some(0),
+        (AggFunc::Sum | AggFunc::Min | AggFunc::Max, Some(field)) => match field.db_type {
+            DbType::I16 | DbType::I32 | DbType::I64 => Some(0),
+            DbType::DECIMAL => field.scale,
+            _ => None,
+        },
+        _ => None,
+    };
+    let mut at = expr;
+    loop {
+        at = match at {
+            Expr::Column(_) => return true,
+            Expr::NumericCast { value: inner, scale, .. } if places.is_some_and(|p| p <= *scale) => &**inner,
+            Expr::Cast(inner, ty)
+                if number(&value)
+                    && (matches!(ty, DbType::DECIMAL | DbType::F64)
+                        || places == Some(0) && matches!(ty, DbType::I16 | DbType::I32 | DbType::I64))
+                    || *ty == value
+                    || *ty == DbType::STRING && matches!(value, DbType::DATETIME | DbType::DATE) =>
+            {
+                &**inner
+            }
+            _ => return false,
+        };
+    }
 }
 
 /// A `HAVING` predicate: a boolean over aggregate comparisons. Parsed and
@@ -1156,6 +1563,8 @@ pub struct ComputedKey {
     /// can never shadow a scanned column.
     pub write_order: u64,
     pub expr: crate::core::rql::expr::Expr,
+    /// Whether `expr` is read exactly (`expr::output_is_wide`), decided once.
+    pub wide: bool,
     /// The fields the expression reads, with their NULL companions — carried
     /// for the same reason as [`AggregateFilter::schema`]: the fold has no
     /// schema of its own to tell a NULL from a zero.
@@ -1427,7 +1836,9 @@ pub(crate) enum Acc {
     /// `SUM`/`AVG` over intervals: months, days and microseconds summed
     /// apart, as PostgreSQL's `interval_pl` adds them. Over an interval the
     /// exact accumulator read the sixteen bytes as a number and the result
-    /// came back NULL.
+    /// came back NULL. An infinite one marks a field no finite sum brings
+    /// so far: `months` for the longest, `days` for the most negative
+    /// ([`ENDLESS`]), and there it stays.
     IntervalSum {
         months: i64,
         days: i64,
@@ -1535,7 +1946,9 @@ impl Acc {
     /// The accumulator for one aggregate call: [`Acc::new`], over DISTINCT
     /// values when the call says so, and taking its delimiter or `ORDER BY`.
     pub(crate) fn for_call(func: AggFunc, arg: Option<&SchemaField>, distinct: bool, call: Option<&AggCall>) -> Self {
-        let mut plain = Acc::new(func, arg);
+        // The first value in the order written is known when all are in.
+        let keeps = !distinct && func.keeps_values(call);
+        let mut plain = Acc::new(if keeps && !func.collects() { AggFunc::ArrayAgg } else { func }, arg);
         if let Acc::Collect { order, by_value_descending, delimiter, .. } = &mut plain {
             *delimiter = call.and_then(|c| c.delimiter.clone());
             let keys = call.map(|c| c.order.as_slice()).unwrap_or(&[]);
@@ -1579,15 +1992,25 @@ impl Acc {
         match collation {
             _ if *numeric_text => {
                 let number = |v: &[u8]| std::str::from_utf8(v).ok().and_then(|s| s.trim().parse::<f64>().ok());
-                values.sort_by(|a, b| match (number(a), number(b)) {
-                    (Some(x), Some(y)) => x.total_cmp(&y).then_with(|| a.cmp(b)),
-                    _ => compare_values(a, b, ty),
+                values.sort_by(|a, b| {
+                    must_turn(A_COMPARISON * 4);
+                    match (number(a), number(b)) {
+                        (Some(x), Some(y)) => x.total_cmp(&y).then_with(|| a.cmp(b)),
+                        _ => compare_values(a, b, ty),
+                    }
                 })
             }
-            Some(strength) => values.sort_by(|a, b| crate::core::rql::collation::compare(a, b, *strength)),
-            None => values.sort_by(|a, b| compare_values(a, b, ty)),
+            Some(strength) => values.sort_by(|a, b| {
+                must_turn(A_COMPARISON + a.len().min(b.len()));
+                crate::core::rql::collation::compare(a, b, *strength)
+            }),
+            None => values.sort_by(|a, b| {
+                must_turn(A_COMPARISON);
+                compare_values(a, b, ty)
+            }),
         }
         for value in values {
+            must_turn(A_COMPARISON + value.len());
             acc.accumulate(Some(value), Some(ty));
         }
         // Last, as an ascending sort puts NULL; a descending one reverses
@@ -1934,27 +2357,13 @@ impl Acc {
                 return;
             }
             if let Some(value) = bytes {
-                // -0.0 and 0.0 are one value to `=`, and so to DISTINCT.
-                let zero = match own {
-                    DbType::F64 if value.len() == 8 && f64::from_le_bytes(value.try_into().unwrap()) == 0.0 => {
-                        Some(0f64.to_le_bytes().to_vec())
-                    }
-                    DbType::F32 if value.len() == 4 && f32::from_le_bytes(value.try_into().unwrap()) == 0.0 => {
-                        Some(0f32.to_le_bytes().to_vec())
-                    }
-                    // A legacy `CHAR`'s cells of one value are one value
-                    // (`value_codec::legacy_char_canonical`).
-                    DbType::CHAR => Some(crate::core::value_codec::legacy_char_canonical(value).to_vec()),
-                    // A NUMERIC carrying its own scale: 1.5 and 1.50 are one.
-                    DbType::DECIMAL => crate::core::value_codec::canonical_numeric_cell(value),
-                    _ => None,
-                };
-                let new = match zero {
-                    Some(canonical) => seen.insert(canonical),
-                    None if !seen.contains(value) => seen.insert(value.to_vec()),
-                    None => false,
-                };
-                if new {
+                let had = (seen.len(), keys.len());
+                insert_distinct(seen, keys, own, value);
+                // The value, and the key of one that is not its own.
+                if seen.len() > had.0 {
+                    note_kept(value.len());
+                }
+                if keys.len() > had.1 {
                     note_kept(value.len());
                 }
             }
@@ -2082,10 +2491,16 @@ impl Acc {
                 let Some(iv) = bytes.and_then(crate::core::pg_types::decode_interval) else {
                     return;
                 };
-                *months += iv.months as i64;
-                *days += iv.days as i64;
-                *micros += iv.micros as i128;
                 *n += 1;
+                match iv.infinity() {
+                    Some(true) => *months = ENDLESS,
+                    Some(false) => *days = ENDLESS,
+                    None => {
+                        *months = onward(*months, iv.months as i64);
+                        *days = onward(*days, iv.days as i64);
+                        *micros += iv.micros as i128;
+                    }
+                }
             }
             Acc::FloatSum { total, n } => {
                 let (Some(b), Some(t)) = (bytes, ty) else {
@@ -2227,12 +2642,28 @@ impl Acc {
             }
         }
         if let (
-            Acc::Distinct { seen, null, collation, keys, .. },
-            Acc::Distinct { seen: theirs, null: their_null, .. },
+            Acc::Distinct { seen, null, collation, keys, ty, .. },
+            Acc::Distinct { seen: theirs, null: their_null, keys: their_keys, .. },
         ) = (&mut *self, other)
         {
             theirs.iter().for_each(|v| note_kept(v.len()));
             match collation {
+                // No value on either side is in other bytes than its key.
+                None if keys.is_empty()
+                    && their_keys.is_empty()
+                    && *ty != DbType::JSONB
+                    && !crate::core::pg_types::has_group_key(ty) =>
+                {
+                    seen.extend(theirs.iter().cloned())
+                }
+                None => {
+                    // (In a fixed order here too.)
+                    let mut theirs: Vec<&Vec<u8>> = theirs.iter().collect();
+                    theirs.sort();
+                    for value in theirs {
+                        insert_distinct(seen, keys, ty, value);
+                    }
+                }
                 Some(strength) => {
                     // In a fixed order, so which spelling stands for a key
                     // does not depend on how the rows were split.
@@ -2244,7 +2675,6 @@ impl Acc {
                         }
                     }
                 }
-                None => seen.extend(theirs.iter().cloned()),
             }
             *null |= *their_null;
             return;
@@ -2392,8 +2822,8 @@ impl Acc {
                 Acc::IntervalSum { months, days, micros, n },
                 Acc::IntervalSum { months: m2, days: d2, micros: u2, n: n2 },
             ) => {
-                *months += *m2;
-                *days += *d2;
+                *months = onward(*months, *m2);
+                *days = onward(*days, *d2);
                 *micros += *u2;
                 *n += *n2;
             }
@@ -2493,11 +2923,19 @@ impl Acc {
         if *held == usize::MAX {
             return Err(collect_too_large(*limit));
         }
-        // The list as text, made beside the values.
-        let _room = crate::core::large_memory::room_for_value(*held as u64, 0)?;
+        // What is made beside the values: the list, an array's elements each
+        // on its own, and the text a jsonb is read from.
+        let many = values.len() as u64;
+        let beside = match func {
+            AggFunc::ArrayAgg => 64 * many,
+            AggFunc::JsonbAgg => *held as u64 + 64 * many,
+            _ => 0,
+        };
+        let _room = crate::core::large_memory::room_for_value(*held as u64, beside)?;
         let mut values: Vec<&(Vec<Option<(Vec<u8>, DbType)>>, Option<Vec<u8>>)> = values.iter().collect();
         if !order.is_empty() {
             values.sort_by(|a, b| {
+                must_turn(A_COMPARISON);
                 for (i, (descending, nulls_first)) in order.iter().enumerate() {
                     let ord = match (a.0.get(i).and_then(|k| k.as_ref()), b.0.get(i).and_then(|k| k.as_ref())) {
                         (None, None) => std::cmp::Ordering::Equal,
@@ -2541,11 +2979,19 @@ impl Acc {
             // values sort together); a tie goes to the run met first.
             AggFunc::Mode => {
                 let present: Vec<&Vec<u8>> = values.iter().filter_map(|(_, v)| v.as_ref()).collect();
+                let ty = elem.as_ref().map_or(DbType::UNKNOWN, |f| f.db_type.clone());
+                let by_value = crate::core::value_codec::needs_equality_key(&ty);
                 let mut best: Option<(&Vec<u8>, usize)> = None;
                 let mut i = 0;
                 while i < present.len() {
                     let mut j = i + 1;
-                    while j < present.len() && present[j] == present[i] {
+                    let key = by_value.then(|| crate::core::value_codec::computed_equality_key(&ty, present[i]));
+                    while j < present.len()
+                        && (present[j] == present[i]
+                            || key.as_ref().is_some_and(|key| {
+                                *key == crate::core::value_codec::computed_equality_key(&ty, present[j])
+                            }))
+                    {
                         j += 1;
                     }
                     if best.is_none_or(|(_, n)| j - i > n) {
@@ -2555,6 +3001,8 @@ impl Acc {
                 }
                 Ok(best.map(|(v, _)| v.clone()))
             }
+            // `any_value(x ORDER BY y)`: the first that is not NULL.
+            AggFunc::AnyValue => Ok(values.iter().find_map(|(_, v)| v.clone())),
             // Over the non-NULL values, in the call's order: NULL when there
             // are none, as in PostgreSQL.
             AggFunc::PercentileCont | AggFunc::PercentileDisc => {
@@ -2588,6 +3036,22 @@ impl Acc {
                     return Ok(None);
                 }
                 let sep = delimiter.as_deref().unwrap_or("");
+                let bytes = matches!(elem.as_ref().map(|f| &f.db_type), Some(DbType::BYTEA));
+                if let Some(keys) = sep.strip_prefix(OWN_DELIMITERS)
+                    && let Some(mut pairs) = present.iter().map(|v| own_delimiter(v, bytes)).collect::<Option<Vec<_>>>()
+                {
+                    if !keys.is_empty() {
+                        pairs.sort_by(|a, b| pairs_in_order(keys, a, b));
+                    }
+                    let mut out = Vec::new();
+                    for (i, (value, own)) in pairs.into_iter().enumerate() {
+                        if i > 0 {
+                            out.extend_from_slice(own.unwrap_or_default());
+                        }
+                        out.extend_from_slice(value);
+                    }
+                    return Ok(Some(out));
+                }
                 // Bytes are joined by bytes: `'\x00'` is one of them.
                 let sep = match elem.as_ref().map(|f| &f.db_type) {
                     Some(DbType::BYTEA) => std::borrow::Cow::Owned(
@@ -2615,47 +3079,72 @@ impl Acc {
                 // A boolean is `t` or `f` in an array (`boolout`); its own
                 // text is `true`, and `array_agg(f)` printed `{true,false}`.
                 let boolean = matches!(elem.as_ref().map(|f| &f.db_type), Some(DbType::BOOL));
-                let mut text = String::from("{");
-                for (i, (_, v)) in values.iter().enumerate() {
-                    if i > 0 {
-                        text.push(',');
-                    }
-                    match v {
-                        None => text.push_str("NULL"),
+                // Arrays of one shape make an array of a dimension more
+                // (`{{1,2},{3,4}}`), not one of their texts.
+                if matches!(elem.as_ref().map(|f| f.literal_type()), Some(DbType::ARRAY | DbType::ARRAYOF(_))) {
+                    return collected_arrays(values.iter().map(|(_, v)| v.as_deref())).map(Some);
+                }
+                // Built from the elements: through the array's text it took
+                // several times the values' size beside them.
+                let mut texts: Vec<Option<String>> = Vec::with_capacity(values.len());
+                for (_, v) in &values {
+                    texts.push(match v {
+                        None => None,
+                        // (An array holds a record with its fields' types.)
+                        Some(bytes) if matches!(elem.as_ref().map(|f| &f.db_type), Some(DbType::RECORD)) => {
+                            Some(crate::core::rql::records::held(bytes))
+                        }
                         Some(bytes) => {
                             let value = element(bytes)?;
-                            let value = match value.as_str() {
+                            Some(match value.as_str() {
                                 "true" if boolean => "t".to_string(),
                                 "false" if boolean => "f".to_string(),
                                 _ => value,
-                            };
-                            text.push_str(&array_element_text(&value));
+                            })
                         }
-                    }
+                    });
                 }
-                text.push('}');
                 // Under the argument's element OID, so the array orders as
                 // PostgreSQL's `array_agg` of that type does (`{10}` after
                 // `{9}` for integers; `value_codec::array_order`).
                 let oid = elem
                     .as_ref()
                     .map_or(25, |f| crate::core::value_codec::array_oid_for(&f.literal_type()));
-                crate::core::value_codec::parse_array_literal_as(&text, oid)
-                    .map(Some)
-                    .ok_or_else(|| format!("array_agg could not build the array {text}"))
+                Ok(Some(crate::core::value_codec::build_array_dims(
+                    oid,
+                    &[texts.len()],
+                    texts.iter().map(|t| t.as_deref().map(str::as_bytes)),
+                )))
             }
             AggFunc::JsonAgg | AggFunc::JsonbAgg => {
                 if values.is_empty() {
                     return Ok(None);
                 }
                 let ty = elem.as_ref().map(|f| f.literal_type()).unwrap_or(DbType::NULL);
+                let array = matches!(ty, DbType::ARRAY | DbType::ARRAYOF(_));
+                // A whole row (`whole_rows`): its argument says it is one.
+                let row = elem.as_ref().is_some_and(|f| {
+                    const ROW: &str = "__rdb_row_json";
+                    f.name.trim_start().get(..ROW.len()).is_some_and(|name| name.eq_ignore_ascii_case(ROW))
+                });
+                // A `character(n)` value is written with its padding.
+                let padded = elem.as_ref().and_then(|f| f.text_typmod()).and_then(|t| match t {
+                    crate::core::rql::type_modifier::TextTypmod::Bpchar(n) if !crate::core::statement_clock::front_end() => Some(n),
+                    _ => None,
+                });
                 let mut text = String::from("[");
                 for (i, (_, v)) in values.iter().enumerate() {
                     if i > 0 {
-                        text.push_str(", ");
+                        // `json_agg` starts a line for each array and row
+                        // that is there.
+                        text.push_str(if v.is_some() && (array || row || ty == DbType::RECORD) { ", \n " } else { ", " });
                     }
                     match v {
                         None => text.push_str("null"),
+                        Some(bytes) if array => text.push_str(&crate::core::rql::pg_functions::more::array_json(
+                            &crate::core::rql::expr::Value::Data { bytes: bytes.clone(), db_type: DbType::ARRAY },
+                        )?),
+                        Some(bytes) if ty == DbType::RECORD => text.push_str(&crate::core::rql::records::json(bytes)?),
                         Some(bytes) => {
                             let rendered = element(bytes)?;
                             match ty {
@@ -2680,7 +3169,10 @@ impl Acc {
                                 // And a `timestamptz` with its offset in full
                                 // (`+00:00`), as PostgreSQL's JSON form has it.
                                 DbType::DATETIME => text.push_str(&json_string(&json_timestamptz(&rendered))),
-                                _ => text.push_str(&json_string(&rendered)),
+                                _ => match padded {
+                                    Some(n) => text.push_str(&json_string(&crate::core::rql::type_modifier::pad_to(&rendered, n))),
+                                    None => text.push_str(&json_string(&rendered)),
+                                },
                             }
                         }
                     }
@@ -2913,6 +3405,13 @@ impl Acc {
             }
             Acc::IntervalSum { months, days, micros, n } => {
                 let out_of_range = || "interval out of range".to_string();
+                if *months == ENDLESS || *days == ENDLESS {
+                    if months == days {
+                        return Err(out_of_range());
+                    }
+                    let last = *months == ENDLESS;
+                    return Ok(crate::core::pg_types::encode_interval(crate::core::pg_types::Interval::infinite(last)));
+                }
                 let sum = crate::core::pg_types::Interval {
                     months: i32::try_from(*months).map_err(|_| out_of_range())?,
                     days: i32::try_from(*days).map_err(|_| out_of_range())?,
@@ -3322,7 +3821,7 @@ fn fold_with(plan: &AggregatePlan, rows: &[Row], byte_table: bool) -> Result<Vec
 /// any other kind than those, a grouping column or a literal is refused.
 fn reads_only_cells(plan: &AggregatePlan, cellwise: &Cellwise) -> bool {
     let plain = |item: &SelectItem| match item {
-        SelectItem::Aggregate { func, .. } => !func.collects(),
+        SelectItem::Aggregate { func, call, .. } => !func.keeps_values(call.as_deref()),
         _ => false,
     };
     // An expression over finished aggregates (`COUNT(*)::integer`, which
@@ -3332,7 +3831,7 @@ fn reads_only_cells(plan: &AggregatePlan, cellwise: &Cellwise) -> bool {
     !cellwise.refused()
         && plan.items.iter().enumerate().all(|(i, item)| match item {
             SelectItem::Aggregate { .. } => plain(item),
-            SelectItem::Computed { inputs, .. } => inputs.iter().all(|input| !input.func.collects()),
+            SelectItem::Computed { inputs, .. } => inputs.iter().all(|input| !input.func.keeps_values(input.call.as_deref())),
             SelectItem::Column { .. } | SelectItem::Literal { .. } => true,
             // The select item a computed key is shown in: echoed from the key.
             SelectItem::RowExpr { .. } => plan.computed_keys.iter().any(|k| k.item == Some(i)),
@@ -3635,6 +4134,7 @@ fn fold_program(
     chunk: &crate::core::processor::column_scan::ColumnChunk,
 ) -> Result<(), String> {
     use crate::core::rql::agg_program::Outcome;
+    crate::core::cancel::turn(chunk.rows * 16)?;
     // The whole chunk's arguments a column at a time, when every row's
     // comes out exactly at one scale; a row at a time otherwise, which is
     // also where a row's own error is raised.
@@ -3684,6 +4184,12 @@ enum KeySource<'p> {
     /// A scanned column, by its slot in `positions`.
     Column(usize),
 }
+
+use crate::core::cancel::must_turn;
+
+/// What one comparison of two values or groups adds to the count of a sort's
+/// turns (`cancel::must_turn`).
+const A_COMPARISON: usize = 32;
 
 /// A streaming `GROUP BY`: rows are pushed one at a time and the groups are
 /// emitted by [`Folder::finish`].
@@ -3781,9 +4287,10 @@ pub struct Folder<'p> {
     /// form (`value_codec::legacy_char_canonical`): an older build's `''`
     /// and `' '`, or `'a'` and `'a '`, are one value and one group.
     legacy_char_keys: Vec<bool>,
-    /// The float columns among the key (`F32`/`F64`): keyed by their one cell
-    /// per value (`value_codec::canonical_float_cell`), so -0 groups with 0.
-    float_keys: Vec<Option<DbType>>,
+    /// The columns of the key that are keyed by their one form per value:
+    /// floats (`value_codec::canonical_float_cell`), so -0 groups with 0, and
+    /// intervals, arrays and ranges (`pg_types::group_key`).
+    value_keys: Vec<Option<DbType>>,
     /// Set when any key source may be a document. A document's key part is
     /// then not the value the group shows, so each group also keeps its first
     /// row's key in the plain form, and that is what is emitted.
@@ -3820,11 +4327,11 @@ pub struct Folder<'p> {
     /// memory guard), taken where the folder is made: it may fold in a task
     /// the statement's task-local does not reach.
     cancel: Option<std::sync::Arc<crate::core::cancel::StatementCancel>>,
-    /// Bytes of groups made since the last charge, charged every
-    /// [`CHARGE_EVERY_GROUPS`] groups.
+    /// Bytes of what `kept` counts since the last charge: charged every
+    /// [`CHARGE_EVERY_GROUPS`] groups, or [`CHARGE_EVERY_BYTES`].
     uncharged: u64,
-    /// Bytes of values the accumulators keep (a DISTINCT set, a collecting
-    /// aggregate), and the memory taken for them.
+    /// Bytes of the groups, and of values the accumulators keep (a DISTINCT
+    /// set, a collecting aggregate), and the memory taken for them.
     kept: u64,
     room: crate::core::large_memory::Growth,
 }
@@ -3846,6 +4353,10 @@ fn note_kept(bytes: usize) {
 
 /// How many new groups are charged at once: one atomic add per this many.
 const CHARGE_EVERY_GROUPS: usize = 1024;
+/// Or fewer, when their keys are this large.
+const CHARGE_EVERY_BYTES: u64 = 1 << 20;
+/// What an ordered page's rows may take before they are thinned out.
+const WIDE_OUTPUT: u64 = 16 << 20;
 
 impl<'p> Folder<'p> {
     pub fn new(plan: &'p AggregatePlan) -> Self {
@@ -4030,20 +4541,22 @@ impl<'p> Folder<'p> {
             KeySource::Computed(k) => crate::core::rql::expr::static_type(&k.expr) == DbType::DECIMAL,
             KeySource::Column(_) => crate::core::value_codec::keeps_own_scale(f),
         });
-        // A float key shows its first row's value too (-0 or 0, as written).
-        let float_keys: Vec<Option<DbType>> = key_sources
+        // A float key shows its first row's value too (-0 or 0, as written),
+        // and so does an interval's, an array's or a range's.
+        let by_value = |t: &DbType| matches!(t, DbType::F32 | DbType::F64) || crate::core::pg_types::has_group_key(t);
+        let value_keys: Vec<Option<DbType>> = key_sources
             .iter()
             .zip(plan.group_by.iter())
             .map(|(source, f)| match source {
-                KeySource::Column(_) if matches!(f.db_type, DbType::F32 | DbType::F64) => Some(f.db_type.clone()),
+                KeySource::Column(_) if by_value(&f.db_type) => Some(f.db_type.clone()),
                 KeySource::Computed(k) => {
                     let t = crate::core::rql::expr::static_type(&k.expr);
-                    matches!(t, DbType::F32 | DbType::F64).then_some(t)
+                    by_value(&t).then_some(t)
                 }
                 _ => None,
             })
             .collect();
-        let shown = (document_keys.iter().any(|d| *d) || own_scale_keys || float_keys.iter().any(Option::is_some))
+        let shown = (document_keys.iter().any(|d| *d) || own_scale_keys || value_keys.iter().any(Option::is_some))
             .then(Vec::new);
         let legacy_char_keys: Vec<bool> = key_sources
             .iter()
@@ -4071,7 +4584,7 @@ impl<'p> Folder<'p> {
             keys: GroupKeys::default(),
             document_keys,
             legacy_char_keys,
-            float_keys,
+            value_keys,
             shown,
             plain: Vec::new(),
             accs: Vec::new(),
@@ -4086,7 +4599,7 @@ impl<'p> Folder<'p> {
             cancel: crate::core::cancel::current(),
             uncharged: 0,
             kept: 0,
-            room: Default::default(),
+            room: crate::core::large_memory::Growth::in_engine(),
         }
     }
 
@@ -4100,17 +4613,19 @@ impl<'p> Folder<'p> {
         let bytes = KEPT.replace(0);
         self.kept += bytes;
         self.uncharged += bytes;
-        if self.uncharged >= 1 << 20
-            && let Some(cancel) = self.cancel.as_ref()
-        {
-            cancel.charge(std::mem::take(&mut self.uncharged));
+        if self.uncharged < CHARGE_EVERY_BYTES {
+            return Ok(());
         }
-        self.room.reach(self.kept)
+        self.uncharged = 0;
+        self.room.hold(self.kept)
     }
 
     /// This folder, its groups charged to `cancel`'s statement: for one made
     /// on a thread, where no statement is the current one.
     pub fn charged_to(mut self, cancel: Option<std::sync::Arc<crate::core::cancel::StatementCancel>>) -> Self {
+        if let Some(cancel) = cancel.as_ref() {
+            self.room = crate::core::large_memory::Growth::of(cancel);
+        }
         self.cancel = cancel;
         self
     }
@@ -4129,13 +4644,19 @@ impl<'p> Folder<'p> {
         }
         self.accs.extend(self.template.iter().cloned());
         if let Some(cancel) = self.cancel.as_ref() {
-            self.uncharged += (self.key.len()
+            let bytes = (self.key.len()
                 + self.plain.len()
                 + std::mem::size_of::<Box<[u8]>>()
                 + self.stride * std::mem::size_of::<Acc>()
                 + 2 * std::mem::size_of::<u32>()) as u64;
-            if (at + 1) % CHARGE_EVERY_GROUPS == 0 {
-                cancel.charge(std::mem::take(&mut self.uncharged));
+            self.uncharged += bytes;
+            self.kept += bytes;
+            if (at + 1) % CHARGE_EVERY_GROUPS == 0 || self.uncharged >= CHARGE_EVERY_BYTES {
+                self.uncharged = 0;
+                // Making a group cannot fail: the fold stops at its next turn.
+                if self.room.hold(self.kept).is_err() {
+                    cancel.flag(crate::core::cancel::CancelReason::OutOfMemory);
+                }
             }
         }
         match byte_cell {
@@ -4176,6 +4697,7 @@ impl<'p> Folder<'p> {
 
     /// Folds one row into its group.
     pub fn push(&mut self, row: &Row) -> Result<(), String> {
+        crate::core::cancel::turn(crate::core::cancel::A_ROW + self.stride * 16)?;
         let at = self.group_of_row(row)?;
         KEPT.set(0);
         let run = &mut self.accs[at * self.stride..(at + 1) * self.stride];
@@ -4197,6 +4719,7 @@ impl<'p> Folder<'p> {
     /// other keys, into the group `row` belongs to.
     pub fn absorb(&mut self, row: &Row, other: &Folder<'_>, g: usize) -> Result<(), String> {
         debug_assert_eq!(self.stride, other.stride);
+        crate::core::cancel::turn(crate::core::cancel::A_ROW + self.stride * 16)?;
         let at = self.group_of_row(row)?;
         KEPT.set(0);
         let ours = &mut self.accs[at * self.stride..(at + 1) * self.stride];
@@ -4263,13 +4786,16 @@ impl<'p> Folder<'p> {
                     .iter()
                     .zip(&self.document_keys)
                     .zip(&self.legacy_char_keys)
-                    .zip(&self.float_keys)
+                    .zip(&self.value_keys)
                 {
                     match source {
                         // A computed key has no scanned column: its bytes come
                         // from evaluating the expression against the row.
                         KeySource::Computed(k) => {
-                            let value = crate::core::rql::expr::eval(&k.expr, row, &k.schema)?;
+                            // Exactly, as the select list computes it: at the
+                            // engine's nine places `GROUP BY c * c` put
+                            // 0.000000000001 in the group of 0.
+                            let value = crate::core::rql::expr::eval_output_planned(&k.expr, k.wide, row, &k.schema)?;
                             push_computed_key_part(&mut self.key, plain.as_deref_mut(), &value, &k.expr, *document);
                         }
                         KeySource::Column(slot) => push_column_key_part(
@@ -4318,7 +4844,8 @@ impl<'p> Folder<'p> {
         // No scan batch follows to notice that the groups made here passed
         // the statement's budget, or that it was told to stop.
         if let Some(cancel) = self.cancel.as_ref() {
-            cancel.charge(std::mem::take(&mut self.uncharged));
+            self.uncharged = 0;
+            self.room.hold(self.kept)?;
             if let Some(reason) = cancel.tripped() {
                 return Err(reason.eval_error().to_string());
             }
@@ -4347,6 +4874,7 @@ impl<'p> Folder<'p> {
             let at = self.group_for_key(None);
             let run = &mut self.accs[at * self.stride..(at + 1) * self.stride];
             let fold = |acc: &mut Acc, arg: &Option<SchemaField>, slot: Option<usize>| {
+                must_turn(chunk.rows * 4);
                 let Some(field) = arg else {
                     // `COUNT(*)`: neither bytes nor a type, a row at a time
                     // for anything that is not the count.
@@ -4362,6 +4890,9 @@ impl<'p> Folder<'p> {
                     .is_some_and(|cells| acc.accumulate_cells(&cells, ty));
                 if !at_once {
                     for r in 0..chunk.rows {
+                        if r % 256 == 255 {
+                            must_turn(256 * 16);
+                        }
                         acc.accumulate(slot.and_then(|slot| sources.cell(chunk, slot, r)), Some(ty));
                     }
                 }
@@ -4437,6 +4968,7 @@ impl<'p> Folder<'p> {
             return self.push_chunk_by_groups(cellwise, sources, chunk);
         }
         for r in 0..chunk.rows {
+            crate::core::cancel::turn(crate::core::cancel::A_ROW + self.stride * 16)?;
             let at = self.group_of_cells(cellwise, sources, chunk, r)?;
             let cell = |slot: usize| sources.cell(chunk, slot, r);
             let run = &mut self.accs[at * self.stride..(at + 1) * self.stride];
@@ -4518,6 +5050,8 @@ impl<'p> Folder<'p> {
         if let Some(at) = known {
             return Ok(at as usize);
         }
+        // Only for a cell not met before: known ones are answered above.
+        crate::core::cancel::turn(crate::core::cancel::A_ROW)?;
         self.key.clear();
         self.plain.clear();
         let mut plain = self.shown.is_some().then_some(&mut self.plain);
@@ -4526,7 +5060,7 @@ impl<'p> Folder<'p> {
             .iter()
             .zip(&self.document_keys)
             .zip(&self.legacy_char_keys)
-            .zip(&self.float_keys)
+            .zip(&self.value_keys)
             .enumerate()
         {
             match source {
@@ -4703,6 +5237,7 @@ impl<'p> Folder<'p> {
     pub fn merge(&mut self, other: Folder<'_>) {
         KEPT.set(0);
         for (g, key) in other.keys.iter().enumerate() {
+            must_turn(A_COMPARISON + self.stride * 32);
             self.key.clear();
             self.key.extend_from_slice(key);
             // What the group shows comes along, for when it is new here.
@@ -4814,6 +5349,7 @@ impl<'p> Folder<'p> {
             if take == 0 {
                 break;
             }
+            crate::core::cancel::turn(crate::core::cancel::A_ROW * (1 + self.stride))?;
             let run = &self.accs[g * self.stride..(g + 1) * self.stride];
             if let Some(h) = plan.having.as_ref() {
                 if !having_holds(h, &run[self.n_items..self.n_items + self.n_having])? {
@@ -4829,6 +5365,8 @@ impl<'p> Folder<'p> {
                 self.key_sources.len(),
             );
             emit_group(plan, &key_parts, run, &self.computed_at)?.extend_serialized(out);
+            // The answer beside the groups.
+            self.room.reach(self.kept + out.capacity() as u64)?;
             take -= 1;
         }
         Ok(())
@@ -4898,7 +5436,10 @@ impl<'p> Folder<'p> {
         };
         let most = page.saturating_mul(2).saturating_add(4096);
         let mut out: Vec<Row> = Vec::with_capacity(self.keys.len().min(most));
+        // What `out` takes; thinned out sooner where its rows are wide.
+        let mut made = 0u64;
         for (g, key) in self.keys.iter().enumerate() {
+            crate::core::cancel::turn(crate::core::cancel::A_ROW * (1 + self.stride))?;
             let run = &self.accs[g * self.stride..(g + 1) * self.stride];
             if let Some(h) = plan.having.as_ref() {
                 if !having_holds(h, &run[self.n_items..self.n_items + self.n_having])? {
@@ -4911,9 +5452,13 @@ impl<'p> Folder<'p> {
                 self.shown.as_ref().map_or(key, |s| &*s[g]),
                 self.key_sources.len(),
             );
-            out.push(emit_group(plan, &key_parts, run, &self.computed_at)?);
-            if out.len() >= most {
+            let row = emit_group(plan, &key_parts, run, &self.computed_at)?;
+            made += row.approx_bytes() as u64;
+            self.room.reach(self.kept + made)?;
+            out.push(row);
+            if out.len() >= most || (made >= WIDE_OUTPUT && out.len() >= page.saturating_mul(2)) {
                 keep_ahead(&order, &mut out, page);
+                made = crate::core::large_memory::rows_bytes(&out);
             }
         }
 
@@ -4965,6 +5510,7 @@ fn fold_by_groups(
     sources: &CellSources,
     chunk: &crate::core::processor::column_scan::ColumnChunk,
 ) {
+    must_turn(gids.len() * 4);
     let Some(field) = arg else {
         // `COUNT(*)`: neither bytes nor a type.
         for gid in gids {
@@ -4978,6 +5524,9 @@ fn fold_by_groups(
     let ty = &field.db_type;
     let a_row_at_a_time = |accs: &mut [Acc]| {
         for (r, gid) in gids.iter().enumerate() {
+            if r % 256 == 255 {
+                must_turn(256 * 16);
+            }
             accs[*gid as usize * stride + at].accumulate(slot.and_then(|slot| sources.cell(chunk, slot, r)), Some(ty));
         }
     };
@@ -5036,9 +5585,81 @@ fn fold_by_groups(
     }
 }
 
+/// What a DISTINCT aggregate knows a value of `ty` by, where its bytes do not
+/// say it: equal values, one key.
+fn distinct_key(ty: &DbType, value: &[u8]) -> Option<Vec<u8>> {
+    if *ty == DbType::JSONB {
+        let mut key = Vec::with_capacity(value.len() + 5);
+        crate::core::jsonb::push_group_key(value, &mut key);
+        return Some(key);
+    }
+    crate::core::pg_types::has_group_key(ty).then(|| crate::core::pg_types::group_key(ty, value).into_owned())
+}
+
+/// Adds `value` to a DISTINCT aggregate's `seen` unless a value equal to it
+/// is there: the first spelling met is the one that stays, so 1.0 before 1
+/// sums and shows as 1.0. `keys` holds the key of each value seen that is not
+/// its own key.
+pub(crate) fn insert_distinct(
+    seen: &mut std::collections::HashSet<Vec<u8>>,
+    keys: &mut std::collections::HashSet<Vec<u8>>,
+    ty: &DbType,
+    value: &[u8],
+) {
+    use crate::core::value_codec;
+    // A document, an interval, an array or a range: `{"a": 1}` is
+    // `{"a": 1.0}`, and `1 day` is `24:00:00`. The key is not a value of the
+    // type, so it is never looked for among them.
+    if let Some(key) = distinct_key(ty, value) {
+        if keys.insert(key) {
+            seen.insert(value.to_vec());
+        }
+        return;
+    }
+    // One of the equal values is the key here: 0 of -0, the one NaN, 1.5 of
+    // 1.50, a legacy `CHAR`'s one stored form.
+    let form = match ty {
+        DbType::F64 | DbType::F32 => value_codec::canonical_float_cell(ty, value),
+        DbType::DECIMAL => value_codec::canonical_numeric_cell(value),
+        DbType::CHAR => Some(value_codec::legacy_char_canonical(value).to_vec()),
+        _ => None,
+    };
+    match form {
+        Some(form) if form != value => {
+            if !seen.contains(&form) && keys.insert(form) {
+                seen.insert(value.to_vec());
+            }
+        }
+        _ => {
+            if !seen.contains(value) && (keys.is_empty() || !keys.contains(value)) {
+                seen.insert(value.to_vec());
+            }
+        }
+    }
+}
+
+/// Appends the part of a key of a value that is keyed by more than its bytes
+/// (`pg_types::group_key`), and to `plain` the value as it is, which is what
+/// its group shows. `false`, and nothing appended, for any other type.
+fn push_value_key_part(key: &mut Vec<u8>, plain: Option<&mut Vec<u8>>, ty: &DbType, bytes: &[u8]) -> bool {
+    if !crate::core::pg_types::has_group_key(ty) {
+        return false;
+    }
+    let put = |out: &mut Vec<u8>, b: &[u8]| {
+        out.extend_from_slice(&(b.len() as u32).to_le_bytes());
+        out.extend_from_slice(b);
+    };
+    put(key, &crate::core::pg_types::group_key(ty, bytes));
+    if let Some(plain) = plain {
+        put(plain, bytes);
+    }
+    true
+}
+
 /// Appends a plain grouping column's part of a key from its stored bytes
-/// (`None` for a NULL): a legacy `CHAR` and a float by their one form per
-/// value, with the float as written kept for what the group shows. Shared
+/// (`None` for a NULL): a legacy `CHAR`, a float, an interval, an array and a
+/// range by their one form per value, with the value as written kept for
+/// what the group shows. Shared
 /// by the fold over rows and the fold over cells, so the two key alike.
 fn push_column_key_part(
     key: &mut Vec<u8>,
@@ -5046,8 +5667,13 @@ fn push_column_key_part(
     raw: Option<&[u8]>,
     document: bool,
     legacy_char: bool,
-    float: Option<&DbType>,
+    by_value: Option<&DbType>,
 ) {
+    if let (Some(b), Some(t)) = (raw, by_value)
+        && push_value_key_part(key, plain.as_deref_mut(), t, b)
+    {
+        return;
+    }
     let canonical;
     let float_canonical;
     let value = match raw {
@@ -5055,7 +5681,7 @@ fn push_column_key_part(
             canonical = crate::core::value_codec::legacy_char_canonical(b);
             Some(&canonical[..])
         }
-        Some(b) => match float.and_then(|t| crate::core::value_codec::canonical_float_cell(t, b)) {
+        Some(b) => match by_value.and_then(|t| crate::core::value_codec::canonical_float_cell(t, b)) {
             Some(c) => {
                 float_canonical = c;
                 Some(&float_canonical[..])
@@ -5112,7 +5738,18 @@ fn push_computed_key_part(
     let crate::core::rql::expr::Value::Data { bytes, db_type } = value else {
         return push_key_part(key, plain, None, false);
     };
-    let canonical = crate::core::value_codec::canonical_float_cell(db_type, bytes);
+    // (Only where the value is kept beside its key: the group shows it.)
+    if plain.is_some() && push_value_key_part(key, plain.as_deref_mut(), db_type, bytes) {
+        return;
+    }
+    // A NUMERIC at the engine's scale is keyed as one carrying its own is:
+    // which of the two an expression gives may differ from row to row.
+    let canonical = match <[u8; 16]>::try_from(bytes.as_slice()) {
+        Ok(cell) if *db_type == DbType::DECIMAL => {
+            Some(crate::core::value_codec::decimal_cell_with_scale(i128::from_le_bytes(cell), DECIMAL_SCALE))
+        }
+        _ => crate::core::value_codec::canonical_float_cell(db_type, bytes),
+    };
     push_key_part(
         key,
         plain.as_deref_mut(),
@@ -5129,7 +5766,7 @@ fn push_computed_key_part(
             let m = i128::from_le_bytes(bytes.as_slice().try_into().ok()?);
             let v = crate::core::rql::pg_numeric::PgNum::new(m, DECIMAL_SCALE)?.round_to(s)?;
             Some(crate::core::value_codec::decimal_cell_with_scale(v.m, v.s))
-        })
+        }).or_else(|| Some(bytes.clone()))
     } else {
         canonical.as_ref().map(|_| bytes.clone())
     };
@@ -5456,32 +6093,52 @@ fn evaluated_argument(argument: &ArgExpression, declared: &SchemaField, row: &Ro
     })
 }
 
-/// One element of an array's text as PostgreSQL's `array_out` writes it:
-/// quoted when it is empty, spells `NULL`, or holds a brace, a comma, a
-/// quote, a backslash or whitespace, with quotes and backslashes escaped.
-fn array_element_text(text: &str) -> String {
-    let quote = text.is_empty()
-        || text.eq_ignore_ascii_case("NULL")
-        || text.chars().any(|c| matches!(c, '{' | '}' | ',' | '"' | '\\') || c.is_whitespace());
-    if !quote {
-        return text.to_string();
-    }
-    let mut out = String::with_capacity(text.len() + 2);
-    out.push('"');
-    for c in text.chars() {
-        if c == '"' || c == '\\' {
-            out.push('\\');
+/// `array_agg` over arrays, as PostgreSQL's `accumArrayResultArr`: every one
+/// of the same dimensions, none empty and none NULL.
+fn collected_arrays<'a>(values: impl Iterator<Item = Option<&'a [u8]>>) -> Result<Vec<u8>, String> {
+    use crate::core::value_codec::{array_lower, build_array_dims, decode_array_dims, with_array_lower};
+    let mut shape: Option<(i32, Vec<usize>)> = None;
+    // Where the first of them starts in each dimension, as the answer does.
+    let mut lower = vec![1i32];
+    let mut elements: Vec<Option<&[u8]>> = Vec::new();
+    let mut count = 0usize;
+    for value in values {
+        let value = value.ok_or("cannot accumulate null arrays")?;
+        let (oid, dims, items) = decode_array_dims(value).ok_or("could not read the array")?;
+        if dims.is_empty() {
+            return Err("cannot accumulate empty arrays".to_string());
         }
-        out.push(c);
+        match &mut shape {
+            None => {
+                if dims.len() >= 6 {
+                    return Err("number of array dimensions (7) exceeds the maximum allowed (6)".to_string());
+                }
+                shape = Some((oid, dims));
+                lower.extend(array_lower(value));
+            }
+            Some((_, first)) if *first != dims => {
+                return Err("cannot accumulate arrays of different dimensionality".to_string());
+            }
+            // Text when the elements' own types differ.
+            Some((first, _)) if *first != oid => *first = 25,
+            Some(_) => {}
+        }
+        elements.extend(items);
+        count += 1;
     }
-    out.push('"');
-    out
+    let (oid, inner) = shape.ok_or("array_agg over no arrays")?;
+    let dims: Vec<usize> = std::iter::once(count).chain(inner).collect();
+    Ok(with_array_lower(build_array_dims(oid, &dims, elements.into_iter()), &lower))
 }
 
 /// A `timestamptz` as PostgreSQL's JSON writes it: `T` between the date and
 /// the time, and the offset as `±HH:MM` (`2026-01-02T03:04:05+00:00`) where
 /// the text form has `+00`.
-fn json_timestamptz(rendered: &str) -> String {
+pub(crate) fn json_timestamptz(rendered: &str) -> String {
+    // The era of a year before Christ ends the text, after the offset.
+    if let Some(ad) = rendered.strip_suffix(" BC") {
+        return json_timestamptz(ad) + " BC";
+    }
     let mut out = rendered.replacen(' ', "T", 1);
     let bytes = out.as_bytes();
     let n = bytes.len();
@@ -5657,6 +6314,9 @@ fn aggregate_output(
     // see `value_codec::decimal_cell_with_scale`. A column has one scale and
     // could only ever print one of them.
     if func == AggFunc::Avg && ty == DbType::DECIMAL {
+        // `avg(DISTINCT v)`: of the values it kept.
+        let distinct = acc.resolve();
+        let acc = distinct.as_ref().unwrap_or(acc);
         if let Acc::ExactSum { .. } = acc {
             return Ok(match acc.pg_avg()? {
                 Some((v, scale)) => (
@@ -5714,6 +6374,17 @@ pub(crate) fn output_position_key(position: usize) -> String {
     format!("{OUTPUT_POSITION}{position}")
 }
 
+/// The `order_by` key for the item at `at` of `items`: its label, or its
+/// position where another item has the same label (`max(a), max(b)`).
+pub(crate) fn output_key(at: usize, items: &[SelectItem]) -> String {
+    let label = items[at].label();
+    if items.iter().filter(|i| i.label() == label).count() > 1 {
+        output_position_key(at)
+    } else {
+        label.to_string()
+    }
+}
+
 /// A plan's `ORDER BY`, as it compares two rows of the output. (See
 /// [`Self::compare`] for where NULLs go.)
 struct OutputOrder {
@@ -5767,6 +6438,7 @@ fn sort(&self, out: &mut Vec<Row>) {
 
 fn compare(&self, a: &Row, b: &Row) -> std::cmp::Ordering {
         use std::cmp::Ordering;
+        must_turn(A_COMPARISON);
         for (idx, descending, nulls_first, ty, collation) in self.keys.iter() {
             let (ac, bc) = (a.columns.get(*idx), b.columns.get(*idx));
             let is_null = |c: Option<&Column>| c.is_none_or(|c| c.column_type == DbType::NULL);
@@ -5817,13 +6489,20 @@ fn compare(&self, a: &Row, b: &Row) -> std::cmp::Ordering {
 fn having_holds(h: &Having, accs: &[Acc]) -> Result<bool, String> {
     let mut values: Vec<Option<crate::core::rql::having::HValue>> =
         Vec::with_capacity(h.aggregates.len());
+    // The finished cells themselves, for a condition the evaluator reads.
+    let computed = h.cond.is_computed();
+    let mut cells: Vec<Option<Vec<u8>>> = Vec::new();
     for (item, acc) in h.aggregates.iter().zip(accs.iter()) {
         let SelectItem::Aggregate { func, .. } = item else {
             return Err("HAVING reads something that is not an aggregate".to_string());
         };
         let (result_type, scale) = crate::core::rql::having::aggregate_result(item)
             .ok_or("HAVING reads something that is not an aggregate")?;
-        let value = match acc.finish_nullable(*func, &result_type)? {
+        let finished = acc.finish_nullable(*func, &result_type)?;
+        if computed {
+            cells.push(finished.clone());
+        }
+        let value = match finished {
             None => None,
             Some(bytes) => Some(
                 crate::core::rql::having::HValue::from_stored(&bytes, &result_type, scale)
@@ -5835,7 +6514,7 @@ fn having_holds(h: &Having, accs: &[Acc]) -> Result<bool, String> {
     if values.len() != h.aggregates.len() {
         return Err("HAVING aggregates were not all folded".to_string());
     }
-    Ok(h.cond.eval(&values, &compare_values)? == Some(true))
+    Ok(h.cond.eval(&values, &cells, &compare_values)? == Some(true))
 }
 
 /// The fold as it was before `Folder` — a map from key `Vec` to group number,
@@ -7390,6 +8069,7 @@ mod tests {
             group_by: vec![bucket.clone()],
             computed_keys: vec![ComputedKey {
                 write_order: bucket.write_order,
+                wide: crate::core::rql::expr::output_is_wide(&expr),
                 expr,
                 schema: vec![x],
                 item: Some(0),
@@ -8155,6 +8835,7 @@ mod fold_equivalence {
             group_by: vec![synthetic, k1.clone()],
             computed_keys: vec![ComputedKey {
                 write_order: 1000,
+                wide: crate::core::rql::expr::output_is_wide(&key_expr),
                 expr: key_expr,
                 schema: sch,
                 item: Some(0),
@@ -8675,7 +9356,7 @@ mod uuidv7_tests {
 /// ORDER BY key with its argument: outer parentheses that enclose the whole
 /// of it dropped, whitespace outside quotes dropped, the rest outside quotes
 /// lowercased.
-fn same_expression_text(text: &str) -> String {
+pub(crate) fn same_expression_text(text: &str) -> String {
     let mut t = text.trim();
     while t.starts_with('(') && t.ends_with(')') && closes_at_end(t) {
         t = t[1..t.len() - 1].trim();

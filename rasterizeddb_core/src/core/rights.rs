@@ -105,7 +105,7 @@ impl Need {
             Need::Open(TableMode::AccessShare) if engine_text => READ | WRITES | LOCK | CHANGE,
             Need::Open(TableMode::AccessShare) => READ | CHANGE,
             Need::Find => READ | WRITES | LOCK | CHANGE,
-            Need::Open(TableMode::RowExclusive | TableMode::Share) => WRITES | LOCK | CHANGE,
+            Need::Open(TableMode::RowExclusive | TableMode::Share | TableMode::Exclusive) => WRITES | LOCK | CHANGE,
             Need::Open(TableMode::AccessExclusive) => CHANGE,
             // A `LOCK TABLE` of the engine's is for a table it was asked for.
             Need::Lock(_) if engine_text => return true,
@@ -119,7 +119,7 @@ impl Need {
 
     /// Whether rows are read or written under it, which policies hold.
     fn of_rows(self) -> bool {
-        !matches!(self, Need::Open(TableMode::Share | TableMode::AccessExclusive) | Need::Lock(_))
+        !matches!(self, Need::Open(TableMode::Share | TableMode::Exclusive | TableMode::AccessExclusive) | Need::Lock(_))
     }
 }
 
@@ -267,13 +267,6 @@ impl Rights {
     /// DEFINER` functions it calls read is their owners' to allow.
     pub(crate) fn lend(&self, sql: &str) {
         self.lent(sql, false, false);
-    }
-
-    /// As [`Rights::lend`], for a query another role wrote, whose own
-    /// relations are that role's to allow too; `whole` when it is a
-    /// superuser's.
-    pub(crate) fn lend_query(&self, sql: &str, whole: bool) {
-        self.lent(sql, true, whole);
     }
 
     fn lent(&self, sql: &str, itself: bool, whole: bool) {
@@ -585,6 +578,31 @@ pub(crate) fn finding_rows_of<F: Future>(table: &str, fut: F) -> impl Future<Out
     }
 }
 
+/// New notes for a query that `role`, whose statement runs here, is asked for
+/// by itself, its policies too: one that a column's `DEFAULT` or `CHECK`
+/// holds, whose relations the statement does not name. `None` where nothing
+/// is asked, or another role is.
+pub(crate) fn notes_apart(role: &str) -> Option<StdArc<Rights>> {
+    OPENS
+        .try_with(|opens| opens.as_ref().filter(|o| o.rights.is_of(role)).map(|o| Rights::of(role, o.rights.temp_session)))
+        .ok()
+        .flatten()
+}
+
+/// Runs `fut`, the query `sql`, held to what was noted for it
+/// ([`notes_apart`]); with no notes, to what the statement is held to.
+pub(crate) fn held_apart<F: Future>(notes: Option<StdArc<Rights>>, sql: &str, fut: F) -> impl Future<Output = F::Output> {
+    use futures::future::Either;
+    let running = OPENS.try_with(Clone::clone).ok().flatten();
+    match running.zip(notes) {
+        Some((running, notes)) => {
+            let opens = Opens::new(notes, &running.database, running.tx, false, true, sql);
+            Either::Right(OPENS.scope(Some(Opens { describing: running.describing, ..opens }), fut))
+        }
+        None => Either::Left(fut),
+    }
+}
+
 /// The rest of a check that has to wait. Boxed as a `dyn`: it reads the
 /// catalogues through the executor, which opens tables.
 pub(crate) type Asking = Pin<Box<dyn Future<Output = Result<(), String>> + Send>>;
@@ -754,7 +772,7 @@ impl Opens {
         if privileges::is_protected_catalog(&key) {
             return None;
         }
-        if privileges::engine_relation(&key) {
+        if privileges::has_an_engines_name(&key) {
             // A client's own table may begin as those do: it has an owner.
             let acl = privileges::load_settled(&self.database, self.tx).await.ok()?;
             privileges::owner_of(&acl, &key)?;
@@ -766,7 +784,7 @@ impl Opens {
     async fn missing(&self, here: bool, name: &str, need: Need) -> Result<Option<Why>, String> {
         if !here {
             // The engine reads another database only for its catalogues.
-            let catalogue = privileges::engine_relation(name) || name == crate::auth::ROLE_TABLE;
+            let catalogue = privileges::has_an_engines_name(name) || name == crate::auth::ROLE_TABLE;
             return Ok((!catalogue).then_some(Why::NotAsked));
         }
         let database = &self.database;
@@ -899,6 +917,7 @@ impl Opens {
     /// owners' rights were asked with the statement, and only which
     /// relations they reach is read here.
     async fn lends(&self, acl: &[AclRow], wanted: &[String], need: Need) -> Result<u8, String> {
+        use crate::core::rql::read_as::Temporaries;
         use crate::core::rql::{functions, lock_set, views};
         struct Text {
             sql: String,
@@ -908,6 +927,8 @@ impl Opens {
             bits: u8,
             itself: bool,
             whole: bool,
+            /// Which of the session's temporary views the bodies it calls read.
+            temporaries: Temporaries,
             depth: usize,
         }
         let (database, tx) = (&self.database, self.tx);
@@ -923,7 +944,7 @@ impl Opens {
         }
         let mut walk: Vec<Text> = lent
             .into_iter()
-            .map(|l| Text { sql: l.sql.to_string(), plain: None, bits: 0, itself: l.itself, whole: l.whole, depth: 0 })
+            .map(|l| Text { sql: l.sql.to_string(), plain: None, bits: 0, itself: l.itself, whole: l.whole, temporaries: Temporaries::Seen, depth: 0 })
             .collect();
         let mut seen: HashSet<(String, u8)> = HashSet::new();
         let mut out = 0;
@@ -987,13 +1008,29 @@ impl Opens {
                     }
                     let whole = self.is_superusers(acl, &view.name).await;
                     let definition = functions::marked_for_owner_of(database, view.definition, acl, &view.name, tx).await?;
-                    walk.push(Text { sql: definition, plain: None, bits, itself: true, whole, depth: text.depth + 1 });
+                    walk.push(Text { sql: definition, plain: None, bits, itself: true, whole, temporaries: text.temporaries, depth: text.depth + 1 });
                 }
             }
             for sql in text.plain.iter().chain([&text.sql]) {
                 if !functions::may_call_a_routine(database, sql).await {
                     continue;
                 }
+                // Functions of one name that the types they are given tell
+                // apart: each call under the name of the one it means, or
+                // the reads of another's body would count as the statement's.
+                let mut by_type = false;
+                for called in functions::called_with(database, sql) {
+                    by_type |= crate::core::rql::overloads::told_by_type(&functions::load(database, Some(&called.name), tx).await?);
+                }
+                let meant = match by_type {
+                    // (One that cannot be told fails in the statement too.)
+                    true => match apart(|| functions::named_calls(database, sql, tx)).await {
+                        Ok(meant) => meant,
+                        Err(_) => continue,
+                    },
+                    false => None,
+                };
+                let sql = meant.as_ref().unwrap_or(sql);
                 for called in functions::called_with(database, sql) {
                     // The one of its name the call is of, and its body as it
                     // is put in, both as the statement's check read them.
@@ -1014,9 +1051,12 @@ impl Opens {
                     }
                     let Some(body) = functions::query_put_in(routine) else { continue };
                     let body = functions::marked_for_owner_of(database, body, acl, &key, tx).await?;
+                    // (With its temporary views as its check named them.)
+                    let body = crate::pgwire::privilege_statements::with_temporaries(database, routine, body, text.temporaries);
+                    let temporaries = if routine.temporaries_last() { Temporaries::Unseen } else { text.temporaries };
                     let sql = crate::pgwire::privilege_statements::as_it_runs(database, &body);
                     let plain = (sql != body).then_some(body);
-                    walk.push(Text { sql, plain, bits: 0, itself: true, whole, depth: text.depth + 1 });
+                    walk.push(Text { sql, plain, bits: 0, itself: true, whole, temporaries, depth: text.depth + 1 });
                 }
             }
         }

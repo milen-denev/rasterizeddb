@@ -571,9 +571,11 @@ impl Lexicon {
             // The first append of this run: the file is opened, with its
             // header when it is new or was another index's.
             let fresh = !self.restored || !path.exists();
-            let opened = std::fs::OpenOptions::new().create(true).append(true).truncate(false).open(path).and_then(|mut file| {
+            // Emptied by a handle of its own: one opened to append may not
+            // shorten its file on Windows, where no lexicon was kept.
+            let emptied = if fresh { std::fs::File::create(path).map(drop) } else { Ok(()) };
+            let opened = emptied.and_then(|()| std::fs::OpenOptions::new().create(true).append(true).open(path)).and_then(|mut file| {
                 if fresh {
-                    file.set_len(0)?;
                     file.write_all(format!("{}\n", self.header).as_bytes())?;
                 }
                 Ok(file)
@@ -684,8 +686,15 @@ impl Lexicon {
         let written = std::fs::File::create(&tmp)
             .and_then(|mut file| file.write_all(&bytes).and_then(|()| file.sync_data()))
             .and_then(|()| std::fs::rename(&tmp, path));
+        // Its table or database was dropped as it was written: the directory
+        // went, with the temporary file in it. Nothing is left to save.
+        let gone = |e: &std::io::Error| e.kind() == std::io::ErrorKind::NotFound;
         if let Err(e) = written {
-            log::warn!("lexicon {}: saving it: {e}", path.display());
+            if gone(&e) {
+                log::debug!("lexicon {}: not saved, its directory is gone", path.display());
+            } else {
+                log::warn!("lexicon {}: saving it: {e}", path.display());
+            }
             let _ = std::fs::remove_file(&tmp);
             return;
         }
@@ -694,6 +703,7 @@ impl Lexicon {
         // rows (`ranks::top`).
         if let Some(ranks) = &self.ranks
             && let Err(e) = ranks.save(&rank_path(path))
+            && !gone(&e)
         {
             log::warn!("lexicon {}: saving its ranks: {e}", path.display());
         }

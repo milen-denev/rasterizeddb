@@ -81,9 +81,20 @@ pub enum Introspect {
     /// '<map>'`: a shard's side of a move (sharding-plan.md B2). Admin only
     /// (`pgwire::privileged_statement`).
     ShardAdmin(ShardAdmin),
+    /// `SHOW DATABASE QUOTA`: this database's storage limit and what it
+    /// holds; to the server's administrator, every limited database's
+    /// (`core::tenant_quota`).
+    DatabaseQuota,
     /// `SHOW PREPARED TRANSACTIONS`: this database's prepared transactions
     /// (sharding-plan.md B5).
     PreparedTransactions,
+    /// `SHOW SHARD CLOCK`: the commit timestamps' clock
+    /// (`core::shard::clock`).
+    ShardClock,
+    /// `SHOW SHARD MEMBERS`: this shard's Raft group.
+    ShardMembers,
+    /// `SHOW SHARD SPLIT`: the clone split this node is a side of.
+    ShardSplit,
     /// `SHOW SHARD DECISION 'gid'`: `commit`, `abort` or no row.
     Decision(String),
     /// A table's 128-bit schema fingerprint, as cluster DDL compares them
@@ -138,6 +149,22 @@ pub enum ShardAdmin {
     /// `SHARD HOST ROLE 'db' 'role'` / `SHARD UNHOST ROLE 'db' 'role'`: the
     /// placement hook's list of per-user-shard roles this shard admits.
     HostRole { database: String, role: String, on: bool },
+    /// `SHARD FENCE REFERENCE TABLES` / `SHARD UNFENCE REFERENCE TABLES`:
+    /// their writes on this shard held, as a range's are.
+    FenceReference { on: bool },
+    /// `SHARD SPLIT RANGE <lo> <hi> TO <shard> AS '<id>'`: the entry at which
+    /// the clone that becomes `<shard>` leaves this shard's Raft group with
+    /// those blocks (sharding.md §18). They must be fenced.
+    Split { lo: u64, hi: u64, to: u32, id: String },
+    /// `SHARD MEMBER ADD <id> AT '<addr:port>'`: a new member of this
+    /// shard's Raft group, as a learner; `PROMOTE <id>` makes it a voter,
+    /// `REMOVE <id>` takes it out. On the leader.
+    MemberAdd { id: u64, address: String },
+    MemberPromote { id: u64 },
+    MemberRemove { id: u64 },
+    /// `SHARD MEMBER ADDRESS <id> AT '<addr:port>'`: where a member is
+    /// reached, for every member to keep.
+    MemberAddress { id: u64, address: String },
 }
 
 // ---------------------------------------------------------------------------
@@ -163,6 +190,43 @@ fn parse_shard_admin(trimmed: &str, words: &[&str], original: &[&str]) -> Result
         Ok((lo, hi))
     };
     let admin = match words.get(1).copied() {
+        Some(kind @ ("FENCE" | "UNFENCE")) if words[2..] == ["REFERENCE", "TABLES"] => ShardAdmin::FenceReference { on: kind == "FENCE" },
+        Some("SPLIT") => {
+            let usage = || "the statement is `SHARD SPLIT RANGE <lo> <hi> TO <shard> AS '<id>'`".to_string();
+            if words.len() != 9 || words[2] != "RANGE" || words[5] != "TO" || words[7] != "AS" {
+                return Err(usage());
+            }
+            let (lo, hi) = (block(original[3])?, block(original[4])?);
+            if lo >= hi || hi > rasterizeddb_router::shard_map::BLOCKS {
+                return Err(format!("[{lo:#x}, {hi:#x}) is not a range of level-0 blocks"));
+            }
+            let id = original[8].trim_end_matches(';').strip_prefix('\'').and_then(|s| s.strip_suffix('\'')).ok_or_else(usage)?;
+            if id.is_empty() || id.len() > 64 || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+                return Err("a split's id is 1 to 64 letters, digits and dashes".to_string());
+            }
+            ShardAdmin::Split { lo, hi, to: original[6].parse().map_err(|_| usage())?, id: id.to_string() }
+        }
+        Some("MEMBER") => {
+            let usage = || "the statement is `SHARD MEMBER ADD|ADDRESS <id> AT '<addr:port>'` or `SHARD MEMBER PROMOTE|REMOVE <id>`".to_string();
+            let id = original.get(3).and_then(|s| s.trim_end_matches(';').parse::<u64>().ok()).filter(|id| *id > 0).ok_or_else(usage)?;
+            let address = || -> Result<String, String> {
+                if words.len() != 6 || words[4] != "AT" {
+                    return Err(usage());
+                }
+                let a = original[5].trim_end_matches(';').strip_prefix('\'').and_then(|s| s.strip_suffix('\'')).ok_or_else(usage)?;
+                if a.rsplit_once(':').is_none_or(|(h, p)| h.is_empty() || p.parse::<u16>().is_err()) {
+                    return Err(format!("{a:?} is not ADDR:PORT"));
+                }
+                Ok(a.to_string())
+            };
+            match words[2] {
+                "ADD" => ShardAdmin::MemberAdd { id, address: address()? },
+                "ADDRESS" => ShardAdmin::MemberAddress { id, address: address()? },
+                "PROMOTE" if words.len() == 4 => ShardAdmin::MemberPromote { id },
+                "REMOVE" if words.len() == 4 => ShardAdmin::MemberRemove { id },
+                _ => return Err(usage()),
+            }
+        }
         Some("TAKE") => range().map(|(lo, hi)| ShardAdmin::Take { lo, hi })?,
         Some("GIVE") => range().map(|(lo, hi)| ShardAdmin::Give { lo, hi })?,
         Some("FENCE") => range().map(|(lo, hi)| ShardAdmin::Fence { lo, hi })?,
@@ -242,7 +306,7 @@ fn parse_shard_admin(trimmed: &str, words: &[&str], original: &[&str]) -> Result
             }
             ShardAdmin::HostRole { database: names[0].clone(), role: names[1].clone(), on: kind == "HOST" }
         }
-        _ => return Err("SHARD takes TAKE, GIVE, FENCE or UNFENCE RANGE, MAP INSTALL, DECIDE, HOLD COMMITS or RELEASE COMMITS".to_string()),
+        _ => return Err("SHARD takes TAKE, GIVE, FENCE or UNFENCE RANGE, FENCE or UNFENCE REFERENCE TABLES, SPLIT, MEMBER, MAP INSTALL, DECIDE, HOLD COMMITS or RELEASE COMMITS".to_string()),
     };
     Ok(Introspect::ShardAdmin(admin))
 }
@@ -284,13 +348,7 @@ pub fn parse(sql: &str) -> Option<Result<Introspect, String>> {
     // `DESCRIBE t` / `DESC t`, which every console offers and which is the
     // shortest way to ask what a table holds.
     if matches!(words.first().copied(), Some("DESCRIBE") | Some("DESC")) {
-        return match original.get(1) {
-            Some(name) if original.len() == 2 => {
-                Some(Ok(Introspect::Columns(normalize_name(name))))
-            }
-            Some(_) => Some(Err(format!("{} takes one table name", words[0]))),
-            None => Some(Err(format!("{} names no table", words[0]))),
-        };
+        return Some(relation_after(trimmed, 1, words[0]).map(Introspect::Columns));
     }
 
     // `RESET QUERY STATS`. The only `RESET` this surface owns; every other one
@@ -354,17 +412,13 @@ pub fn parse(sql: &str) -> Option<Result<Introspect, String>> {
             }
             Some(Ok(Introspect::DatabaseStats))
         }
-        Some("TABLE") if words.get(2).copied() == Some("STATS") => match original.get(3) {
-            Some(name) if original.len() == 4 => {
-                Some(Ok(Introspect::TableStats(normalize_name(name))))
-            }
-            Some(_) => Some(Err("SHOW TABLE STATS takes one table name".to_string())),
-            None => Some(Err("SHOW TABLE STATS names no table".to_string())),
-        },
-        Some("SCHEMA") if words.get(2).copied() == Some("FINGERPRINT") => match original.get(3) {
-            Some(name) if original.len() == 4 => Some(Ok(Introspect::SchemaFingerprint(normalize_name(name)))),
-            _ => Some(Err("SHOW SCHEMA FINGERPRINT takes one table name".to_string())),
-        },
+        Some("DATABASE") if words.get(2).copied() == Some("QUOTA") && words.len() == 3 => Some(Ok(Introspect::DatabaseQuota)),
+        Some("TABLE") if words.get(2).copied() == Some("STATS") => {
+            Some(relation_after(trimmed, 3, "SHOW TABLE STATS").map(Introspect::TableStats))
+        }
+        Some("SCHEMA") if words.get(2).copied() == Some("FINGERPRINT") => {
+            Some(relation_after(trimmed, 3, "SHOW SCHEMA FINGERPRINT").map(Introspect::SchemaFingerprint))
+        }
         Some("SHARD") if words.get(2).copied() == Some("DECISION") => {
             match (trimmed.find('\''), trimmed.rfind('\'')) {
                 (Some(a), Some(b)) if b > a => Some(Ok(Introspect::Decision(trimmed[a + 1..b].to_string()))),
@@ -374,6 +428,9 @@ pub fn parse(sql: &str) -> Option<Result<Introspect, String>> {
         Some("PREPARED") if words.get(2).copied() == Some("TRANSACTIONS") && words.len() == 3 => {
             Some(Ok(Introspect::PreparedTransactions))
         }
+        Some("SHARD") if words.get(2).copied() == Some("CLOCK") && words.len() == 3 => Some(Ok(Introspect::ShardClock)),
+        Some("SHARD") if words.get(2).copied() == Some("MEMBERS") && words.len() == 3 => Some(Ok(Introspect::ShardMembers)),
+        Some("SHARD") if words.get(2).copied() == Some("SPLIT") && words.len() == 3 => Some(Ok(Introspect::ShardSplit)),
         Some("SHARD") if words.get(2).copied() == Some("LOAD") => {
             if words.len() > 3 {
                 return Some(Err("SHOW SHARD LOAD takes no arguments".to_string()));
@@ -392,13 +449,7 @@ pub fn parse(sql: &str) -> Option<Result<Introspect, String>> {
             }
             Some(Ok(Introspect::DeclaredPartitions))
         }
-        Some("PARTITIONS") => match original.get(2) {
-            Some(name) if original.len() == 3 => {
-                Some(Ok(Introspect::Partitions(normalize_name(name))))
-            }
-            Some(_) => Some(Err("SHOW PARTITIONS takes one table name".to_string())),
-            None => Some(Err("SHOW PARTITIONS names no table".to_string())),
-        },
+        Some("PARTITIONS") => Some(relation_after(trimmed, 2, "SHOW PARTITIONS").map(Introspect::Partitions)),
         Some("COLUMNS") => {
             // `SHOW COLUMNS FROM t`, and the bare `SHOW COLUMNS t`.
             let index = if words.get(2).copied() == Some("FROM") {
@@ -406,13 +457,7 @@ pub fn parse(sql: &str) -> Option<Result<Introspect, String>> {
             } else {
                 2
             };
-            match original.get(index) {
-                Some(name) if original.len() == index + 1 => {
-                    Some(Ok(Introspect::Columns(normalize_name(name))))
-                }
-                Some(_) => Some(Err("SHOW COLUMNS takes one table name".to_string())),
-                None => Some(Err("SHOW COLUMNS names no table".to_string())),
-            }
+            Some(relation_after(trimmed, index, "SHOW COLUMNS").map(Introspect::Columns))
         }
         // `SHOW BACKUPS` belongs to the backup surface and is left to it; this
         // is the *status* of that surface, which is a different question and
@@ -480,18 +525,70 @@ pub fn parse(sql: &str) -> Option<Result<Introspect, String>> {
     }
 }
 
-/// Strips quoting and any schema qualifier from a relation reference.
+/// The one relation a statement names past its first `words` words.
+fn relation_after(statement: &str, words: usize, what: &str) -> Result<String, String> {
+    let mut rest = statement.trim_start();
+    for _ in 0..words {
+        rest = rest[rest.find(char::is_whitespace).unwrap_or(rest.len())..].trim_start();
+    }
+    let rest = rest.trim().trim_end_matches([',', ';']).trim_end();
+    if rest.is_empty() {
+        return Err(format!("{what} names no table"));
+    }
+    relation_name(rest).ok_or_else(|| format!("{what} takes one table name"))
+}
+
+/// The relation `text` names, without its quotes and its schema; `None` for
+/// anything but one name.
 ///
 /// Consoles quote every identifier, so the name arrives as `"users"` or
-/// `"public"."users"` rather than `users`.
-fn normalize_name(raw: &str) -> String {
-    let raw = raw.trim().trim_end_matches(|c| c == ',' || c == ';');
-    raw.split('.')
-        .next_back()
-        .unwrap_or(raw)
-        .trim()
-        .trim_matches('"')
-        .to_string()
+/// `"public"."users"` rather than `users`. A quoted name may hold a space
+/// or a dot: cut at either, `"Mixed Case"` was two names and `"a.b"` was
+/// `b"`. It is as a stored name is (`sql_scan::stored_identifier`).
+///
+/// After `FROM`, a view arrives as the query it is with its name for the
+/// alias (`rql::views::expand`): `(SELECT …) AS v`.
+fn relation_name(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    if bytes.first() == Some(&b'(') {
+        let after = text[crate::core::sql_scan::matching_close(text, 0)? + 1..].trim_start();
+        let alias = after.get(..2).filter(|w| w.eq_ignore_ascii_case("AS")).map(|_| after[2..].trim_start())?;
+        return if alias.starts_with('(') { None } else { relation_name(alias) };
+    }
+    let mut at = 0usize;
+    loop {
+        let (part, end) = if bytes.get(at) == Some(&b'"') {
+            let end = crate::core::sql_scan::quoted_end(bytes, at, b'"');
+            if end < at + 3 || end > text.len() || bytes[end - 1] != b'"' {
+                return None;
+            }
+            (crate::core::sql_scan::stored_identifier(&text[at + 1..end - 1].replace("\"\"", "\"")).into_owned(), end)
+        } else {
+            let end = at + text[at..].find(|c: char| c.is_whitespace() || matches!(c, '.' | '"' | '(' | ',' | ';')).unwrap_or(text.len() - at);
+            if end == at {
+                return None;
+            }
+            (text[at..end].to_string(), end)
+        };
+        match bytes.get(end) {
+            None => return Some(part),
+            Some(b'.') => at = end + 1,
+            Some(_) => return None,
+        }
+    }
+}
+
+/// A stored name as it was written, for a console to show.
+fn shown(name: &str) -> String {
+    crate::core::sql_scan::shown_spaces(name).to_string()
+}
+
+/// `name` as the database holds it: as written, or folded when only that is
+/// there, as PostgreSQL folds a name with no quotes.
+fn stored_name(database: &Database, name: &str) -> String {
+    let there = |name: &str| database.relation(name).is_some() || database.names_a_view(name);
+    let folded = name.to_ascii_lowercase();
+    if !there(name) && there(&folded) { folded } else { name.to_string() }
 }
 
 // ---------------------------------------------------------------------------
@@ -548,8 +645,45 @@ pub fn result_fields(statement: &Introspect) -> Option<Vec<(String, DbType)>> {
         // partition's `hi` does not fit a BIGINT, and a `lo` past 2^63 would
         // read as negative. Hex, as the map log and the design write them.
         Introspect::ShardAdmin(_) => vec![text("result")],
+        // `limit_bytes` is NULL for a database without a limit; `state` is
+        // `ok`, `full` (writes refused) or `unlimited`.
+        Introspect::DatabaseQuota => {
+            vec![text("database"), number("used_bytes"), number("limit_bytes"), text("state"), number("refused_writes")]
+        }
         Introspect::PreparedTransactions => vec![text("gid"), number("transaction")],
         Introspect::Decision(_) => vec![text("decision")],
+        Introspect::ShardMembers => vec![
+            ("id".to_string(), DbType::I64),
+            // `leader`, `voter`, `witness` or `learner`.
+            ("role".to_string(), DbType::STRING),
+            ("self".to_string(), DbType::BOOL),
+            // NULL: this node was not told (its own, or a member's its flags
+            // do not name).
+            ("address".to_string(), DbType::STRING),
+            // How far its log matches, on the leader; its own on any node.
+            ("matched".to_string(), DbType::I64),
+            ("last_index".to_string(), DbType::I64),
+        ],
+        Introspect::ShardSplit => vec![
+            // `source` or `clone`.
+            ("side".to_string(), DbType::STRING),
+            // `copying` (a clone not split off), `split` (the source, its
+            // blocks fenced) or `detached` (a clone on its own).
+            ("state".to_string(), DbType::STRING),
+            ("shard".to_string(), DbType::I64),
+            ("lo".to_string(), DbType::STRING),
+            ("hi".to_string(), DbType::STRING),
+            ("id".to_string(), DbType::STRING),
+        ],
+        // `clock` and `last_commit` are NULL while `stamping` is `off`.
+        Introspect::ShardClock => vec![
+            text("stamping"),
+            number("clock"),
+            number("clock_ms"),
+            number("last_commit"),
+            number("prepared"),
+            number("open_snapshots"),
+        ],
         Introspect::SchemaFingerprint(_) => vec![text("table_name"), text("fingerprint"), number("schema_epoch")],
         Introspect::ShardLoad => vec![
             text("table_name"),
@@ -602,6 +736,9 @@ pub fn result_fields(statement: &Introspect) -> Option<Vec<(String, DbType)>> {
             flag("zone_bounds"),
             text("json_table"),
             flag("is_dropped"),
+            // Whether the scan filters are built for the column (`SET FILTER`),
+            // which `is_indexed` said until it was given the indexes.
+            flag("filter_indexed"),
         ],
         // What ran, what it cost, and how much of the table it had to read.
         // `rows_scanned` against `rows` is the ratio that says why a statement
@@ -717,6 +854,13 @@ pub async fn execute(statement: &Introspect, database: &Arc<Database>) -> Vec<u8
             Ok(r) => rows(r),
             Err(e) => failure(&e),
         },
+        Introspect::DatabaseQuota => rows(database_quota(database).await),
+        Introspect::ShardClock => rows(shard_clock()),
+        Introspect::ShardMembers => rows(shard_members()),
+        Introspect::ShardSplit => match shard_split() {
+            Ok(r) => rows(r),
+            Err(e) => failure(&e),
+        },
         Introspect::PreparedTransactions => match prepared_transactions(database) {
             Ok(r) => rows(r),
             Err(e) => failure(&e),
@@ -733,7 +877,7 @@ pub async fn execute(statement: &Introspect, database: &Arc<Database>) -> Vec<u8
             Ok(r) => rows(r),
             Err(e) => failure(&e),
         },
-        Introspect::Columns(name) => match columns(database, name) {
+        Introspect::Columns(name) => match columns(database, name).await {
             Ok(r) => rows(r),
             Err(e) => failure(&e),
         },
@@ -1045,7 +1189,7 @@ async fn tables(database: &Arc<Database>) -> Result<Vec<Row>, String> {
             .count();
 
         out.push(row(&[
-            Cell::Text(name),
+            Cell::Text(shown(&name)),
             // The backend holding the row data. Every file of a table is opened
             // from one seed, so this is the table's answer and not just this
             // file's — `SHOW TABLE STATS` reports where it is.
@@ -1063,12 +1207,57 @@ async fn tables(database: &Arc<Database>) -> Result<Vec<Row>, String> {
             // as the single-column field showed blank, as though it was lost.
             Cell::Text(
                 crate::core::rql::unique_key::primary_key_of(&schema)
-                    .map(|k| k.columns.join(", "))
+                    .map(|k| shown(&k.columns.join(", ")))
                     .unwrap_or_default(),
             ),
         ]));
     }
     Ok(out)
+}
+
+/// `SHOW DATABASE QUOTA`. The session's own database is measured now, so
+/// space just given back shows (and its writes go on) at once.
+async fn database_quota(database: &Arc<Database>) -> Vec<Row> {
+    use crate::core::tenant_quota;
+    let line = |name: &str, used: u64, limit: Option<u64>, refused: u64| {
+        let state = match limit {
+            Some(limit) if used >= limit => "full",
+            Some(_) => "ok",
+            None => "unlimited",
+        };
+        row(&[
+            Cell::Text(name.to_string()),
+            Cell::Number(used),
+            limit.map_or(Cell::Null, Cell::Number),
+            Cell::Text(state.to_string()),
+            Cell::Number(refused),
+        ])
+    };
+    let policy = crate::core::policy_hooks::tenancy();
+    let limit = tenant_quota::enabled().then(|| policy.limits(&database.name).max_bytes).flatten();
+    let used = crate::core::tenant_limits::stored_bytes(database).await;
+    if let Some(limit) = limit {
+        tenant_quota::record(&database.name, used, limit);
+    }
+    let refused = tenant_quota::usage_of(&database.name).map_or(0, |u| u.refusals);
+    let mut out = vec![line(&database.name, used, limit, refused)];
+    // Both who logged in and who the statement runs as: neither a SET ROLE nor
+    // a function's owner shows a session more than its own database.
+    let is_admin = |v: crate::core::cancel::Viewer| {
+        policy.is_process_admin(&crate::core::policy_hooks::SessionContext {
+            role: &v.user,
+            database: &database.name,
+            protocol: "",
+            superuser: v.superuser,
+        })
+    };
+    let admin = crate::core::cancel::viewer().is_some_and(is_admin) && crate::core::cancel::reader().is_some_and(is_admin);
+    if admin {
+        for u in tenant_quota::usage().iter().filter(|u| u.database != database.name) {
+            out.push(line(&u.database, u.used, Some(u.limit), u.refusals));
+        }
+    }
+    out
 }
 
 /// The whole database, as one metric per row.
@@ -1128,6 +1317,23 @@ fn of_the_server(metric: &str) -> bool {
     ) || metric.starts_with("wal_location:")
 }
 
+/// How many seconds the session of `database` longest in its transaction has
+/// been in it, and which session that is.
+fn oldest_transaction(database: &str) -> (u64, String) {
+    let oldest = crate::core::cancel::activities()
+        .into_iter()
+        .filter(|(_, a)| a.database == database && a.state != "starting")
+        .filter_map(|(pid, a)| Some((a.xact_start?, pid, a.state)))
+        .min_by_key(|(start, _, _)| *start);
+    match oldest {
+        Some((start, pid, state)) => (
+            start.elapsed().unwrap_or_default().as_secs(),
+            format!("how long the oldest transaction of a session has been open: pid {pid}, {state} (pg_stat_activity)"),
+        ),
+        None => (0, "how long the oldest transaction of a session has been open; no session is in one".to_string()),
+    }
+}
+
 async fn database_stats_for(database: &Arc<Database>, operator: bool) -> Result<Vec<Row>, String> {
     let mut names: Vec<String> = table_names(database);
     names.sort();
@@ -1172,7 +1378,7 @@ async fn database_stats_for(database: &Arc<Database>, operator: bool) -> Result<
         unique_keys += schema
             .unique_keys
             .iter()
-            .filter(|k| !k.is_deleted && !k.is_index())
+            .filter(|k| !k.is_deleted && !k.is_index() && k.exclusion.is_none())
             .count();
         unique_indexes += schema
             .unique_keys
@@ -1322,13 +1528,20 @@ async fn database_stats_for(database: &Arc<Database>, operator: bool) -> Result<
     push(
         "transaction_bookkeeping",
         transactions.bookkeeping_entries().to_string(),
-        "outcomes still being tracked",
+        "savepoints of running transactions being tracked, those rolled back among them; 0 when no block holds one",
     );
     push(
         "quiescent",
         transactions.quiescent().to_string(),
         "no transaction is running",
     );
+    push(
+        "open_transactions",
+        transactions.open_count().to_string(),
+        "transactions running now: open blocks, statements outside one (this one among them) and prepared transactions",
+    );
+    let (seconds, detail) = oldest_transaction(&database.name);
+    push("oldest_transaction_seconds", seconds.to_string(), &detail);
     push(
         "forgotten_below",
         transactions.status().forgotten_below().to_string(),
@@ -1588,9 +1801,14 @@ async fn table_stats(database: &Arc<Database>, name: &str) -> Result<Vec<Row>, S
 }
 
 async fn table_stats_for(database: &Arc<Database>, name: &str, operator: bool) -> Result<Vec<Row>, String> {
-    let relation = database
-        .relation(name)
-        .ok_or_else(|| format!("relation `{}` does not exist", name))?;
+    let name = &stored_name(database, name);
+    let relation = database.relation(name).ok_or_else(|| {
+        if database.names_a_view(name) {
+            format!("`{}` is a view: it stores no rows of its own", shown(name))
+        } else {
+            format!("relation `{}` does not exist", shown(name))
+        }
+    })?;
     // A partitioned table's shell carries the schema and the per-table
     // counters below that are not about rows.
     let table = match &relation {
@@ -1995,7 +2213,11 @@ async fn table_stats_for(database: &Arc<Database>, name: &str, operator: bool) -
     // the label it always had.
     for key in schema.unique_keys.iter().filter(|k| !k.is_deleted) {
         push(
-            if key.is_index() { "unique_index" } else { "unique_constraint" },
+            match &key.exclusion {
+                Some(_) => "exclusion_constraint",
+                None if key.is_index() => "unique_index",
+                None => "unique_constraint",
+            },
             format!("{} ({})", key.name, key.columns.join(", ")),
             "",
         );
@@ -2023,14 +2245,14 @@ async fn table_stats_for(database: &Arc<Database>, name: &str, operator: bool) -
     for check in schema.checks.iter().filter(|c| !c.is_deleted) {
         push(
             "check_constraint",
-            format!("{} : {}", check.name, check.expression),
+            format!("{} : {}", check.name, check.shown()),
             "",
         );
     }
     for generated in schema.generated.iter().filter(|g| !g.is_deleted) {
         push(
             "generated_column",
-            format!("{} = {}", generated.column, generated.expression),
+            format!("{} = {}", generated.column, generated.shown()),
             "",
         );
     }
@@ -2058,6 +2280,100 @@ fn decision_rows(_gid: &str) -> Result<Vec<Row>, String> {
     Ok(Vec::new())
 }
 
+#[cfg(feature = "sharding")]
+fn shard_clock() -> Vec<Row> {
+    let c = crate::core::shard::clock::shown();
+    let stamp = |t: u64| if t == 0 { Cell::Null } else { Cell::Number(t) };
+    vec![row(&[
+        Cell::Text(if c.active { "on" } else { "off" }.to_string()),
+        stamp(c.clock),
+        stamp(crate::replication::hlc::physical_ms(c.clock)),
+        stamp(c.last_commit),
+        Cell::Number(c.prepared as u64),
+        Cell::Number(c.open_snapshots as u64),
+    ])]
+}
+
+#[cfg(not(feature = "sharding"))]
+fn shard_clock() -> Vec<Row> {
+    Vec::new()
+}
+
+/// `SHOW SHARD MEMBERS`: nothing where no Raft group runs.
+#[cfg(feature = "sharding_raft")]
+fn shard_members() -> Vec<Row> {
+    let Some((group, node)) = crate::core::shard::raft_apply::group() else {
+        return Vec::new();
+    };
+    let s = group.status();
+    let transport = crate::core::shard::raft_net::transport();
+    let mut ids: Vec<(u64, bool)> = s.voters.iter().map(|v| (*v, true)).chain(s.learners.iter().map(|l| (*l, false))).collect();
+    if !ids.iter().any(|(id, _)| *id == node) {
+        // A node that joins and has no snapshot yet.
+        ids.push((node, false));
+    }
+    ids.sort_unstable();
+    let witnesses = group.witnesses();
+    ids.into_iter()
+        .map(|(id, voter)| {
+            let role = match voter {
+                _ if s.leader == Some(id) => "leader",
+                true if witnesses.contains(&id) => "witness",
+                true => "voter",
+                false => "learner",
+            };
+            let matched = if id == node { Some(s.last_index) } else { s.matched.get(&id).copied() };
+            row(&[
+                Cell::Number(id),
+                Cell::Text(role.to_string()),
+                Cell::Flag(id == node),
+                transport.and_then(|t| t.address(id)).map_or(Cell::Null, Cell::Text),
+                matched.map_or(Cell::Null, Cell::Number),
+                Cell::Number(s.last_index),
+            ])
+        })
+        .collect()
+}
+
+#[cfg(not(feature = "sharding_raft"))]
+fn shard_members() -> Vec<Row> {
+    Vec::new()
+}
+
+/// `SHOW SHARD SPLIT`.
+#[cfg(feature = "sharding_raft")]
+fn shard_split() -> Result<Vec<Row>, String> {
+    use crate::core::shard::{ownership, raft_apply, raft_snapshot};
+    let line = |side: &str, state: &str, to: u32, at: Option<&ownership::Split>| {
+        let text = |t: Option<String>| t.map_or(Cell::Null, Cell::Text);
+        row(&[
+            Cell::Text(side.to_string()),
+            Cell::Text(state.to_string()),
+            Cell::Number(to as u64),
+            text(at.map(|s| format!("{:#x}", s.lo))),
+            text(at.map(|s| format!("{:#x}", s.hi))),
+            text(at.map(|s| s.id.clone())),
+        ])
+    };
+    let mut out = Vec::new();
+    if let Some(to) = raft_apply::clone_of_another() {
+        out.push(line("clone", "copying", to, None));
+    } else if let Some(dir) = ownership::data_dir()
+        && let Some(off) = raft_snapshot::SplitOff::load(dir)?
+    {
+        out.push(line("clone", "detached", off.split.to, Some(&off.split)));
+    }
+    if let Some(split) = ownership::current().and_then(|o| o.split.clone()) {
+        out.push(line("source", "split", split.to, Some(&split)));
+    }
+    Ok(out)
+}
+
+#[cfg(not(feature = "sharding_raft"))]
+fn shard_split() -> Result<Vec<Row>, String> {
+    Ok(Vec::new())
+}
+
 #[cfg(feature = "sharding_2pc")]
 fn prepared_transactions(database: &Arc<Database>) -> Result<Vec<Row>, String> {
     Ok(database
@@ -2072,11 +2388,135 @@ fn prepared_transactions(_database: &Arc<Database>) -> Result<Vec<Row>, String> 
     Ok(Vec::new())
 }
 
-/// Runs a `SHARD …` statement (sharding-plan.md B2).
+/// The statement again, where every member of a shard's Raft group has to
+/// run it: what decides which rows a shard takes and serves.
+#[cfg(feature = "sharding_raft")]
+fn shared_text(admin: &ShardAdmin) -> Option<String> {
+    let q = |s: &str| s.replace('\'', "''");
+    Some(match admin {
+        ShardAdmin::Take { lo, hi } => format!("SHARD TAKE RANGE {lo:#x} {hi:#x}"),
+        ShardAdmin::Give { lo, hi } => format!("SHARD GIVE RANGE {lo:#x} {hi:#x}"),
+        ShardAdmin::Fence { lo, hi } => format!("SHARD FENCE RANGE {lo:#x} {hi:#x}"),
+        ShardAdmin::Unfence { lo, hi } => format!("SHARD UNFENCE RANGE {lo:#x} {hi:#x}"),
+        ShardAdmin::FenceReference { on } => format!("SHARD {} REFERENCE TABLES", if *on { "FENCE" } else { "UNFENCE" }),
+        ShardAdmin::Split { lo, hi, to, id } => format!("SHARD SPLIT RANGE {lo:#x} {hi:#x} TO {to} AS '{id}'"),
+        ShardAdmin::MemberAddress { id, address } => format!("SHARD MEMBER ADDRESS {id} AT '{address}'"),
+        ShardAdmin::MapInstall { text, signature } => format!(
+            "SHARD MAP INSTALL '{}'{}",
+            q(text),
+            signature.as_ref().map_or(String::new(), |s| format!(" SIGNATURE '{}'", q(s)))
+        ),
+        ShardAdmin::Reference { table, on } => {
+            format!("SHARD {} TABLE \"{}\"", if *on { "REFERENCE" } else { "UNREFERENCE" }, table.replace('"', "\"\""))
+        }
+        ShardAdmin::MemberAdd { .. }
+        | ShardAdmin::MemberPromote { .. }
+        | ShardAdmin::MemberRemove { .. }
+        | ShardAdmin::Decide { .. }
+        | ShardAdmin::HoldCommits { .. }
+        | ShardAdmin::ReleaseCommits
+        | ShardAdmin::HostRole { .. } => return None,
+    })
+}
+
+/// Whether a statement carried by a Raft entry is one of these.
+#[cfg(feature = "sharding_raft")]
+pub(crate) fn is_shard_statement(sql: &str) -> bool {
+    sql.starts_with("SHARD ")
+}
+
+#[cfg(feature = "sharding_raft")]
+fn admin_of(sql: &str) -> Result<ShardAdmin, String> {
+    match parse(sql) {
+        Some(Ok(Introspect::ShardAdmin(admin))) => Ok(admin),
+        Some(Err(e)) => Err(format!("{sql}: {e}")),
+        _ => Err(format!("not a SHARD statement: {sql}")),
+    }
+}
+
+/// The split `sql` makes, if that is what it does.
+#[cfg(feature = "sharding_raft")]
+pub(crate) fn split_statement(sql: &str) -> Option<crate::core::shard::ownership::Split> {
+    if !sql.starts_with("SHARD SPLIT ") {
+        return None;
+    }
+    match admin_of(sql) {
+        Ok(ShardAdmin::Split { lo, hi, to, id }) => Some(crate::core::shard::ownership::Split { lo, hi, to, id }),
+        _ => None,
+    }
+}
+
+/// A `SHARD` statement of the group's leader, on another member. A failure
+/// halts it: a follower that missed a fence or a span would, leading later,
+/// take writes to rows that are moving.
+#[cfg(feature = "sharding_raft")]
+pub(crate) async fn replay_shard_statement(database: &Arc<Database>, sql: &str) -> Result<(), String> {
+    use crate::core::shard::{map_state, ownership, raft_apply};
+    let admin = admin_of(sql)?;
+    let clone = raft_apply::clone_of_another().is_some();
+    match &admin {
+        // Which blocks the source serves is not the clone's affair, only
+        // which its tables hold.
+        ShardAdmin::Take { lo, hi } if clone => change_spans(database, *lo, *hi, true).await.map(drop),
+        ShardAdmin::Give { lo, hi } if clone => change_spans(database, *lo, *hi, false).await.map(drop),
+        ShardAdmin::Fence { .. }
+        | ShardAdmin::Unfence { .. }
+        | ShardAdmin::FenceReference { .. }
+        | ShardAdmin::Split { .. }
+        | ShardAdmin::MapInstall { .. }
+            if clone =>
+        {
+            Ok(())
+        }
+        ShardAdmin::Split { lo, hi, to, id } => {
+            ownership::replay_split(ownership::Split { lo: *lo, hi: *hi, to: *to, id: id.clone() }).map(drop)
+        }
+        ShardAdmin::MapInstall { text, .. } => {
+            let map = rasterizeddb_router::ShardMap::from_text(text)?;
+            // One installed here directly may be newer already.
+            if map_state::current().is_some_and(|s| s.map.epoch() >= map.epoch()) {
+                return Ok(());
+            }
+            // Behind its map a member is refused by the gateways, not wrong.
+            if let Err(e) = shard_admin_here(database, &admin).await {
+                log::error!("the cluster map the Raft leader installed was refused here: {e}");
+            }
+            Ok(())
+        }
+        _ => shard_admin_here(database, &admin).await.map(drop),
+    }
+}
+
+/// Runs a `SHARD …` statement (sharding-plan.md B2), on every member of the
+/// shard's Raft group where they must agree on it.
 #[cfg(feature = "sharding")]
 async fn shard_admin(database: &Arc<Database>, admin: &ShardAdmin) -> Result<String, String> {
-    use crate::core::shard::{map_state, ownership, start};
-    let spans = |lo: u64, hi: u64, take: bool| async move {
+    #[cfg(feature = "sharding_raft")]
+    {
+        use crate::core::shard::raft_apply;
+        let shared = shared_text(admin);
+        // A map or a reference table may still be given to one member alone.
+        if shared.is_some()
+            && !raft_apply::answers_for_shard()
+            && !matches!(admin, ShardAdmin::MapInstall { .. } | ShardAdmin::Reference { .. })
+        {
+            return Err("25006: this node follows its shard's Raft group; run it on the leader".to_string());
+        }
+        // Not the leader's to replicate: a clone's own map, before its split.
+        let done = shard_admin_here(database, admin).await?;
+        if let Some(sql) = shared {
+            raft_apply::replicate_statement(database, &sql)?;
+        }
+        return Ok(done);
+    }
+    #[cfg(not(feature = "sharding_raft"))]
+    shard_admin_here(database, admin).await
+}
+
+/// Makes blocks `[lo, hi)` of every partitioned table of `database` this
+/// shard's (`take`) or another's; how many tables.
+#[cfg(feature = "sharding")]
+async fn change_spans(database: &Arc<Database>, lo: u64, hi: u64, take: bool) -> Result<usize, String> {
         let mut names: Vec<String> = table_names(database).into_iter().filter(|n| !n.starts_with("__")).collect();
         names.sort();
         let mut tables = 0;
@@ -2099,9 +2539,69 @@ async fn shard_admin(database: &Arc<Database>, admin: &ShardAdmin) -> Result<Str
             changed?;
             tables += 1;
         }
-        Ok::<usize, String>(tables)
-    };
+        Ok(tables)
+}
+
+#[cfg(feature = "sharding")]
+async fn shard_admin_here(database: &Arc<Database>, admin: &ShardAdmin) -> Result<String, String> {
+    use crate::core::shard::{map_state, ownership, start};
     match *admin {
+        ShardAdmin::FenceReference { on } => {
+            ownership::fence_reference(on)?;
+            Ok(format!("writes to reference tables are {}", if on { "refused here until UNFENCE REFERENCE TABLES" } else { "taken again" }))
+        }
+        #[cfg(feature = "sharding_raft")]
+        ShardAdmin::Split { lo, hi, to, ref id } => {
+            if crate::core::shard::raft_apply::group().is_none() {
+                return Err("55000: a clone split needs the shard to run a Raft group (--raft-id), of one member at least".to_string());
+            }
+            if map_state::current().is_some_and(|s| s.shard_id == to) {
+                return Err(format!("55000: shard {to} is this shard"));
+            }
+            ownership::record_split(ownership::Split { lo, hi, to, id: id.clone() })?;
+            Ok(format!("blocks [{lo:#x}, {hi:#x}) split off to shard {to}; they stay fenced here"))
+        }
+        #[cfg(feature = "sharding_raft")]
+        ShardAdmin::MemberAddress { id, ref address } => {
+            let transport = crate::core::shard::raft_net::transport().ok_or("55000: this node runs no Raft group (--raft-id)")?;
+            transport.learn(id, address)?;
+            Ok(format!("member {id} is reached at {address}"))
+        }
+        #[cfg(feature = "sharding_raft")]
+        ShardAdmin::MemberAdd { id, ref address } => {
+            use crate::core::shard::raft_apply;
+            // Checked whole before anything is told to anyone.
+            raft_apply::change_members(|_, node| {
+                if id == node { Err(format!("55000: {id} is this node's own id")) } else { Ok(false) }
+            })
+            .await?;
+            Box::pin(shard_admin(database, &ShardAdmin::MemberAddress { id, address: address.clone() })).await?;
+            crate::core::shard::members::may_join(id).await?;
+            raft_apply::change_members(|c, _| Ok(!c.voters.contains(&id) && c.learners.insert(id))).await?;
+            Ok(format!("member {id} at {address} follows the group as a learner; SHOW SHARD MEMBERS says how far"))
+        }
+        #[cfg(feature = "sharding_raft")]
+        ShardAdmin::MemberPromote { id } => {
+            crate::core::shard::raft_apply::promote(id).await?;
+            Ok(format!("member {id} is a voter"))
+        }
+        #[cfg(feature = "sharding_raft")]
+        ShardAdmin::MemberRemove { id } => {
+            crate::core::shard::raft_apply::change_members(|c, node| {
+                if id == node {
+                    return Err("55000: a leader does not remove itself: move the leadership first".to_string());
+                }
+                Ok(c.learners.remove(&id) || c.voters.remove(&id))
+            })
+            .await?;
+            Ok(format!("member {id} is out of the group"))
+        }
+        #[cfg(not(feature = "sharding_raft"))]
+        ShardAdmin::Split { .. }
+        | ShardAdmin::MemberAddress { .. }
+        | ShardAdmin::MemberAdd { .. }
+        | ShardAdmin::MemberPromote { .. }
+        | ShardAdmin::MemberRemove { .. } => Err("0A000: this server was built without Raft groups (sharding_raft)".to_string()),
         ShardAdmin::Reference { ref table, on } => {
             match database.relation(table) {
                 Some(Relation::Plain(_)) => {}
@@ -2109,6 +2609,9 @@ async fn shard_admin(database: &Arc<Database>, admin: &ShardAdmin) -> Result<Str
                 None => return Err(format!("relation \"{table}\" does not exist")),
             }
             crate::core::shard::reference::set(&database.name, table, on)?;
+            // How statements on it route has changed, as after DDL: a
+            // gateway classifies them again.
+            database.schema_generation.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
             Ok(format!(
                 "{table} {} on this shard",
                 if on { "is a reference table (send this to every shard, and copy its rows)" } else { "is no longer a reference table" }
@@ -2150,14 +2653,14 @@ async fn shard_admin(database: &Arc<Database>, admin: &ShardAdmin) -> Result<Str
             // Incoming first, so the copy's stamps pass the guard as soon
             // as the spans open.
             ownership::add_incoming(lo, hi)?;
-            let n = spans(lo, hi, true).await?;
+            let n = change_spans(database, lo, hi, true).await?;
             Ok(format!("blocks [{lo:#x}, {hi:#x}) taken in {n} partitioned tables; incoming until the map gives them here"))
         }
         ShardAdmin::Give { lo, hi } => {
             // Ownership first: nothing stamps there from now on, and only
             // then do the spans close.
             ownership::give_up(lo, hi)?;
-            let n = spans(lo, hi, false).await?;
+            let n = change_spans(database, lo, hi, false).await?;
             Ok(format!("blocks [{lo:#x}, {hi:#x}) given up in {n} partitioned tables; their rows stay until retired"))
         }
         ShardAdmin::MapInstall { ref text, ref signature } => {
@@ -2201,6 +2704,8 @@ async fn shard_admin(database: &Arc<Database>, admin: &ShardAdmin) -> Result<Str
             // then refuse.
             start::keep_installed(dir, &map, signature.as_deref())?;
             start::record_epoch(dir, map.epoch(), map.digest())?;
+            #[cfg(feature = "s3_backup")]
+            crate::core::backup::marks::map_changed(dir)?;
             ownership::adopt_map(map.ranges_of(served.shard_id), map.epoch())?;
             let epoch = map.epoch();
             map_state::install(map, served.shard_id, signature);
@@ -2312,17 +2817,25 @@ async fn partitions(database: &Arc<Database>, name: &str) -> Result<Vec<Row>, St
         .collect())
 }
 
-fn columns(database: &Arc<Database>, name: &str) -> Result<Vec<Row>, String> {
+async fn columns(database: &Arc<Database>, name: &str) -> Result<Vec<Row>, String> {
+    let name = &stored_name(database, name);
+    if database.schema_view(name).is_none()
+        && let Some(view) = Box::pin(crate::core::rql::views::load(database, Some(std::slice::from_ref(name)), None)).await?.first()
+        && view.kind != crate::core::rql::views::ViewKind::Materialized
+    {
+        return view_columns(database, view).await;
+    }
     let table = database
         .schema_view(name)
         .ok_or_else(|| match database.relation(name) {
             // Its schema could not be read; an empty column list would be a
             // wrong answer.
             Some(Relation::Partitioned(t)) => t.broken().unwrap_or("its schema is unavailable").to_string(),
-            _ => format!("relation `{}` does not exist", name),
+            _ => format!("relation `{}` does not exist", shown(name)),
         })?;
     let schema = table.schema();
     let settings = crate::filter_settings();
+    let index_keys = index_keys(database, name).await?;
 
     let mut out = Vec::new();
     let mut position = 0u64;
@@ -2346,6 +2859,7 @@ fn columns(database: &Arc<Database>, name: &str) -> Result<Vec<Row>, String> {
         let is_primary = primary_key.as_ref().is_some_and(|key| key.columns.iter().any(|c| c.eq_ignore_ascii_case(&field.name)));
         let in_unique_key = schema.unique_keys.iter().any(|k| {
             !k.is_deleted
+                && k.exclusion.is_none()
                 && k.columns
                     .iter()
                     .any(|c| c.eq_ignore_ascii_case(&field.name))
@@ -2354,7 +2868,7 @@ fn columns(database: &Arc<Database>, name: &str) -> Result<Vec<Row>, String> {
             .defaults
             .iter()
             .find(|d| !d.is_deleted && d.column.eq_ignore_ascii_case(&field.name))
-            .map(|d| d.expression.clone())
+            .map(|d| d.shown().into_owned())
             .unwrap_or_default();
         let json_table = schema
             .json_columns
@@ -2376,7 +2890,7 @@ fn columns(database: &Arc<Database>, name: &str) -> Result<Vec<Row>, String> {
 
         out.push(row(&[
             Cell::Number(position),
-            Cell::Text(field.name.clone()),
+            Cell::Text(shown(&field.name)),
             Cell::Text(declared),
             Cell::Number(field.size as u64),
             Cell::Number(field.offset),
@@ -2384,14 +2898,118 @@ fn columns(database: &Arc<Database>, name: &str) -> Result<Vec<Row>, String> {
             Cell::Flag(field.is_unique || in_unique_key),
             Cell::Flag(is_primary),
             Cell::Text(default),
-            Cell::Flag(resolved.indexed),
+            Cell::Flag({
+                // A name with a space is held apart from how it is written,
+                // and an index may be listed with either.
+                let written = shown(&field.name);
+                !field.is_deleted && index_keys.iter().any(|k| names_column(k, &field.name) || names_column(k, &written))
+            }),
             Cell::Flag(resolved.zone_bounds),
             Cell::Text(json_table),
             Cell::Flag(field.is_deleted),
+            Cell::Flag(resolved.indexed),
         ]));
     }
 
     Ok(out)
+}
+
+/// What each index of the table `name` is over, as `pg_indexes` lists them:
+/// the text between the parentheses after `USING btree`, without a partial
+/// index's condition.
+async fn index_keys(database: &Arc<Database>, name: &str) -> Result<Vec<String>, String> {
+    let Some(relation) = database.relation(name) else { return Ok(Vec::new()) };
+    let mut out = Vec::new();
+    for (_, definition) in crate::core::rql::catalog_views::index_definitions(name, &relation)? {
+        let keys = definition.find(" USING ").and_then(|using| {
+            let open = using + definition[using..].find('(')?;
+            let close = crate::core::sql_scan::matching_close(&definition, open)?;
+            Some(definition[open + 1..close].to_string())
+        });
+        out.extend(keys);
+    }
+    let declared = Box::pin(crate::core::rql::declared_indexes::load(database, None)).await;
+    out.extend(declared.into_iter().filter(|d| d.table == *name).map(|d| d.items));
+    Ok(out)
+}
+
+/// Whether the key list `keys` of an index names `column`: as a key, or in
+/// an expression (`lower(name)`, `(doc->>'k')`). A string, a type after `::`
+/// and a function's name are no columns.
+fn names_column(keys: &str, column: &str) -> bool {
+    let b = keys.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'"' {
+            let end = crate::core::sql_scan::quoted_end(b, i, b'"');
+            let quoted = keys[i + 1..end].strip_suffix('"').unwrap_or(&keys[i + 1..end]);
+            if quoted.replace("\"\"", "\"") == column {
+                return true;
+            }
+            i = end;
+        } else if let Some(end) = crate::core::sql_scan::skip_quoted(b, i) {
+            i = end;
+        } else if crate::core::sql_scan::is_identifier_byte(b[i]) || b[i] >= 0x80 {
+            let start = i;
+            while i < b.len() && (crate::core::sql_scan::is_identifier_byte(b[i]) || b[i] >= 0x80) {
+                i += 1;
+            }
+            let called = keys[i..].trim_start().starts_with('(');
+            let of_a_type = keys[..start].trim_end().ends_with("::");
+            if !called && !of_a_type && keys[start..i].eq_ignore_ascii_case(column) {
+                return true;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
+/// A view's columns, as its query describes them. What only a stored column
+/// has (a size, an offset, a key, a default) is zero, no or empty.
+///
+/// Boxed as `dyn … + Send`: describing the query reaches the executor, which
+/// answers this statement, so the future would contain itself and its `Send`
+/// could not be proven.
+fn view_columns(
+    database: &Arc<Database>,
+    view: &crate::core::rql::views::ViewDef,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<Row>, String>> + Send>> {
+    let (database, view) = (database.clone(), view.clone());
+    Box::pin(async move { described_columns(&database, &view).await })
+}
+
+async fn described_columns(database: &Arc<Database>, view: &crate::core::rql::views::ViewDef) -> Result<Vec<Row>, String> {
+    use crate::core::rql::catalog_model;
+    let types = catalog_model::UserTypes::load(database, None).await;
+    let described = catalog_model::view_columns(database, std::slice::from_ref(view), &types).await;
+    let columns = described.into_iter().next().map(|(_, columns)| columns).unwrap_or_default();
+    if columns.is_empty() {
+        return Err(format!("the columns of view `{}` could not be read", shown(&view.name)));
+    }
+    Ok(columns
+        .iter()
+        .map(|c| {
+            let declared = catalog_model::format_type(c.type_oid, Some(c.typmod)).or_else(|| types.display(c.type_oid));
+            row(&[
+                Cell::Number(c.attnum as u64),
+                Cell::Text(shown(&c.name)),
+                Cell::Text(declared.unwrap_or_default().to_ascii_uppercase()),
+                Cell::Number(0),
+                Cell::Number(0),
+                Cell::Flag(true),
+                Cell::Flag(false),
+                Cell::Flag(false),
+                Cell::Text(String::new()),
+                Cell::Flag(false),
+                Cell::Flag(false),
+                Cell::Text(String::new()),
+                Cell::Flag(false),
+                Cell::Flag(false),
+            ])
+        })
+        .collect())
 }
 
 /// Every relationship in the database, as edges a console can draw.
@@ -2417,20 +3035,23 @@ fn checks(database: &Arc<Database>) -> Vec<Row> {
         let Some(table) = database.schema_view(&name) else { continue };
         let schema = table.schema();
         for check in schema.checks.iter().filter(|c| !c.is_deleted) {
-            let (status, reason) = crate::core::rql::executor::check_listing(&check.expression, &schema.fields);
+            let (status, reason) = crate::core::rql::executor::check_listing(
+                &check.current(Some(database.id)).unwrap_or_else(|_| check.shown()),
+                &schema.fields,
+            );
             out.push(row(&[
-                Cell::Text(schema.name.clone()),
-                Cell::Text(check.name.clone()),
+                Cell::Text(shown(&schema.name)),
+                Cell::Text(shown(&check.name)),
                 Cell::Text(status.to_string()),
                 Cell::Text(reason),
-                Cell::Text(check.expression.clone()),
+                Cell::Text(shown(&check.shown())),
             ]));
         }
         // A key over a legacy `CHAR` column holding two rows of one value, as
         // the table's open found it (`executor::scan_legacy_char_keys`).
         for (key, message) in table.legacy_char_duplicates() {
             out.push(row(&[
-                Cell::Text(schema.name.clone()),
+                Cell::Text(shown(&schema.name)),
                 Cell::Text(key.clone()),
                 Cell::Text("duplicates".to_string()),
                 Cell::Text(message.clone()),
@@ -2458,13 +3079,13 @@ fn schema_map(database: &Arc<Database>) -> Result<Vec<Row>, String> {
         for fk in schema.foreign_keys.iter().filter(|f| !f.is_deleted) {
             out.push(row(&[
                 Cell::Text("fk".to_string()),
-                Cell::Text(schema.name.clone()),
+                Cell::Text(shown(&schema.name)),
                 // A composite key's columns as one list, `a, b`, in key
                 // order: the row keeps its positions.
-                Cell::Text(fk.column_list()),
-                Cell::Text(fk.parent_table.clone()),
-                Cell::Text(fk.parent_column_list()),
-                Cell::Text(fk.name.clone()),
+                Cell::Text(shown(&fk.column_list())),
+                Cell::Text(shown(&fk.parent_table)),
+                Cell::Text(shown(&fk.parent_column_list())),
+                Cell::Text(shown(&fk.name)),
                 Cell::Text(action_name(&fk.on_delete).to_string()),
                 Cell::Text(action_name(&fk.on_update).to_string()),
                 // `DEFERRABLE INITIALLY DEFERRED` and the like, as
@@ -2476,8 +3097,8 @@ fn schema_map(database: &Arc<Database>) -> Result<Vec<Row>, String> {
         for json in schema.json_columns.iter().filter(|c| !c.is_deleted) {
             out.push(row(&[
                 Cell::Text("json".to_string()),
-                Cell::Text(schema.name.clone()),
-                Cell::Text(json.column.clone()),
+                Cell::Text(shown(&schema.name)),
+                Cell::Text(shown(&json.column)),
                 Cell::Text(json.shadow_table.clone()),
                 Cell::Text(String::new()),
                 Cell::Text(String::new()),
@@ -2620,8 +3241,16 @@ async fn backup_status(database: &Arc<Database>) -> Vec<Row> {
         );
         push(
             "retain_change_snapshots",
-            config.retain_change_snapshots().to_string(),
-            "kept beside retain_snapshots: those taken because a table moved or a database was restored or branched",
+            // `prune_keeping` removes nothing at all without a count.
+            match config.retain_snapshots {
+                0 => "0".to_string(),
+                _ => config.retain_change_snapshots().to_string(),
+            },
+            if config.retain_snapshots == 0 {
+                "0, as retain_snapshots is, keeps every one of those taken because a table moved or a database was restored or branched"
+            } else {
+                "kept beside retain_snapshots: those taken because a table moved or a database was restored or branched"
+            },
         );
 
         let staged = service.staged_bytes();
@@ -2744,6 +3373,52 @@ async fn backup_status(database: &Arc<Database>) -> Vec<Row> {
             );
         }
 
+        // Off, one row each says so: an operator asks "is it encrypted" of a
+        // server where it is not, too.
+        match service.encryption_header() {
+            Some(header) => {
+                let current = header.keys.iter().find(|k| k.id == header.current);
+                push(
+                    "encryption",
+                    header.algorithm.clone(),
+                    &format!(
+                        "sealed before upload under key {}, wrapped by {}; {} key(s) in the catalogue",
+                        header.current,
+                        current.map_or("nothing", |k| k.provider.as_str()),
+                        header.keys.len()
+                    ),
+                );
+            }
+            None => push(
+                "encryption",
+                "off".to_string(),
+                "objects are stored as the bucket stores them; --s3-encryption-key seals them before upload",
+            ),
+        }
+        match &config.options.copy {
+            Some(copy) => {
+                push(
+                    "copy_destination",
+                    format!("s3://{}/{}", copy.bucket, copy.prefix.trim_matches('/')),
+                    if copy.automatic { "after every change to the backup" } else { "only on BACKUP COPY" },
+                );
+                match service.copy_status() {
+                    Some(last) => push(
+                        "copy_last_at",
+                        crate::core::backup::timeutil::format_rfc3339(last.copied_at),
+                        &format!("{} object(s)", last.objects),
+                    ),
+                    None => push("copy_last_at", "none".to_string(), "no copy finished since this server started"),
+                }
+                push(
+                    "copy_is_behind",
+                    service.copy_is_behind().await.to_string(),
+                    "whether the backup changed since its last copy",
+                );
+            }
+            None => push("copy_destination", "none".to_string(), "--s3-copy-bucket keeps a second copy"),
+        }
+
         // What was last tried and how it went. The rows above come from the
         // catalogue, which only records what succeeded: a bucket refusing
         // every upload left them reading like a quiet database.
@@ -2776,11 +3451,15 @@ pub(crate) fn backup_activity_rows(
         Operation::WalFlush,
         Operation::Rollover,
         Operation::Catalogue,
+        Operation::Copy,
     ] {
         let name = operation.name();
         // Only a start that could not reach the bucket reads the catalogue
         // again; every other server would carry two rows reading "none".
         if operation == Operation::Catalogue && activity.attempt(operation).is_none() {
+            continue;
+        }
+        if operation == Operation::Copy && config.options.copy.is_none() {
             continue;
         }
         match activity.attempt(operation) {
@@ -3105,8 +3784,8 @@ const CONFIG_KEYS: &[ConfigKey] = &[
         key: "mode",
         hot: true,
         set_with: "SET CONFIG replication.mode = 'quorum:1'",
-        options: "async|sync|all|quorum:N",
-        help: "async | sync | quorum:N | all",
+        options: "async|sync|majority|all|quorum:N",
+        help: "async | sync | majority | quorum:N | all",
     },
     ConfigKey {
         section: "replication",
@@ -3226,7 +3905,7 @@ const CONFIG_KEYS: &[ConfigKey] = &[
         hot: true,
         set_with: "SET CONFIG js.memory_limit_mb = 16",
         options: "",
-        help: "PREVIEW: megabytes the JavaScript runtime of one thread may hold; 0 is no limit; a runtime already made keeps its limit until a call of it is stopped",
+        help: "PREVIEW: megabytes the JavaScript runtime of one worker process may hold, and its process three times that and 32 MB; 0 is no limit; a change is the next call's",
     },
     ConfigKey {
         section: "js",
@@ -3234,7 +3913,15 @@ const CONFIG_KEYS: &[ConfigKey] = &[
         hot: true,
         set_with: "SET CONFIG js.timeout_ms = 5000",
         options: "",
-        help: "PREVIEW: milliseconds one call of a JavaScript function may run; 0 leaves it to statement_timeout",
+        help: "PREVIEW: milliseconds one call of a JavaScript function may run; 250 past it its worker process is ended; 0 leaves it to statement_timeout",
+    },
+    ConfigKey {
+        section: "js",
+        key: "workers",
+        hot: true,
+        set_with: "SET CONFIG js.workers = 8",
+        options: "",
+        help: "PREVIEW: worker processes there may be at once for JavaScript functions, one database computing in half of them at most; 0 is twice the cores, from 4 to 64",
     },
     ConfigKey {
         section: "vacuum",
@@ -3270,6 +3957,14 @@ const CONFIG_KEYS: &[ConfigKey] = &[
     },
     ConfigKey {
         section: "analytics",
+        key: "settle_here",
+        hot: true,
+        set_with: "SET CONFIG analytics.settle_here = on",
+        options: "on, off",
+        help: "whether this node's job moves the rows of settling tables while the database replicates: on one node only, whose moves the others receive (without replication the job always does)",
+    },
+    ConfigKey {
+        section: "analytics",
         key: "memory_mb",
         hot: true,
         set_with: "SET CONFIG analytics.memory_mb = 4096",
@@ -3291,6 +3986,30 @@ const CONFIG_KEYS: &[ConfigKey] = &[
         set_with: "SET CONFIG analytics.compress_text = off",
         options: "on, off",
         help: "whether new row groups store long text by a table of its most common byte sequences: about half the size, and read a little slower (row groups already written are read either way)",
+    },
+    ConfigKey {
+        section: "analytics",
+        key: "delete_marks",
+        hot: true,
+        set_with: "SET CONFIG analytics.delete_marks = off",
+        options: "on, off",
+        help: "whether a DELETE with a condition notes the rows it takes out of a column-only table's row groups, which a server before 1.3.0 cannot read, or writes each group that holds one again without them (rows noted already are left out either way; VACUUM FULL takes them away)",
+    },
+    ConfigKey {
+        section: "analytics",
+        key: "update_groups",
+        hot: true,
+        set_with: "SET CONFIG analytics.update_groups = off",
+        options: "on, off",
+        help: "whether an UPDATE of 4096 rows or more of a column-only table writes them from row group to row group, or takes each through the row files (triggers, RETURNING, CHECK constraints and assigned keys go through those either way)",
+    },
+    ConfigKey {
+        section: "analytics",
+        key: "merge_groups",
+        hot: true,
+        set_with: "SET CONFIG analytics.merge_groups = off",
+        options: "on, off",
+        help: "whether small row groups of a column-only table are put together in the background, and those that lost a quarter of their rows written again without them",
     },
     ConfigKey {
         section: "analytics",
@@ -3386,7 +4105,17 @@ const CONFIG_KEYS: &[ConfigKey] = &[
         hot: true,
         set_with: "SET CONFIG auto_compact.checkpoint_wait_ms = 250",
         options: "",
-        help: "how long an automatic compaction retries the log checkpoint, its table stopped, before keeping the file tails; 0 never checkpoints",
+        help: "how long an automatic compaction retries the log checkpoint, its table stopped, before cutting the files without one; 0 never checkpoints and never cuts them, so the pointer file only grows",
+    },
+    ConfigKey {
+        section: "storage",
+        key: "max_open_files",
+        hot: true,
+        set_with: "SET CONFIG storage.max_open_files = 0",
+        options: "",
+        help: "file handles table files may hold in this process, across databases, two for each file in use; past it \
+               the files of idle tables are closed, and opened again by their next use; 0 derives it: three quarters \
+               of the process's open-file limit less 2,048, and at most a quarter of the machine's (fs.file-max)",
     },
     ConfigKey {
         section: "partition",
@@ -3472,6 +4201,22 @@ const CONFIG_KEYS: &[ConfigKey] = &[
         set_with: "SET CONFIG index_snapshot.writeback_mb = 64",
         options: "",
         help: "MiB of a snapshot written between two writeback starts",
+    },
+    ConfigKey {
+        section: "index_snapshot",
+        key: "parallel_seals",
+        hot: true,
+        set_with: "SET CONFIG index_snapshot.parallel_seals = 0",
+        options: "",
+        help: "how many tables a stop, or the prepare before a restart, snapshots at once, within a quarter of the free memory; 0 is by the cores, at most 16; 1 is one after another",
+    },
+    ConfigKey {
+        section: "index_snapshot",
+        key: "delta_stop",
+        hot: true,
+        set_with: "SET CONFIG index_snapshot.delta_stop = on",
+        options: "on|off",
+        help: "on: a stop keeps a table's last snapshot when at most 10000 row versions, and at most 1% of the table, came after it, and the next open indexes those; off: a stop writes every changed table's snapshot",
     },
     ConfigKey {
         section: "index_snapshot",
@@ -3618,8 +4363,13 @@ fn config(database: &Arc<Database>) -> Vec<Row> {
             ("js", "enabled") => if !crate::core::js::built() { "not built" } else if crate::core::js::enabled() { "on" } else { "off" }.to_string(),
             ("js", "memory_limit_mb") => crate::core::js::memory_limit_mb().to_string(),
             ("js", "timeout_ms") => crate::core::js::timeout_ms().to_string(),
+            ("js", "workers") => crate::core::js::workers_setting().to_string(),
             ("data_checksums", "verify") => if crate::core::row_checksums::verify_on() { "on" } else { "off" }.to_string(),
             ("analytics", "job_secs") => crate::pgwire::declared_partition_statements::analytics::JOB_SECS.load(Ordering::Relaxed).to_string(),
+            #[cfg(feature = "columnar")]
+            ("analytics", "settle_here") => if crate::pgwire::declared_partition_statements::settling::SETTLE_HERE.load(Ordering::Relaxed) { "on" } else { "off" }.to_string(),
+            #[cfg(not(feature = "columnar"))]
+            ("analytics", "settle_here") => "not built".to_string(),
             #[cfg(feature = "columnar")]
             ("analytics", "memory_mb") => (crate::core::columnar::exec::room::limit() >> 20).to_string(),
             #[cfg(not(feature = "columnar"))]
@@ -3632,6 +4382,18 @@ fn config(database: &Arc<Database>) -> Vec<Row> {
             ("analytics", "compress_text") => if crate::core::columnar::symbols::enabled() { "on" } else { "off" }.to_string(),
             #[cfg(not(feature = "columnar"))]
             ("analytics", "compress_text") => "not built".to_string(),
+            #[cfg(feature = "columnar")]
+            ("analytics", "delete_marks") => if crate::core::columnar::marks::enabled() { "on" } else { "off" }.to_string(),
+            #[cfg(not(feature = "columnar"))]
+            ("analytics", "delete_marks") => "not built".to_string(),
+            #[cfg(feature = "columnar")]
+            ("analytics", "update_groups") => if crate::core::columnar::store::regroup::enabled() { "on" } else { "off" }.to_string(),
+            #[cfg(not(feature = "columnar"))]
+            ("analytics", "update_groups") => "not built".to_string(),
+            #[cfg(feature = "columnar")]
+            ("analytics", "merge_groups") => if crate::core::columnar::store::rewrite::enabled() { "on" } else { "off" }.to_string(),
+            #[cfg(not(feature = "columnar"))]
+            ("analytics", "merge_groups") => "not built".to_string(),
             #[cfg(feature = "columnar")]
             ("analytics", "row_group_rows") => crate::core::columnar::group::rows_most().to_string(),
             #[cfg(not(feature = "columnar"))]
@@ -3648,6 +4410,7 @@ fn config(database: &Arc<Database>) -> Vec<Row> {
             ("auto_compact", "time_share_pct") => crate::auto_compact_time_share_pct().to_string(),
             ("auto_compact", "checkpoint_wait_ms") => crate::auto_compact_checkpoint_wait_ms().to_string(),
             ("roles", "create_database_roles") => crate::auth::create_database_roles().to_string(),
+            ("storage", "max_open_files") => crate::core::storage_providers::handles::limit().to_string(),
             ("partition", "open_budget") => crate::core::partition::budget::process_figures().0.to_string(),
             ("partition", "max_open") => crate::core::partition::budget::settings::max_open().to_string(),
             ("partition", "idle_close_secs") => crate::core::partition::budget::settings::idle_close_secs().to_string(),
@@ -3666,6 +4429,12 @@ fn config(database: &Arc<Database>) -> Vec<Row> {
                 crate::core::index_store::seal::settings::shutdown_deadline().as_secs().to_string()
             }
             ("index_snapshot", "writeback_mb") => crate::core::index_store::seal::settings::writeback_mb().to_string(),
+            ("index_snapshot", "parallel_seals") => {
+                crate::core::index_store::seal::settings::parallel_seals().to_string()
+            }
+            ("index_snapshot", "delta_stop") => {
+                if crate::core::index_store::seal::settings::delta_stop() { "on" } else { "off" }.to_string()
+            }
             ("index_snapshot", "index_storage") => {
                 crate::core::index_store::load::settings::index_storage().name().to_string()
             }
@@ -3987,7 +4756,7 @@ async fn set_config_in(database: Option<&Arc<Database>>, key: &str, value: &str)
 /// from the settings file ([`apply_saved_hot_keys`]). `replication.*` and
 /// `vacuum.enabled` act on an open database and are neither.
 const PROCESS_WIDE_SECTIONS: &[&str] = &[
-    "wal", "filter", "query_stats", "auto_compact", "partition", "index_snapshot", "shard", "roles", "foreign_keys", "mssql",
+    "wal", "storage", "filter", "query_stats", "auto_compact", "partition", "index_snapshot", "shard", "roles", "foreign_keys", "mssql",
     "data_checksums", "scrub",
     "analytics", "semantic", "js",
 ];
@@ -4177,6 +4946,14 @@ fn set_process_wide(key: &str, section: &str, name: &str, value: &str) -> Result
                     crate::core::js::set_timeout_ms(n);
                     Ok(format!("{key} is now {n}"))
                 }
+                "workers" => {
+                    let n: u64 = v.parse().map_err(|_| format!("`{}` is not a whole number for {}", value, key))?;
+                    if n > 1024 {
+                        return Err(format!("{key} is at most 1024"));
+                    }
+                    crate::core::js::set_workers(n);
+                    Ok(format!("{key} is now {n}"))
+                }
                 _ => Err(format!("`{}` has no live setter", key)),
             }
         }
@@ -4212,6 +4989,12 @@ fn set_process_wide(key: &str, section: &str, name: &str, value: &str) -> Result
                     Ok(format!("{key} is now {n}"))
                 }
                 #[cfg(feature = "columnar")]
+                "settle_here" => {
+                    let on = parse_bool(v)?;
+                    crate::pgwire::declared_partition_statements::settling::SETTLE_HERE.store(on, Ordering::Relaxed);
+                    Ok(format!("{key} is now {}", if on { "on" } else { "off" }))
+                }
+                #[cfg(feature = "columnar")]
                 "memory_mb" => {
                     let n: u64 = v.parse().map_err(|_| format!("`{}` is not a whole number for {}", value, key))?;
                     crate::core::columnar::exec::room::set_limit(n << 20);
@@ -4225,6 +5008,36 @@ fn set_process_wide(key: &str, section: &str, name: &str, value: &str) -> Result
                         _ => return Err(format!("`{}` is not on or off for {}", value, key)),
                     };
                     crate::core::columnar::exec::set_by_key(on);
+                    Ok(format!("{key} is now {}", if on { "on" } else { "off" }))
+                }
+                #[cfg(feature = "columnar")]
+                "delete_marks" => {
+                    let on = match v.to_ascii_lowercase().as_str() {
+                        "on" | "true" | "1" => true,
+                        "off" | "false" | "0" => false,
+                        _ => return Err(format!("`{}` is not on or off for {}", value, key)),
+                    };
+                    crate::core::columnar::marks::set_enabled(on);
+                    Ok(format!("{key} is now {}", if on { "on" } else { "off" }))
+                }
+                #[cfg(feature = "columnar")]
+                "update_groups" => {
+                    let on = match v.to_ascii_lowercase().as_str() {
+                        "on" | "true" | "1" => true,
+                        "off" | "false" | "0" => false,
+                        _ => return Err(format!("`{}` is not on or off for {}", value, key)),
+                    };
+                    crate::core::columnar::store::regroup::set_enabled(on);
+                    Ok(format!("{key} is now {}", if on { "on" } else { "off" }))
+                }
+                #[cfg(feature = "columnar")]
+                "merge_groups" => {
+                    let on = match v.to_ascii_lowercase().as_str() {
+                        "on" | "true" | "1" => true,
+                        "off" | "false" | "0" => false,
+                        _ => return Err(format!("`{}` is not on or off for {}", value, key)),
+                    };
+                    crate::core::columnar::store::rewrite::set_enabled(on);
                     Ok(format!("{key} is now {}", if on { "on" } else { "off" }))
                 }
                 #[cfg(feature = "columnar")]
@@ -4337,6 +5150,22 @@ fn set_process_wide(key: &str, section: &str, name: &str, value: &str) -> Result
             }
             return Ok(format!("{key} is now {n}"));
         }
+        "storage" if name == "max_open_files" => {
+            use crate::core::storage_providers::handles;
+            let n: u64 = value
+                .trim()
+                .trim_matches('\'')
+                .parse()
+                .map_err(|_| format!("`{}` is not a whole number for {}", value, key))?;
+            handles::set_max_open_files(n);
+            // The budget in effect, as SHOW CONFIG reports it.
+            let in_effect = handles::limit();
+            Ok(if n == 0 {
+                format!("{key} is now derived from the open-file limits: {in_effect}")
+            } else {
+                format!("{key} is now {in_effect}")
+            })
+        }
         "partition" => {
             use crate::core::partition::budget::settings;
             let n: u64 = value
@@ -4371,6 +5200,11 @@ fn set_process_wide(key: &str, section: &str, name: &str, value: &str) -> Result
                 set_index_storage(s);
                 return Ok(format!("{key} is now {}", s.name()));
             }
+            if name == "delta_stop" {
+                let on = parse_bool(value.trim().trim_matches('\''))?;
+                settings::set_delta_stop(on);
+                return Ok(format!("{key} is now {}", if on { "on" } else { "off" }));
+            }
             let n: u64 = value
                 .trim()
                 .trim_matches('\'')
@@ -4381,6 +5215,7 @@ fn set_process_wide(key: &str, section: &str, name: &str, value: &str) -> Result
                 "seal_timeout_ms" => settings::set_seal_timeout_ms(n),
                 "shutdown_deadline_secs" => settings::set_shutdown_deadline_secs(n),
                 "writeback_mb" => settings::set_writeback_mb(n),
+                "parallel_seals" => settings::set_parallel_seals(n),
                 "max_concurrent_loads" => crate::core::index_store::load::settings::set_max_concurrent_loads(n),
                 "load_wait_ms" => crate::core::index_store::load::settings::set_load_wait_ms(n),
                 "audit_rate" => crate::core::index_store::audit::settings::set_audit_rate(n),
@@ -4424,6 +5259,13 @@ pub(crate) fn declared_type(
     schema: &crate::core::row::schema::TableSchema,
 ) -> String {
     use crate::core::rql::type_modifier::TextTypmod;
+    match crate::core::rql::type_modifier::catalogue_type_of(field) {
+        Some(26) => return "OID".to_string(),
+        Some(18) => return "\"char\"".to_string(),
+        Some(19) => return "NAME".to_string(),
+        Some(oid) => return crate::core::rql::type_modifier::reg_name(oid).unwrap_or("oid").to_ascii_uppercase(),
+        None => {}
+    }
     // `literal_type`: a `timestamp` column is named as one.
     let base = field.literal_type();
     match (&base, field.text_typmod()) {
@@ -4445,6 +5287,7 @@ pub(crate) fn declared_type(
             DbType::TIMESTAMP | DbType::DATETIME | DbType::TIME | DbType::TIMETZ | DbType::INTERVAL,
             Some(TextTypmod::Precision(p)),
         ) => format!("{}({})", sql_type_name(&base), p & crate::core::rql::type_modifier::PRECISION_DIGITS),
+        (DbType::BIT | DbType::VARBIT, Some(TextTypmod::Bits(n))) => format!("{}({n})", sql_type_name(&base)),
         _ => sql_type_name(&base).to_string(),
     }
 }
@@ -4456,6 +5299,7 @@ pub fn sql_type_name(db_type: &DbType) -> &'static str {
         DbType::JSONB => "JSONB",
         DbType::JSONTEXT => "JSON",
         DbType::TSVECTOR => "TSVECTOR",
+        DbType::RECORD => "RECORD",
         DbType::I8 => "TINYINT",
         DbType::I16 => "SMALLINT",
         DbType::I32 => "INTEGER",
@@ -4543,7 +5387,7 @@ fn reset_query_stats() -> Result<String, String> {
 /// a session (an internal statement), the database's own alone.
 #[cfg(feature = "query_stats")]
 fn may_see(database: &str, in_database: &str, username: Option<&str>) -> bool {
-    match crate::core::cancel::viewer() {
+    match crate::core::cancel::reader() {
         Some(v) => {
             sees(crate::core::policy_hooks::session_is_process_admin(database), &v, database, in_database, username)
         }
@@ -4605,7 +5449,7 @@ fn recent_queries(limit: Option<u64>, database: &str) -> Result<Vec<Row>, String
 /// another's the code beside it.
 #[cfg(feature = "query_stats")]
 fn error_shown(error: String, of: &str) -> String {
-    match crate::core::cancel::viewer() {
+    match crate::core::cancel::reader() {
         Some(v) if !v.superuser && v.user != of => String::new(),
         _ => error,
     }
@@ -4707,9 +5551,6 @@ pub(crate) fn row(cells: &[Cell]) -> Row {
     Row {
         position: 0,
         columns,
-        #[cfg(feature = "enable_long_row")]
-        length: length as u64,
-        #[cfg(not(feature = "enable_long_row"))]
         length: length as u32,
     }
 }
@@ -4773,6 +5614,22 @@ mod tests {
                 assert_eq!(error_shown("no".into(), "bob"), "no");
             })
             .await;
+        // After a `SET ROLE`, as the role it names.
+        let root = Viewer { user: "root".into(), superuser: true };
+        VIEWER
+            .scope(root, async {
+                use crate::core::cancel::{other_reader, reading_as};
+                assert!(other_reader("root", true).is_none());
+                let bob = other_reader("bob", false);
+                reading_as(bob, async {
+                    assert!(may_see("shop", "shop", Some("bob")));
+                    assert!(!may_see("shop", "shop", Some("root")) && !may_see("shop", "other", Some("bob")));
+                    assert!(other_reader("bob", false).is_none() && other_reader("root", true).is_some());
+                })
+                .await;
+                assert!(may_see("shop", "other", Some("bob")));
+            })
+            .await;
         assert!(may_see("shop", "shop", Some("bob")));
         assert!(!may_see("shop", "other", Some("bob")), "no session: its own database only");
     }
@@ -4787,6 +5644,7 @@ mod tests {
         assert_eq!(ok("show tables;"), Introspect::Tables);
         assert_eq!(ok("SHOW STATS"), Introspect::DatabaseStats);
         assert_eq!(ok("SHOW DATABASE STATS"), Introspect::DatabaseStats);
+        assert_eq!(ok("show database quota;"), Introspect::DatabaseQuota);
         assert_eq!(ok("SHOW SCHEMA MAP"), Introspect::SchemaMap);
         assert_eq!(ok("SHOW CHECKS"), Introspect::Checks);
         assert_eq!(ok("SHOW CONFIG"), Introspect::Config);
@@ -4846,6 +5704,25 @@ mod tests {
         );
     }
 
+    /// Catches a name cut at a space or at a dot inside its quotes.
+    #[test]
+    fn a_quoted_name_may_hold_a_space_or_a_dot() {
+        let stored = "Mixed Case".replace(' ', crate::core::sql_scan::SPACE_IN_NAME);
+        for sql in ["SHOW COLUMNS FROM \"Mixed Case\"", "DESCRIBE public.\"Mixed Case\";", "SHOW COLUMNS \"public\".\"Mixed Case\""] {
+            assert_eq!(ok(sql), Introspect::Columns(stored.clone()), "{sql}");
+        }
+        assert_eq!(ok("SHOW TABLE STATS \"Mixed Case\""), Introspect::TableStats(stored));
+        // Punctuation is stored as stand-ins, as a space is
+        // (`sql_scan::stored_identifier`).
+        assert_eq!(ok("SHOW COLUMNS FROM \"a.b\""), Introspect::Columns("a_0x2e_b".into()));
+        assert_eq!(ok("SHOW COLUMNS FROM \"a\"\"b\""), Introspect::Columns("a_0x22_b".into()));
+        // A view, as the session hands it over.
+        assert_eq!(ok("SHOW COLUMNS FROM (SELECT a, ')' FROM t) AS v"), Introspect::Columns("v".into()));
+        for sql in ["SHOW COLUMNS FROM a b", "SHOW COLUMNS FROM \"a\" b", "SHOW COLUMNS FROM (SELECT 1)", "SHOW COLUMNS FROM \"a"] {
+            assert!(parse(sql).unwrap().is_err(), "{sql}");
+        }
+    }
+
     /// A start (an embedding application's Builder) sets hot keys with no
     /// database open. The keys that act on a database say so, a key read
     /// once is refused rather than saved for a start that is this one, and
@@ -4876,6 +5753,7 @@ mod tests {
             ("data_checksums.verify", "perhaps"),
             ("scrub.repair_from_peers", "perhaps"),
             ("scrub.interval_hours", "often"),
+            ("storage.max_open_files", "many"),
             ("scrub.rate_mb", "fast"),
             ("semantic.enabled", "perhaps"),
             ("semantic.threads", "many"),
@@ -5051,6 +5929,74 @@ mod tests {
             "a single-directory database grew per-location rows: {:?}",
             metrics
         );
+    }
+
+    #[test]
+    fn an_index_names_its_columns_and_nothing_else() {
+        for (keys, column) in [
+            ("a, f", "f"),
+            ("lower(b)", "b"),
+            ("(c->>'k')", "c"),
+            ("to_tsvector('english'::regconfig, COALESCE(d, ''::text))", "d"),
+            ("\"Mixed \"\"q\"\"\" DESC", "Mixed \"q\""),
+            ("v vector_l2_ops", "v"),
+        ] {
+            assert!(names_column(keys, column), "{keys}: {column}");
+        }
+        for (keys, column) in [("lower(b)", "lower"), ("(c->>'k')", "k"), ("COALESCE(d, ''::text)", "text"), ("created_at", "created"), ("\"A\"", "a")] {
+            assert!(!names_column(keys, column), "{keys}: {column}");
+        }
+    }
+
+    /// `is_indexed` said whether the scan filters are built for a column, so
+    /// it was true for every column of every table.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn show_columns_says_which_columns_an_index_has() {
+        let _ = crate::MAX_PERMITS_THREADS.get_or_init(|| 8);
+        let _ = crate::BATCH_SIZE.get_or_init(|| 1024 * 8);
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let database = Arc::new(Database::new(dir.path().to_str().expect("a UTF-8 path")).await);
+        for sql in [
+            "CREATE TABLE ixc (id BIGINT PRIMARY KEY, a BIGINT, b TEXT, c BIGINT UNIQUE, d BIGINT)",
+            "CREATE INDEX ixc_a ON ixc (a)",
+        ] {
+            let purpose = crate::core::rql::lexer_s1::recognize_query_purpose(sql).expect("a statement");
+            let out = crate::core::rql::executor::execute(purpose, database.clone()).await;
+            assert_ne!(out.first(), Some(&3), "{sql}: {}", String::from_utf8_lossy(&out));
+        }
+        let statement = Introspect::Columns("ixc".to_string());
+        let fields = result_fields(&statement).expect("columns");
+        let at = |name: &str| fields.iter().position(|(n, _)| n == name).expect("a column of the answer");
+        let rows = columns(&database, "ixc").await.expect("show columns");
+        let flag = |row: &Row, name: &str| row.columns[at(name)].data.into_slice()[0] != 0;
+        let indexed: Vec<bool> = rows.iter().map(|r| flag(r, "is_indexed")).collect();
+        assert_eq!(indexed, [true, true, false, true, false]);
+        assert_eq!(fields.len(), rows[0].columns.len());
+        assert!(rows.iter().all(|r| flag(r, "filter_indexed")), "the scan filters are on by default");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_statistics_count_open_transactions() {
+        let _ = crate::MAX_PERMITS_THREADS.get_or_init(|| 8);
+        let _ = crate::BATCH_SIZE.get_or_init(|| 1024 * 8);
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let database = Arc::new(Database::new(dir.path().to_str().expect("a UTF-8 path")).await);
+        let transactions = &database.transactions;
+        assert_eq!(transactions.open_count(), 0);
+        let block = transactions.begin();
+        let other = transactions.begin();
+        // A savepoint is part of its transaction, not one of its own.
+        transactions.begin_savepoint(block);
+        assert_eq!(transactions.open_count(), 2);
+        let reported = metrics(&database).await;
+        for name in ["open_transactions", "oldest_transaction_seconds"] {
+            assert!(reported.contains(&name.to_string()), "`{name}` went missing");
+        }
+        transactions.commit(other);
+        transactions.commit(block);
+        assert_eq!(transactions.open_count(), 0);
     }
 
     /// What a customer of a shared server is told: its database's figures,
@@ -5436,6 +6382,8 @@ mod tests {
     fn every_statement_describes_its_own_columns() {
         for statement in [
             Introspect::DatabaseStats,
+            Introspect::DatabaseQuota,
+            Introspect::ShardClock,
             Introspect::Tables,
             Introspect::TableStats("t".into()),
             Introspect::Columns("t".into()),
@@ -5468,6 +6416,52 @@ mod shard_hold_tests {
             Ok(other) => panic!("{sql}: {other:?}"),
             Err(e) => Err(e),
         }
+    }
+
+    #[test]
+    fn splits_and_members_are_read() {
+        assert_eq!(
+            admin("SHARD SPLIT RANGE 0x10 0x20 TO 7 AS '65a-1f'"),
+            Ok(ShardAdmin::Split { lo: 16, hi: 32, to: 7, id: "65a-1f".into() })
+        );
+        assert!(admin("SHARD SPLIT RANGE 0x20 0x10 TO 7 AS 'x'").is_err());
+        assert!(admin("SHARD SPLIT RANGE 0x10 0x20 TO 7 AS 'x y'").is_err());
+        assert!(admin("SHARD SPLIT RANGE 0x10 0x20 TO 7").is_err());
+        assert_eq!(admin("SHARD FENCE REFERENCE TABLES"), Ok(ShardAdmin::FenceReference { on: true }));
+        assert_eq!(admin("shard unfence reference tables"), Ok(ShardAdmin::FenceReference { on: false }));
+        assert_eq!(
+            admin("SHARD MEMBER ADD 4 AT 'db4.Example:7000'"),
+            Ok(ShardAdmin::MemberAdd { id: 4, address: "db4.Example:7000".into() })
+        );
+        assert_eq!(admin("SHARD MEMBER PROMOTE 4"), Ok(ShardAdmin::MemberPromote { id: 4 }));
+        assert_eq!(admin("SHARD MEMBER REMOVE 4"), Ok(ShardAdmin::MemberRemove { id: 4 }));
+        for bad in ["SHARD MEMBER", "SHARD MEMBER ADD 4", "SHARD MEMBER ADD 0 AT 'a:1'", "SHARD MEMBER ADD 4 AT 'a'"] {
+            assert!(admin(bad).is_err(), "{bad}");
+        }
+    }
+
+    /// What the leader puts in the log is what it ran, and nothing that is
+    /// one node's own goes there.
+    #[cfg(feature = "sharding_raft")]
+    #[test]
+    fn a_shared_statement_reads_back_as_itself() {
+        for a in [
+            ShardAdmin::Take { lo: 1, hi: 9 },
+            ShardAdmin::Give { lo: 1, hi: 9 },
+            ShardAdmin::Fence { lo: 1, hi: 9 },
+            ShardAdmin::Unfence { lo: 1, hi: 9 },
+            ShardAdmin::FenceReference { on: true },
+            ShardAdmin::FenceReference { on: false },
+            ShardAdmin::Split { lo: 1, hi: 9, to: 3, id: "a-1".into() },
+            ShardAdmin::MemberAddress { id: 4, address: "h:1".into() },
+            ShardAdmin::Reference { table: "Odd\"name".into(), on: true },
+            ShardAdmin::MapInstall { text: "it's\na map".into(), signature: Some("ab".into()) },
+        ] {
+            let sql = shared_text(&a).unwrap();
+            assert!(is_shard_statement(&sql));
+            assert_eq!(admin_of(&sql), Ok(a), "{sql}");
+        }
+        assert_eq!(shared_text(&ShardAdmin::HoldCommits { ms: 5 }), None);
     }
 
     #[test]

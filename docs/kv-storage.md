@@ -15,6 +15,8 @@ Target: `rasterizeddb_core::core::storage_providers::kv`, edition 2024.
 | `kv::layout` — key naming, delta and metadata codecs | **Done.** §3 |
 | `kv::overlay` — the non-overlapping range map writes land in | **Done.** §4 |
 | `kv::cache` — the shared, byte-budgeted page cache | **Done.** §5 |
+| `kv::leased` — the writer lease: `LeasedStore`, `LeaseView` | **Done.** §8 |
+| `kv::disk_cache` — objects kept on local disk, across restarts | **Done.** §5.1 |
 | `kv::provider` — `KvConfig`, `KvFamily`, `KvStorageProvider` | **Done.** §4–6 |
 | `DbStorageProvider::KeyValue` variant | **Done.** §9 |
 | Per-table placement, `db_kv.cfg`, `STORAGE PLACE TABLE … AT 'kv:…'` | **Done.** §9 |
@@ -25,7 +27,7 @@ Target: `rasterizeddb_core::core::storage_providers::kv`, edition 2024.
 | Compaction, delta retirement, recovery | **Done.** §4.4, §4.5 |
 | `create_temp` / `swap_temp` without a rename | **Done.** §4.6 |
 
-Not done: a multi-writer lease (§8) and a local disk cache tier (§5). A backup
+Not done: several servers writing one table at once (§8). A backup
 copies a key/value table as of each snapshot, with no point-in-time replay; the
 free-space policy does not cover one; relocation does, as a conversion rather
 than a directory move — see §9.
@@ -66,9 +68,10 @@ trait KvStore {
 ```
 
 Deliberately the smallest interface an object store satisfies. No rename, no
-append, no partial write, no compare-and-swap — S3 has none of them, so a trait
-that assumed them could only be implemented by something that is not an object
-store. Everything that makes the driver usable sits above this line and is
+append, no partial write — S3 has none of them, so a trait that assumed them
+could only be implemented by something that is not an object store. A
+conditional put (`put_if`, `get_tagged`) is optional, and only the writer lease
+(§8) asks for it. Everything that makes the driver usable sits above this line and is
 written once.
 
 Two contract points carry weight:
@@ -281,8 +284,31 @@ by scan, which costs nothing on a hit and only runs when the cache is full.
 Without it the driver would be unusable rather than merely slow: a scan reads
 pointers densely and rows randomly, so every row would be a round trip.
 
-There is currently no local *disk* tier, so a restart starts cold. That is the
-single largest thing left undone for a production deployment.
+### 5.1 On local disk
+
+`DISK_CACHE_BYTES = '50GiB'` on a store keeps what was fetched from it on local
+disk, up to that size, in `.rdb_kv_cache/<store>` under the database directory.
+To use another disk, make `.rdb_kv_cache` a link or a mount. A restart, and a
+scan larger than `cache_bytes`, then read the disk instead of the bucket. Off by
+default.
+
+- **Never stale.** It needs the writer lease (§8), under which an object's name
+  is written once and never again; the key is that name and the store's own
+  identity. Without `LEASE_SECS` the setting is refused.
+- **Checked.** Each 64 KiB block has a checksum, compared at every read. A
+  damaged entry is removed and fetched again, and counted.
+- **Never in the way.** Entries are written behind the read that fetched them.
+  A disk that is full or failing stops the caching for 30 seconds at a time, not
+  the reads; the cache leaves 5% of the disk free (at most 1 GiB), and gives
+  back a tenth of what it holds when there is less.
+- **Least recently used goes first.** After a restart, use before it is taken
+  from the files' dates.
+- Backups and branches leave the directory out. Deleting it is always safe.
+  Its files hold table contents, readable by the server's user alone.
+
+`SHOW STORAGE CACHES` has a row per store: `entries`, `bytes`, `max_bytes`,
+`hits`, `misses`, `hit_bytes`, `writes`, `evictions`, `corrupt`, `write_errors`
+and `skipped`.
 
 ## 6. Why a commit is a family operation
 
@@ -334,13 +360,63 @@ R2, Backblaze B2, Wasabi.
 
 ## 8. One writer
 
-The append allocator is an in-process atomic and an object store offers no
-compare-and-swap to replace it with. Two servers pointed at one prefix will
-interleave offsets and corrupt each other. There is no lease yet; the deployment
-has to guarantee it.
+The append allocator is an in-process atomic, so one server writes a prefix at a
+time. Without a lease the deployment has to guarantee it: two servers pointed at
+one prefix interleave offsets and corrupt each other.
 
-This matters because "S3-compatible storage" usually gets reached for in order to
-run several stateless nodes, and that is precisely what is not yet safe.
+`LEASE_SECS = 30` on a store makes the store guarantee it. The first server to
+open the store takes its **writer lease**; another is refused while the first
+renews, and takes over once it has not for that many seconds. A server that was
+paused and comes back after that finds out at its next write, which is refused,
+as is every one after it: a transaction it could not store is an error to its
+client, and no byte of it reaches the tables. Off by default (0).
+
+```sql
+STORAGE ALTER STORE archive SET LEASE_SECS = 30;   -- and restart, with every other server stopped
+SHOW STORAGE STORES;                               -- lease: held (epoch 4), or lost: … took over
+```
+
+How it holds (`kv::leased`):
+
+- The lease is one object, `<root>/_lease/lease`, changed only by conditional
+  PUT (`If-None-Match`, `If-Match`). Each takeover raises its **epoch**.
+- **No object is overwritten.** Beneath the provider each PUT makes a new object,
+  `<key>@<epoch>-<n>`, so a late request of an old holder can hit nothing of its
+  successor's.
+- **A write counts once the lease was read back after it.** No clock is
+  involved, so there is no pause, however long or wherever it falls, that lets a
+  superseded server acknowledge a write.
+- **A takeover** raises the epoch, then lists the prefix and records what is
+  there as an inventory. Objects of earlier epochs count only if it names them:
+  one that lands later is nothing, and is swept up at the next takeover.
+- **A delete** is recorded as a tombstone before it is carried out, for the same
+  reason.
+
+The time-to-live decides how long a takeover waits, not whether it is safe. A
+takeover does not wait at all after a clean close, or when the holder was a
+process on the same machine that is gone — a restart, in practice. On another
+machine it always waits the time out.
+
+What it costs: one small GET after each commit (shared by commits in flight
+together), a PUT and a DELETE more for each compaction that retires deltas, and
+one small PUT every third of the time-to-live. Opening costs a dozen requests
+and one object listing the prefix.
+
+- **The store must honour conditional writes.** AWS S3
+  documents them, and RustFS is tested. It is tried at every open, on an object of its own, and a store
+  that ignores conditions is refused.
+- **Turning it on** takes over the tables as they are. Stop every server using
+  the prefix first: one still running without the lease does not look for it.
+- **It cannot be turned off** while tables are on the store: the names under it
+  are the lease's. Move the tables off, or to a store without one. Older builds,
+  and this one without `LEASE_SECS`, refuse the prefix instead of finding it
+  empty.
+- **Reads take no part.** Neither do backups and branches, which read beside
+  the holder. A paused server that comes back may answer a few reads from what
+  it had in memory before its next write or renewal tells it; nothing newer than
+  its pause is in those answers.
+- It arbitrates who writes. It does not let two servers share a table: the
+  second one waits its turn.
 
 ## 9. Configuration and what is left
 
@@ -357,6 +433,8 @@ run several stateless nodes, and that is precisely what is not yet safe.
 | `compact_chunk_bytes` | 1 MiB | Overlay in one chunk that makes folding it worthwhile |
 | `flush_interval_ms` | 200 | Exposure window for non-transactional writes |
 | `spill_bytes` | 8 MiB | Unstored records held before they are written out early |
+| `lease_secs` | 0 | Writer lease, 5 to 3600 seconds; 0 for none. §8 |
+| `disk_cache_bytes` | 0 | Objects kept on local disk; 0 for none, needs the lease. §5.1 |
 
 ### Defining a store
 
@@ -604,13 +682,19 @@ table someone emptied.
 
 ### Still open
 
-One writer per prefix (§8) applies per store, so per-table placement does not
-make a second server safe. A single long transaction holds its writes in memory
+One writer per prefix (§8) applies per store, with the lease or without:
+per-table placement does not let two servers write tables of one store. A single long transaction holds its writes in memory
 until it commits, bounded by the transaction's size;
 `should_break_transaction` — the engine's own valve — keys off the write-ahead
 log and so returns false here.
 
 ## 10. Tests
+
+`storage_providers::kv::leased_tests` covers the lease and the disk cache: a
+holder stopped before a PUT, a tombstone or a delete while another takes over;
+answers lost; two servers opening at once; a store that ignores conditions; and
+for the cache, damage at every part of an entry, restarts, eviction, a disk that
+takes nothing, and takeovers through it.
 
 `cargo test -p rasterizeddb_core --features kv_storage storage_providers::kv` —
 28 tests, no network.

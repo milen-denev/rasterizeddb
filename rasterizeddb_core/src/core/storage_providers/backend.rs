@@ -358,6 +358,17 @@ impl StorageIO for DbStorageProvider {
         }
     }
 
+    fn refused_in_txn(&self, txn: u64) -> Option<std::io::Error> {
+        match self {
+            Self::File(p) => p.refused_in_txn(txn),
+            Self::Memory(p) => p.refused_in_txn(txn),
+            #[cfg(feature = "kv_storage")]
+            Self::KeyValue(p) => p.refused_in_txn(txn),
+            #[cfg(feature = "storage_pools")]
+            Self::Mirror(p) => p.refused_in_txn(txn),
+        }
+    }
+
     async fn append_data_txn(&self, txn: u64, buffer: &[u8]) -> (u64, u64) {
         match self {
             Self::File(p) => p.append_data_txn(txn, buffer).await,
@@ -384,6 +395,17 @@ impl StorageIO for DbStorageProvider {
         match self {
             Self::File(p) => p.write_data_txn_ahead_extending(txn, position, buffer).await,
             _ => self.write_data_txn(txn, position, buffer).await,
+        }
+    }
+
+    async fn write_run_txn_ahead(&self, txn: u64, writes: &[(u64, u32)], bytes: &[u8]) {
+        match self {
+            Self::File(p) => p.write_run_txn_ahead(txn, writes, bytes).await,
+            Self::Memory(p) => p.write_run_txn_ahead(txn, writes, bytes).await,
+            #[cfg(feature = "kv_storage")]
+            Self::KeyValue(p) => p.write_run_txn_ahead(txn, writes, bytes).await,
+            #[cfg(feature = "storage_pools")]
+            Self::Mirror(p) => p.write_run_txn_ahead(txn, writes, bytes).await,
         }
     }
 
@@ -476,6 +498,17 @@ impl StorageIO for DbStorageProvider {
         }
     }
 
+    fn unaccounted(&self) -> Vec<(u64, u64)> {
+        match self {
+            Self::File(p) => p.unaccounted(),
+            Self::Memory(_) => Vec::new(),
+            #[cfg(feature = "kv_storage")]
+            Self::KeyValue(_) => Vec::new(),
+            #[cfg(feature = "storage_pools")]
+            Self::Mirror(p) => p.unaccounted(),
+        }
+    }
+
     fn exists(location: &str, table_name: &str) -> bool {
         // Exists is only meaningful for file-backed providers.
         LocalStorageProvider::exists(location, table_name)
@@ -532,6 +565,8 @@ impl StorageIO for DbStorageProvider {
     async fn try_create_new(&self, name: String) -> std::io::Result<Self> {
         match self {
             Self::File(p) => Ok(Self::File(p.try_create_new(name).await?)),
+            #[cfg(feature = "storage_pools")]
+            Self::Mirror(p) => Ok(Self::Mirror(p.try_create_new(name).await?)),
             other => Ok(other.create_new(name).await),
         }
     }

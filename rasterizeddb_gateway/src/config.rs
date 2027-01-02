@@ -52,6 +52,18 @@ pub enum Relay {
     Tcp(String),
 }
 
+/// How a read that reaches several shards sees them (`rdb.consistent_fanout`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Consistent {
+    /// Each shard at its own snapshot.
+    Off,
+    /// One snapshot, taken while the anchor holds commit decisions.
+    Barrier,
+    /// One snapshot, at a commit timestamp of the shards' hybrid logical
+    /// clocks.
+    Hlc,
+}
+
 #[derive(Clone, Debug)]
 pub struct Config {
     pub listen: Vec<SocketAddr>,
@@ -134,6 +146,10 @@ pub struct Config {
     /// shard (B4.5) rather than refused.
     pub gather: bool,
     pub template_cache_per_core: usize,
+    /// Statements routed by a template are refused by a shard whose schema
+    /// has moved since, and routed again ([`crate::schema`]). On; off is
+    /// what gateways did before 1.3.0.
+    pub schema_check: bool,
     pub template_cache_shared: usize,
     pub auth_cache_secs: u64,
     pub admin: Option<SocketAddr>,
@@ -174,6 +190,15 @@ pub struct Config {
     /// on, a lightly loaded gateway pays more wake-ups per statement (its
     /// sessions are spread thin), so it is for a gateway whose cores fill.
     pub balance_cores: bool,
+    /// How `SET rdb.consistent_fanout = on` takes one snapshot across the
+    /// shards: `barrier` (the default) holds commit decisions on the anchor
+    /// while the parts begin; `hlc` reads every shard at one commit
+    /// timestamp and holds nobody up, which needs `--commit-timestamps` on
+    /// every shard. A session names either itself as well.
+    pub consistent_fanout_mode: Consistent,
+    /// Whether two-phase commits carry one commit timestamp to every part
+    /// (on by default). A shard that gives none leaves the commit without.
+    pub commit_clock: bool,
     /// The lock timeout every part of a multi-shard transaction runs under
     /// (ms), so a deadlock across shards, which no shard's own detector
     /// sees whole, ends in an error instead of a hang (B6).
@@ -183,7 +208,23 @@ pub struct Config {
     pub deadlock_check_ms: u64,
     pub native_role: String,
     pub native_database: String,
+    /// How long a stopping gateway waits for what is still open
+    /// (`drain_secs`): then it is closed with `57P01`.
     pub drain: Duration,
+    /// How long a new process started by a running gateway waits for that
+    /// one to close the configuration store, counted from its last sign of
+    /// life (`handover_store_wait_secs`).
+    pub handover_store_wait: Duration,
+    /// How long the process a new one took over from keeps the sessions it
+    /// has (`handover_linger_secs`, [`crate::linger`]); zero: it drains at
+    /// once. The new process's value counts.
+    pub handover_linger: Duration,
+    /// Over how long it closes its idle sessions after that
+    /// (`handover_linger_spread_secs`).
+    pub handover_linger_spread: Duration,
+    /// `--check-config`: what this configuration names is read, as at a
+    /// start, and the process ends ([`crate::check_config`]).
+    pub check_only: bool,
     pub shard_timeout: Option<Duration>,
     /// How long one statement waits for its shard's answer before the
     /// gateway cancels it there and frees its turn under the database's
@@ -206,6 +247,13 @@ pub struct Config {
     /// runs a statement or a transaction, which a hold reads. Off (the
     /// default): a hold is refused and nothing is counted.
     pub shard_hold: bool,
+    /// `session_state_lost = end | keep`. `end` (the default): shards are
+    /// asked what a session holds, a new shard session is given the settings
+    /// and prepared statements the client's had, and a client whose
+    /// temporary tables or sequences, advisory locks or cursors went with its shard's
+    /// restart is told so (`57P01`) and disconnected. `keep`: nothing is
+    /// asked and the session goes on without them, as before 1.3.0.
+    pub end_lost_sessions: bool,
     /// Per-database fair use (limits.rs), the defaults every database gets
     /// unless the configuration API gave it its own: client sessions on
     /// this gateway (`database_max_sessions`), statements in flight
@@ -282,6 +330,7 @@ impl Default for Config {
             gather_max_bytes: 256 << 20,
             broadcast_max_bytes: 16 << 20,
             template_cache_per_core: 4096,
+            schema_check: true,
             template_cache_shared: 65_536,
             auth_cache_secs: 60,
             admin: None,
@@ -301,6 +350,8 @@ impl Default for Config {
             kv_listen: None,
             kv_shards: BTreeMap::new(),
             two_phase: false,
+            consistent_fanout_mode: Consistent::Barrier,
+            commit_clock: true,
             balance_cores: false,
             two_phase_lock_timeout_ms: 5000,
             deadlock_check_ms: 1000,
@@ -308,6 +359,10 @@ impl Default for Config {
             native_role: String::new(),
             native_database: String::new(),
             drain: Duration::from_secs(30),
+            handover_store_wait: Duration::from_secs(120),
+            handover_linger: Duration::from_secs(3600),
+            handover_linger_spread: Duration::from_secs(300),
+            check_only: false,
             shard_timeout: None,
             shard_statement_timeout: Some(Duration::from_secs(900)),
             server_version: "17.0".to_string(),
@@ -315,6 +370,7 @@ impl Default for Config {
             route_pause_wait: Duration::from_secs(30),
             shard_down_wait: Duration::ZERO,
             shard_hold: false,
+            end_lost_sessions: true,
             database_max_sessions: 0,
             database_max_in_flight: 0,
             database_in_flight_wait_ms: 30_000,
@@ -342,8 +398,14 @@ impl Config {
         let mut pairs: Vec<(String, String)> = Vec::new();
         let mut file: Option<String> = None;
         let mut i = 0;
+        let mut check_only = false;
         while i < args.len() {
             let a = &args[i];
+            if a == "--check-config" {
+                check_only = true;
+                i += 1;
+                continue;
+            }
             if a == "--help" || a == "-h" {
                 return Err(USAGE.to_string());
             }
@@ -388,6 +450,7 @@ impl Config {
             c.set(k, v).map_err(|e| format!("{k}: {e}"))?;
         }
         c.validate()?;
+        c.check_only = check_only;
         Ok(c)
     }
 
@@ -487,6 +550,13 @@ impl Config {
             "gather_max_bytes" => self.gather_max_bytes = num(v)? as usize,
             "broadcast_max_bytes" => self.broadcast_max_bytes = num(v)? as usize,
             "template_cache_per_core" => self.template_cache_per_core = num(v)?.max(16) as usize,
+            "schema_check" => {
+                self.schema_check = match v.to_ascii_lowercase().as_str() {
+                    "on" | "true" | "1" => true,
+                    "off" | "false" | "0" => false,
+                    _ => return Err(format!("schema_check is on or off, not {v:?}")),
+                }
+            }
             "template_cache_shared" => self.template_cache_shared = num(v)?.max(16) as usize,
             "auth_cache_secs" => self.auth_cache_secs = num(v)?,
             "admin" => self.admin = opt(v).map(|a| a.parse()).transpose().map_err(|_| "not host:port")?,
@@ -510,6 +580,20 @@ impl Config {
                     _ => return Err("on or off".into()),
                 }
             }
+            "consistent_fanout_mode" => {
+                self.consistent_fanout_mode = match v.to_ascii_lowercase().as_str() {
+                    "barrier" => Consistent::Barrier,
+                    "hlc" => Consistent::Hlc,
+                    _ => return Err("barrier or hlc".into()),
+                }
+            }
+            "commit_clock" => {
+                self.commit_clock = match v.to_ascii_lowercase().as_str() {
+                    "on" | "true" | "1" => true,
+                    "off" | "false" | "0" => false,
+                    _ => return Err("on or off".into()),
+                }
+            }
             "kv_listen" => self.kv_listen = opt(v).map(|a| a.parse()).transpose().map_err(|_| "not host:port")?,
             "kv_shards" => {
                 for item in v.split(',').map(str::trim).filter(|s| !s.is_empty()) {
@@ -521,6 +605,10 @@ impl Config {
             "native_role" => self.native_role = v.to_string(),
             "native_database" => self.native_database = v.to_string(),
             "drain_secs" => self.drain = Duration::from_secs(num(v)?),
+            // A month at most: what is added to a time must not overflow it.
+            "handover_linger_secs" => self.handover_linger = Duration::from_secs(num(v)?.min(30 * 86_400)),
+            "handover_linger_spread_secs" => self.handover_linger_spread = Duration::from_secs(num(v)?.min(86_400)),
+            "handover_store_wait_secs" => self.handover_store_wait = Duration::from_secs(num(v)?.max(1)),
             "shard_timeout_ms" => {
                 let ms = num(v)?;
                 self.shard_timeout = (ms > 0).then(|| Duration::from_millis(ms));
@@ -537,6 +625,13 @@ impl Config {
                     "on" | "true" | "1" => true,
                     "off" | "false" | "0" => false,
                     _ => return Err("on or off".into()),
+                }
+            }
+            "session_state_lost" => {
+                self.end_lost_sessions = match v.trim().to_ascii_lowercase().as_str() {
+                    "end" => true,
+                    "keep" => false,
+                    _ => return Err("end or keep".into()),
                 }
             }
             "database_max_sessions" => self.database_max_sessions = num(v)? as usize,
@@ -674,10 +769,18 @@ impl Config {
     /// Whether `role` may log in to `database` here, as far as the
     /// operator's own role goes (`operator_logins`).
     pub fn hides_operator(&self, database: &str, role: &str) -> bool {
-        self.user_routing == UserRoutingMode::Require
-            && !self.operator_logins
-            && (role == self.api_shard_role || self.also_operator_role.as_deref() == Some(role))
-            && database != self.api_shard_database
+        self.user_routing == UserRoutingMode::Require && !self.operator_logins && self.operators_role(role) && database != self.api_shard_database
+    }
+
+    fn operators_role(&self, role: &str) -> bool {
+        role == self.api_shard_role || self.also_operator_role.as_deref() == Some(role)
+    }
+
+    /// Whether a login of `role` to `database` is the operator's: in its own
+    /// database, and in the others where it logs in to those.
+    #[cfg(feature = "native")]
+    pub(crate) fn is_operator(&self, database: &str, role: &str) -> bool {
+        self.operators_role(role) && (self.operator_logins || database == self.api_shard_database)
     }
 
     /// Worker threads: the configured count, or one per available core.

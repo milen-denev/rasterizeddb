@@ -56,6 +56,7 @@ fn tokens(sql: &str) -> Vec<Tok<'_>> {
 
 /// [`tokens`], with each token's byte range in `sql` beside it.
 pub(crate) fn tokens_spanned(sql: &str) -> (Vec<Tok<'_>>, Vec<std::ops::Range<usize>>) {
+    crate::core::cancel::text_read(sql.len());
     let b = sql.as_bytes();
     let mut out = Vec::with_capacity(sql.len() / 4 + 4);
     let mut spans: Vec<std::ops::Range<usize>> = Vec::with_capacity(sql.len() / 4 + 4);
@@ -72,9 +73,7 @@ pub(crate) fn tokens_spanned(sql: &str) -> (Vec<Tok<'_>>, Vec<std::ops::Range<us
         match c {
             b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c => i += 1,
             b'-' if b.get(i + 1) == Some(&b'-') => {
-                while i < b.len() && b[i] != b'\n' {
-                    i += 1;
-                }
+                i = crate::core::sql_scan::line_comment_end(b, i);
             }
             b'/' if b.get(i + 1) == Some(&b'*') => {
                 let mut depth = 1;
@@ -360,7 +359,7 @@ fn from_opens(toks: &[Tok<'_>], i: usize) -> bool {
     opens == ((last - i) % 2 == 0)
 }
 
-fn reserved(t: &Tok<'_>) -> bool {
+pub(crate) fn reserved(t: &Tok<'_>) -> bool {
     RESERVED.iter().any(|kw| is_kw(t, kw))
 }
 
@@ -395,6 +394,28 @@ pub(crate) fn relation_span_at(toks: &[Tok<'_>], mut i: usize) -> Option<(String
         }
     }
     Some((word_text(name, name_quoted), start, j))
+}
+
+/// Whether `sql` is a `CREATE TABLE [IF NOT EXISTS] pg_temp.t …`: a temporary
+/// table, as PostgreSQL makes it.
+pub(crate) fn made_in_pg_temp(sql: &str) -> bool {
+    pg_temp_create(sql).is_some()
+}
+
+/// Where the `TABLE` ends in a [`made_in_pg_temp`] statement, and where its
+/// `pg_temp.` is.
+pub(crate) fn pg_temp_create(sql: &str) -> Option<(usize, std::ops::Range<usize>)> {
+    if !crate::core::sql_scan::contains_ignore_ascii_case(sql, b"pg_temp") {
+        return None;
+    }
+    let (toks, spans) = tokens_spanned(sql);
+    let kw = |i: usize, w: &str| toks.get(i).is_some_and(|t| is_kw(t, w));
+    if !(kw(0, "CREATE") && kw(1, "TABLE")) {
+        return None;
+    }
+    let at = if kw(2, "IF") && kw(3, "NOT") && kw(4, "EXISTS") { 5 } else { 2 };
+    (kw(at, "pg_temp") && toks.get(at + 1) == Some(&Tok::Punct('.')) && matches!(toks.get(at + 2), Some(Tok::Word { .. })))
+        .then(|| (spans[1].end, spans[at].start..spans[at + 2].start))
 }
 
 /// Past an optional alias (`AS a`, `a`, `a (c1, c2)`) after a relation.
@@ -1165,6 +1186,30 @@ pub fn relation_references(sql: &str) -> Vec<RelationRef> {
         .collect()
 }
 
+/// [`relation_references`] without the `ONLY` before a relation, which is told
+/// too for a table that may have the name: for who asks what is not there.
+pub(crate) fn relations_meant(sql: &str) -> Vec<RelationRef> {
+    let mut all = relation_references(sql);
+    all.retain(|r| r.name != "only" || !sql[r.span.clone()].eq_ignore_ascii_case("ONLY"));
+    all
+}
+
+/// The tables the `MERGE`s of `sql` write, which [`relation_references`] does
+/// not tell.
+pub(crate) fn merge_targets(sql: &str) -> Vec<String> {
+    if !crate::core::sql_scan::contains_ignore_ascii_case(sql, b"MERGE") {
+        return Vec::new();
+    }
+    let (toks, spans) = tokens_spanned(sql);
+    (0..toks.len())
+        .filter(|&i| is_kw(&toks[i], "MERGE") && toks.get(i + 1).is_some_and(|t| is_kw(t, "INTO")))
+        .filter_map(|i| match name_written(sql, &toks, &spans, name_begins(&toks, i + 2)) {
+            Written::Whole(name, _) => Some(name),
+            _ => relation_span_at(&toks, i + 2).map(|(name, _, _)| name),
+        })
+        .collect()
+}
+
 /// Every function a `FROM` or `JOIN` list calls as a row source (`FROM
 /// f(1) AS x`, `JOIN g(a) ON …`), where it is written: the span runs from
 /// its name to its `)`. Empty for DDL, as [`relation_references`] is.
@@ -1216,6 +1261,7 @@ pub(crate) fn find_at_depth(
     range: std::ops::Range<usize>,
     wanted: impl Fn(usize) -> bool,
 ) -> Option<usize> {
+    crate::core::cancel::text_read(range.len());
     let mut depth = 0usize;
     for i in range {
         match toks.get(i)? {
@@ -1294,6 +1340,76 @@ pub(crate) fn locked_relations(sql: &str) -> Vec<(String, String)> {
             locks_relation(&toks, &query_around(&toks, f.start), &label).then_some((f.name, label))
         })
         .collect()
+}
+
+/// Where the relations of `sql` stand whose rows a locking clause may lock
+/// (the start of each [`RelationRef::span`]): those of its own query it
+/// names, and those of a derived table in the `FROM` list of a query that
+/// locks. What a condition, a select list or a `WITH` reads is not locked.
+pub(crate) fn locked_starts(sql: &str) -> Vec<usize> {
+    const PAST_FROM: [&str; 12] =
+        ["WHERE", "GROUP", "HAVING", "WINDOW", "ORDER", "LIMIT", "OFFSET", "FETCH", "FOR", "UNION", "INTERSECT", "EXCEPT"];
+    const BEFORE_A_VALUE: [&str; 13] =
+        ["IN", "EXISTS", "ANY", "SOME", "MATERIALIZED", "ON", "WHERE", "AND", "OR", "NOT", "WHEN", "THEN", "ELSE"];
+    let (toks, spans) = tokens_spanned(sql);
+    if ddl_targets(&toks).is_some() {
+        return Vec::new();
+    }
+    let clause = |i: usize| {
+        is_kw(&toks[i], "FOR") && toks.get(i + 1).is_some_and(|n| ["UPDATE", "SHARE", "NO", "KEY"].iter().any(|kw| is_kw(n, kw)))
+    };
+    // Whether the query in the parentheses at `open` is a value, a condition's
+    // or a `WITH` item, by what stands before it: no derived table. After the
+    // `AS` of a `CREATE TABLE` its own clauses may follow it.
+    let is_no_table = |open: usize| {
+        let goes_on = || {
+            toks.get(past_parens(&toks, open)).is_some_and(|t| ["FOR", "ORDER", "LIMIT", "OFFSET", "FETCH"].iter().any(|kw| is_kw(t, kw)))
+        };
+        toks[..open].last().is_some_and(|t| match t {
+            Tok::Punct(c) => !matches!(c, ',' | ')'),
+            t if is_kw(t, "AS") => !goes_on(),
+            t => BEFORE_A_VALUE.iter().any(|kw| is_kw(t, kw)),
+        })
+    };
+    let locks = |f: &Found| {
+        let mut query = query_around(&toks, f.start);
+        if locks_relation(&toks, &query, &label_of(&toks, f.next, &f.name)) {
+            return true;
+        }
+        while let Some(mut open) = query.start.checked_sub(1) {
+            // Parentheses around its own: `((SELECT …) FOR UPDATE)` locks what
+            // the inner ones hold.
+            while open > 0 && toks[open - 1] == Tok::Punct('(') {
+                let rest = past_parens(&toks, open)..past_parens(&toks, open - 1).saturating_sub(1);
+                if find_at_depth(&toks, rest, clause).is_some() {
+                    return true;
+                }
+                open -= 1;
+            }
+            if is_no_table(open) {
+                return false;
+            }
+            query = query_around(&toks, open);
+            // (Without a list to look in, or with several, it is taken for one
+            // that is read there.)
+            let several = find_at_depth(&toks, query.clone(), |i| ["UNION", "INTERSECT", "EXCEPT"].iter().any(|kw| is_kw(&toks[i], kw)));
+            if several.is_none()
+                && let Some(from) = find_at_depth(&toks, query.clone(), |i| is_kw(&toks[i], "FROM"))
+            {
+                let end = find_at_depth(&toks, from + 1..query.end, |i| PAST_FROM.iter().any(|kw| is_kw(&toks[i], kw)));
+                // What a condition or a select list reads no clause further
+                // out locks either.
+                if !(from..end.unwrap_or(query.end)).contains(&f.start) {
+                    return false;
+                }
+            }
+            if find_at_depth(&toks, query.clone(), clause).is_some() {
+                return true;
+            }
+        }
+        false
+    };
+    scan(sql, &toks, &spans).iter().filter(|&f| f.locking && !f.function && locks(f)).filter_map(|f| spans.get(f.start).map(|s| s.start)).collect()
 }
 
 /// One item of a `WITH` clause: its name, the token that writes it, and the
@@ -1381,6 +1497,51 @@ pub(crate) fn cte_at(items: &[CteItem], name: &str, at: usize) -> Option<usize> 
         .map(|(i, _)| i)
 }
 
+/// `sql` without the locking clauses that lock nothing: those, naming no
+/// relation, of a query that reads `WITH` items alone. PostgreSQL passes over
+/// such an item, whose rows are no table's. `None` when there is none.
+pub(crate) fn without_idle_locks(sql: &str) -> Option<String> {
+    use crate::core::sql_scan::contains_ignore_ascii_case;
+    if !contains_ignore_ascii_case(sql, b"WITH") || !contains_ignore_ascii_case(sql, b"FOR") {
+        return None;
+    }
+    let (toks, spans) = tokens_spanned(sql);
+    let items = cte_items(&toks);
+    if items.is_empty() {
+        return None;
+    }
+    let is = |i: usize, words: &[&str]| toks.get(i).is_some_and(|t| words.iter().any(|w| is_kw(t, w)));
+    let found = scan(sql, &toks, &spans);
+    let mut out = sql.to_string();
+    for at in (0..toks.len()).rev().filter(|&at| is(at, &["FOR"]) && is(at + 1, &["UPDATE", "SHARE", "NO", "KEY"])) {
+        let mut end = at + 1;
+        while is(end, &["UPDATE", "SHARE", "NO", "KEY", "NOWAIT", "SKIP", "LOCKED"]) {
+            end += 1;
+        }
+        let query = query_around(&toks, at);
+        let own = |words: &[&str]| find_at_depth(&toks, query.start..at, |i| is(i, words));
+        let (Some(select), Some(from)) = (own(&["SELECT"]), own(&["FROM"])) else { continue };
+        // One whose rows are not the item's is refused, as over a table.
+        if is(select + 1, &["DISTINCT"])
+            || own(&["GROUP", "HAVING", "OVER"]).is_some()
+            || select < from && crate::core::sql_scan::contains_aggregate_call(&sql[spans[select].start..spans[from].start])
+        {
+            continue;
+        }
+        if is(end, &["OF"]) || own(&["UNION", "INTERSECT", "EXCEPT"]).is_some() || is(from - 1, &["DISTINCT"]) {
+            continue;
+        }
+        let list = from + 1..own(&["WHERE", "GROUP", "HAVING", "WINDOW", "ORDER", "LIMIT", "OFFSET", "FETCH", "FOR"]).unwrap_or(at);
+        let mut read = found.iter().filter(|f| list.contains(&f.start)).peekable();
+        let of_items = read.peek().is_some() && read.all(|f| !f.function && f.next == f.start + 1 && cte_at(&items, &f.name, f.start).is_some());
+        // (What stands in parentheses there may be a derived table.)
+        if of_items && !toks[list].contains(&Tok::Punct('(')) {
+            out.replace_range(spans[at].start..spans[end - 1].end, "");
+        }
+    }
+    (out.len() != sql.len()).then_some(out)
+}
+
 /// What keeps `sql` from being one whole piece of text, in PostgreSQL's
 /// words: a parenthesis or bracket that closes nothing or stays open, a
 /// string, quoted name or comment left open. Text put inside other text must
@@ -1422,7 +1583,7 @@ pub(crate) fn unclosed(sql: &str, spliced: bool) -> Option<String> {
                 Some(end) => i = end,
                 None => return Some(format!("unterminated quoted identifier at or near \"{}\"", near(i))),
             },
-            b'-' if b.get(i + 1) == Some(&b'-') => match memchr::memchr(b'\n', &b[i..]) {
+            b'-' if b.get(i + 1) == Some(&b'-') => match memchr::memchr2(b'\n', b'\r', &b[i..]) {
                 Some(n) => i += n,
                 None if spliced => return Some("syntax error at end of input: a comment is left open".to_string()),
                 None => i = b.len(),
@@ -1535,6 +1696,13 @@ pub fn named_words(sql: &str) -> Vec<NamedWord> {
         out.push(NamedWord { name: word_text(text, *quoted), qualifier, alias });
     }
     out
+}
+
+/// Whether the `USING` at `at` is that of `CREATE TABLE t USING heap AS …`.
+fn names_a_method(toks: &[Tok<'_>], at: usize) -> bool {
+    let Some(table) = toks[..at].iter().rposition(|t| is_kw(t, "TABLE")).filter(|&table| table > 0) else { return false };
+    ["CREATE", "TEMP", "TEMPORARY", "UNLOGGED"].iter().any(|kw| is_kw(&toks[table - 1], kw))
+        && !toks[table..at].iter().any(|t| is_kw(t, "AS"))
 }
 
 /// Whether one of `wanted` is written in `sql` where a relation stands, and
@@ -2150,12 +2318,6 @@ fn scan_noting(toks: &[Tok<'_>], notes: &mut Notes) -> Vec<Found> {
     out
 }
 
-/// Whether the `USING` at `at` is that of `CREATE TABLE t USING heap AS …`.
-fn names_a_method(toks: &[Tok<'_>], at: usize) -> bool {
-    let Some(table) = toks[..at].iter().rposition(|t| is_kw(t, "TABLE")).filter(|&table| table > 0) else { return false };
-    is_any(toks, table - 1, &["CREATE", "TEMP", "TEMPORARY", "UNLOGGED"]) && !toks[table..at].iter().any(|t| is_kw(t, "AS"))
-}
-
 /// Whether the `TABLE` at `i` begins a query (`TABLE t`), and is not the word
 /// for what a statement acts on (`CREATE TABLE`, `LOCK TABLE`).
 fn table_is_a_query(toks: &[Tok<'_>], i: usize) -> bool {
@@ -2301,6 +2463,17 @@ fn relation_list(
     }
 }
 
+/// The tables an `ALTER TABLE`, `DROP TABLE`, `CREATE INDEX` or `TRUNCATE`
+/// changes; none for any other statement.
+#[cfg(feature = "sharding")]
+pub(crate) fn changed_tables(sql: &str) -> Vec<String> {
+    if let Some(truncate) = super::truncate::parse(sql) {
+        return truncate.map(|t| t.tables).unwrap_or_default();
+    }
+    let (toks, _) = tokens_spanned(sql);
+    ddl_targets(&toks).unwrap_or_default().into_iter().map(|(name, _)| name).collect()
+}
+
 /// The ACCESS EXCLUSIVE targets of a DDL statement, or `None` if `toks` is
 /// not one of the DDL forms this reads.
 fn ddl_targets(toks: &[Tok<'_>]) -> Option<Vec<(String, TableMode)>> {
@@ -2379,19 +2552,8 @@ fn create_table_as(toks: &[Tok<'_>]) -> Option<usize> {
 /// `CREATE` or an `ALTER` of a table, an index or a domain.
 pub(crate) fn is_declaration(sql: &str) -> bool {
     let head = crate::core::sql_scan::after_leading_comments(sql).trim_start();
-    ["CREATE", "ALTER"].iter().any(|verb| crate::core::sql_scan::starts_with_keyword(head, verb)) && declares(&tokens(head))
-}
-
-/// Whether `sql` is DDL, or a `TRUNCATE`, that is no [`is_declaration`].
-pub(crate) fn is_other_ddl(sql: &str) -> bool {
-    let head = crate::core::sql_scan::after_leading_comments(sql).trim_start();
-    DDL_VERBS.iter().any(|verb| crate::core::sql_scan::starts_with_keyword(head, verb)) && !is_declaration(head)
-}
-
-const DDL_VERBS: &[&str] = &["CREATE", "ALTER", "DROP", "TRUNCATE"];
-
-fn declares(toks: &[Tok<'_>]) -> bool {
-    declared_kind(toks).is_some()
+    ["CREATE", "ALTER"].iter().any(|verb| crate::core::sql_scan::starts_with_keyword(head, verb))
+        && declared_kind(&tokens(head)).is_some()
 }
 
 /// The token that says what a declaration declares; `None` for what is none.
@@ -2408,22 +2570,41 @@ fn declared_kind(toks: &[Tok<'_>]) -> Option<usize> {
     is_any(toks, kind, HOLDS).then_some(kind)
 }
 
-/// The queries a declaration ([`is_declaration`]) holds in its expressions (a
-/// `DEFAULT`, a `CHECK`, an index's), each as it stands between its
-/// parentheses, or the one query of a `CREATE TABLE … AS`, for which the
-/// second of the answer is true. Those of any other DDL ([`is_other_ddl`])
-/// are read the same way; none for a statement that is no DDL.
+/// The queries a declaration ([`is_declaration`]) holds in its expressions,
+/// as [`ddl_queries`] reads them of any DDL.
 pub(crate) fn declared_queries(sql: &str) -> (Vec<String>, bool) {
+    ddl_queries(sql)
+}
+
+/// Whether the DDL `sql` is a table's or an index's, a `TRUNCATE` among them:
+/// what is done to a partitioned or a settling table by statements of its own.
+/// (Not a view's, a routine's or a policy's, whose queries run later.)
+pub(crate) fn is_table_ddl(sql: &str) -> bool {
+    const BEFORE: &[&str] = &["TEMP", "TEMPORARY", "GLOBAL", "LOCAL", "UNLOGGED", "UNIQUE", "ANALYTICS", "SETTLING"];
     let sql = crate::core::sql_scan::after_leading_comments(sql).trim_start();
-    if !DDL_VERBS.iter().any(|verb| crate::core::sql_scan::starts_with_keyword(sql, verb)) {
+    if crate::core::sql_scan::starts_with_keyword(sql, "TRUNCATE") {
+        return true;
+    }
+    if !["CREATE", "ALTER", "DROP"].iter().any(|verb| crate::core::sql_scan::starts_with_keyword(sql, verb)) {
+        return false;
+    }
+    let toks = tokens_spanned(sql).0;
+    (1..toks.len()).find(|&i| !is_any(&toks, i, BEFORE)).is_some_and(|i| is_any(&toks, i, &["TABLE", "INDEX"]))
+}
+
+/// The queries the DDL `sql`, or a `TRUNCATE`, holds in parentheses, each as
+/// it stands between them, or the one query of a `CREATE TABLE … AS`, for
+/// which the second of the answer is true. None for a statement that is no
+/// DDL.
+pub(crate) fn ddl_queries(sql: &str) -> (Vec<String>, bool) {
+    let sql = crate::core::sql_scan::after_leading_comments(sql).trim_start();
+    if !["CREATE", "ALTER", "DROP", "TRUNCATE"].iter().any(|verb| crate::core::sql_scan::starts_with_keyword(sql, verb)) {
         return (Vec::new(), false);
     }
     let (toks, spans) = tokens_spanned(sql);
     // (Of a table alone: what follows a domain's `AS` is its type.)
-    if toks.first().is_some_and(|t| is_kw(t, "CREATE"))
-        && declared_kind(&toks).is_some_and(|kind| is_kw(&toks[kind], "TABLE"))
-        && let Some(at) = create_table_as(&toks)
-    {
+    let of_a_table = is_any(&toks, 0, &["CREATE"]) && declared_kind(&toks).is_some_and(|kind| is_any(&toks, kind, &["TABLE"]));
+    if of_a_table && let Some(at) = create_table_as(&toks) {
         return (vec![sql[spans[at].start..].to_string()], true);
     }
     (queries_between(sql, &toks, &spans), false)
@@ -2459,7 +2640,9 @@ fn spans_between(sql: &str, toks: &[Tok<'_>], spans: &[std::ops::Range<usize>]) 
     let mut out = Vec::new();
     let mut i = 0;
     while i < toks.len() {
-        let queries = toks[i] == Tok::Punct('(') && (opens_a_query(toks.get(i + 1)) || opens_a_branch(toks, i + 1));
+        // (`values` is a column's name as well, until a row follows it.)
+        let a_column = is_any(toks, i + 1, &["VALUES"]) && toks.get(i + 2) != Some(&Tok::Punct('('));
+        let queries = toks[i] == Tok::Punct('(') && ((opens_a_query(toks.get(i + 1)) && !a_column) || opens_a_branch(toks, i + 1));
         if !queries {
             i += 1;
             continue;
@@ -2475,6 +2658,62 @@ fn spans_between(sql: &str, toks: &[Tok<'_>], spans: &[std::ops::Range<usize>]) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_locking_clause_over_with_items_alone_locks_nothing() {
+        for (sql, left) in [
+            ("with q as (select 1 as id) select * from q for update", Some("with q as (select 1 as id) select * from q ")),
+            ("with q as (select id from a for share) select * from q x order by id for update skip locked", Some("with q as (select id from a for share) select * from q x order by id ")),
+            ("with q as (select 1 as id) select * from q, a for update", None),
+            ("with q as (select 1 as id) select * from q join (select id from a) d on true for update", None),
+            ("with q as (select 1 as id) select * from s.q for update", None),
+            ("with q as (select id from q) select id from a for update", None),
+            ("with q as (select 1 as id) select count(*) from q for update", None),
+            ("with q as (select 1 as id) select distinct id from q for update", None),
+            ("with q as (select 1 as id) select id from q group by id for update", None),
+        ] {
+            assert_eq!(without_idle_locks(sql).as_deref(), left, "{sql}");
+        }
+    }
+
+    /// Each as PostgreSQL 18 asks UPDATE for it (a `WITH` item's name is told
+    /// too, which is no table's), in the order they are written.
+    #[test]
+    fn whose_rows_a_locking_clause_locks() {
+        for (sql, locked) in [
+            ("select a.id from a, b for update of a", &["a"][..]),
+            ("select a.id from a, b for update", &["a", "b"]),
+            ("select x.id from a x join b y on x.id = y.id for no key update of y", &["b"]),
+            ("select id from a where id in (select id from b) for update", &["a"]),
+            ("select id, (select max(v) from b) from a for update", &["a"]),
+            ("select * from (select id from a for update) q, b where b.id = q.id", &["a"]),
+            ("select q.id from (select id from b) q for update", &["b"]),
+            ("select q.id from (select id from a where id in (select id from b)) q for update", &["a"]),
+            ("select q.id from (select id, (select max(v) from b) from a) q for update", &["a"]),
+            ("select q.id from (select a.id from a join c on a.id in (select id from b)) q for update", &["a", "c"]),
+            ("select q.id from (select a.id from (a join (select id from b) d on true)) q for update", &["a", "b"]),
+            ("select q.id from (select id from (select id from b) d) q for update", &["b"]),
+            ("select q.id from (with d as (select id from b) select a.id from a, d) q for update", &["a", "d"]),
+            ("select id from a where id in (select id from (select id from b for update) q)", &["b"]),
+            ("insert into c (select id from a) for update", &["a"]),
+            ("(select id from a) for update", &["a"]),
+            ("with q as ((select id from a) for update) select * from q", &["a"]),
+            ("select id from b where id in ((select id from a) for update)", &["a"]),
+            ("select id from b where id in (((select id from a))) for update", &["b"]),
+            ("select * from (((select id from a)) order by id for update) q", &["a"]),
+            ("select id from ((select id from b) q cross join a) for update", &["b", "a"]),
+            ("create table c as (select id from a) for update", &["a"]),
+            ("with q as materialized (select id from b) select a.id from a, q for update", &["a", "q"]),
+            ("with q as (select id from b) select a.id from a, q for update of a", &["a"]),
+            ("insert into c select a.id from a, b for update of a", &["a"]),
+            ("select id from a where exists (select 1 from b) for update of a for share of a", &["a"]),
+            ("select id from a", &[]),
+        ] {
+            let starts = locked_starts(sql);
+            let names: Vec<String> = relation_references(sql).into_iter().filter(|r| starts.contains(&r.span.start)).map(|r| r.name).collect();
+            assert_eq!(names, locked, "{sql}");
+        }
+    }
 
     #[test]
     fn a_name_where_a_relation_stands_is_told_from_any_other() {
@@ -3095,8 +3334,35 @@ mod tests {
     }
 
     #[test]
-    fn the_queries_a_declaration_holds() {
-        let queries = |sql: &str| declared_queries(sql);
+    fn what_is_a_tables_ddl() {
+        for sql in [
+            "CREATE TABLE n (id int)",
+            "/* a */ create unlogged table\"n\" (id int)",
+            "CREATE TEMP TABLE n (id int)",
+            "CREATE SETTLING TABLE n (id int) SETTLE WHEN (id > 1)",
+            "ALTER TABLE n ADD COLUMN a int",
+            "CREATE UNIQUE INDEX i ON n (id)",
+            "DROP TABLE n",
+            "TRUNCATE n",
+        ] {
+            assert!(is_table_ddl(sql), "{sql}");
+        }
+        for sql in [
+            "CREATE POLICY p ON n USING (id IN (SELECT id FROM t))",
+            "CREATE OR REPLACE VIEW v AS SELECT * FROM (SELECT id FROM t) x",
+            "CREATE PUBLICATION p FOR TABLE n",
+            "CREATE \"table\"",
+            "ALTER VIEW v RENAME TO w",
+            "SELECT 1",
+            "CREATE",
+        ] {
+            assert!(!is_table_ddl(sql), "{sql}");
+        }
+    }
+
+    #[test]
+    fn the_queries_a_schema_change_holds() {
+        let queries = |sql: &str| ddl_queries(sql);
         let of = |list: &[&str], source: bool| (list.iter().map(|q| q.to_string()).collect::<Vec<_>>(), source);
         for sql in [
             "CREATE TABLE n (id int, a text DEFAULT (SELECT max(v) FROM t WHERE (id) = 1), b int CHECK (b IN (TABLE u)))",
@@ -3136,14 +3402,8 @@ mod tests {
         }
         assert!(is_declaration("ALTER TABLE t ALTER COLUMN a SET DEFAULT f()"));
         assert!(!is_declaration("CREATE TRIGGER table_t BEFORE INSERT ON t EXECUTE FUNCTION f()"));
-        for (sql, other) in [
-            ("CREATE VAULT s (id int)", true),
-            ("/* a */ DROP TABLE n", true),
-            ("TRUNCATE n", true),
-            ("CREATE TABLE n (id int)", false),
-            ("SELECT 1", false),
-        ] {
-            assert_eq!(is_other_ddl(sql), other, "{sql}");
+        for sql in ["CREATE VAULT s (id int)", "/* a */ DROP TABLE n", "TRUNCATE n", "SELECT 1"] {
+            assert!(!is_declaration(sql), "{sql}");
         }
     }
 
@@ -3156,6 +3416,8 @@ mod tests {
         assert_eq!(set("CREATE TABLE n AS SELECT * FROM t"), s(&[("t", AS)]));
         assert_eq!(set("CREATE TABLE n (a, b) AS SELECT a, b FROM t JOIN u ON t.id = u.id"), s(&[("t", AS), ("u", AS)]));
         assert_eq!(set("CREATE TEMP TABLE n AS (SELECT * FROM t WHERE x > 1)"), s(&[("t", AS)]));
+        assert_eq!(set("CREATE TABLE n USING heap AS SELECT a, b FROM t"), s(&[("t", AS)]));
+        assert_eq!(set("CREATE TABLE n (z) USING u WITH (c = 1) AS SELECT a, b FROM t"), s(&[("t", AS)]));
     }
 }
 

@@ -48,8 +48,12 @@ pub(crate) async fn role_statement(
     if policy_hooks::speaks_for_the_operator(ctx, standing) || its_own(statement, ctx.role, standing) {
         return None;
     }
-    let target = target_of(statement)?;
-    is_superuser(database, target, tx).await.then(|| denied("changing a superuser role"))
+    for target in targets_of(statement) {
+        if is_superuser(database, target, tx).await {
+            return Some(denied("changing a superuser role"));
+        }
+    }
+    None
 }
 
 /// Refuses a statement that would make a superuser, or a role of the name
@@ -66,15 +70,17 @@ fn made_superuser(statement: &RoleStatement, names_operator: impl Fn(&str) -> bo
     }
 }
 
-/// The role a statement changes that is there already.
-fn target_of(statement: &RoleStatement) -> Option<&str> {
+/// The roles a statement changes that are there already.
+fn targets_of(statement: &RoleStatement) -> Vec<&str> {
     match statement {
-        RoleStatement::Create { .. } => None,
+        // (What a database's sessions start with is no role's: the operator's
+        // own do not take it, `auth::role_settings`.)
+        RoleStatement::Create { .. } | RoleStatement::DatabaseConfig { .. } => Vec::new(),
         RoleStatement::AlterPassword { name, .. }
         | RoleStatement::Alter { name, .. }
         | RoleStatement::Rename { name, .. }
-        | RoleStatement::SetConfig { name, .. }
-        | RoleStatement::Drop { name, .. } => Some(name),
+        | RoleStatement::SetConfig { name, .. } => vec![name],
+        RoleStatement::Drop { names, .. } => names.iter().map(String::as_str).collect(),
     }
 }
 

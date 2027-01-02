@@ -68,7 +68,7 @@ pub const KEYS: &[Key] = &[
     },
     Key {
         name: "mode",
-        help: "async | sync | quorum:N | all",
+        help: "async | sync | majority | quorum:N | all",
     },
     Key {
         name: "conflict",
@@ -1504,9 +1504,6 @@ fn structured_row(cells: &[SCell]) -> crate::core::row::row::Row {
     Row {
         position: 0,
         columns,
-        #[cfg(feature = "enable_long_row")]
-        length: length as u64,
-        #[cfg(not(feature = "enable_long_row"))]
         length: length as u32,
     }
 }

@@ -518,6 +518,83 @@ async fn a_table_created_behind_a_comment_is_its_creators() {
     .await;
 }
 
+/// A login is to the database it was made to, not to its name: one that has
+/// run nothing, or was not finished, when the database is dropped does not
+/// come into the one made under that name since. A branch that is reset is
+/// the same customer's: a login to it goes on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_login_does_not_follow_a_name_to_another_database() {
+    bounded(async {
+        let server = Harness::start().await;
+        let admin = server.password("rasterized", PASSWORD, None).await.unwrap();
+        let bob = "CREATE ROLE bob LOGIN PASSWORD 'bobs-password'";
+        let make = async || {
+            let inside = server.password("rasterized", PASSWORD, Some("kopa")).await.unwrap();
+            inside.simple_query(&format!("{bob}; CREATE TABLE v (id INT PRIMARY KEY); GRANT SELECT ON v TO bob")).await.unwrap();
+        };
+        make().await;
+
+        admin.simple_query("CREATE BRANCH dev FROM kopa").await.unwrap();
+        let idle = server.password("bob", "bobs-password", Some("dev")).await.unwrap();
+        admin.simple_query("RESET BRANCH dev").await.unwrap();
+        assert_eq!(count(&idle, "v").await.expect("the same roles"), 0);
+        drop(idle);
+        admin.simple_query("DROP DATABASE dev WITH (FORCE)").await.unwrap();
+
+        // Bare connections: `Client` would log in again, with a password
+        // that is also the new database's.
+        let bob = async |login: PasswordAuthenticator| {
+            let mut client = rastcp::client::TcpClientBuilder::new(&server.tcp)
+                .timeout(Duration::from_secs(30))
+                .authenticator(StdArc::new(login.in_database("kopa")))
+                .build()
+                .await
+                .unwrap();
+            client.connect().await.map(|_| client)
+        };
+        let read = || b"\x01SIMPLE;SELECT count(*) FROM v".to_vec();
+        let mut idle = bob(PasswordAuthenticator::new("bob", "bobs-password")).await.unwrap();
+        let held = StdArc::new((tokio::sync::Notify::new(), tokio::sync::Notify::new()));
+        let late = bob(PasswordAuthenticator::new("bob", "bobs-password").held(held.clone()));
+        let change = async {
+            held.0.notified().await;
+            admin.simple_query("DROP DATABASE kopa WITH (FORCE)").await.unwrap();
+            admin.simple_query("CREATE DATABASE kopa").await.unwrap();
+            make().await;
+            held.1.notify_one();
+        };
+        let (late, ()) = tokio::join!(late, change);
+        assert!(late.is_err(), "it was checked against a database that is gone");
+        let answer = simple_text(&idle.send(read()).await.unwrap());
+        assert!(answer.contains("57P01"), "{answer}");
+        let mut new = bob(PasswordAuthenticator::new("bob", "bobs-password")).await.unwrap();
+        let answer = simple_text(&new.send(read()).await.unwrap());
+        assert!(!answer.contains("57P01") && answer.contains("SELECT 1"), "{answer}");
+    })
+    .await;
+}
+
+/// A session that was ended gives its places back though its client stays.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_ended_session_gives_back_its_place_under_the_limit() {
+    bounded(async {
+        let server = Harness::start().await;
+        let admin = server.password("rasterized", PASSWORD, None).await.unwrap();
+        admin.simple_query("CREATE ROLE one LOGIN PASSWORD 'ones-password' CONNECTION LIMIT 1").await.unwrap();
+        let held = server.password("one", "ones-password", None).await.unwrap();
+        let pid: i32 = held.fetch_scalar("SELECT pg_backend_pid()", &[]).await.unwrap();
+        let next = server.password("one", "ones-password", None).await.unwrap();
+        let e = next.fetch_scalar::<i32>("SELECT 1", &[]).await.expect_err("one at a time").to_string();
+        assert!(e.contains("too many connections"), "{e}");
+        admin.simple_query(&format!("SELECT pg_terminate_backend({pid})")).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let next = server.password("one", "ones-password", None).await.unwrap();
+        assert_eq!(next.fetch_scalar::<i32>("SELECT 1", &[]).await.expect("the place is free"), 1);
+        drop(held);
+    })
+    .await;
+}
+
 /// A login holds for the database whose roles it was checked against. One
 /// that has run nothing yet looks its database up at its first statement: by
 /// then it may be dropped and the name another's.
@@ -526,13 +603,18 @@ async fn a_login_does_not_reach_a_later_database_of_the_same_name() {
     bounded(async {
         let server = Harness::start().await;
         let admin = server.trust_as("rasterized", None).await.unwrap();
-        let unused = server.password("rasterized", PASSWORD, Some("kopa")).await.expect("kopa before the drop");
+        // (A role of its own: the operator's is the same in every database.)
+        let amy = "CREATE ROLE amy LOGIN PASSWORD 'amys-password'";
+        let inside = server.password("rasterized", PASSWORD, Some("kopa")).await.unwrap();
+        inside.simple_query(amy).await.unwrap();
+        drop(inside);
+        let unused = server.password("amy", "amys-password", Some("kopa")).await.expect("kopa before the drop");
         let elsewhere = server.password("rasterized", PASSWORD, Some("other")).await.expect("other");
 
-        admin.execute("DROP DATABASE kopa", &[]).await.expect("dropped");
+        admin.execute("DROP DATABASE kopa WITH (FORCE)", &[]).await.expect("dropped");
         admin.execute("CREATE DATABASE kopa", &[]).await.expect("made again");
         let next = server.password("rasterized", PASSWORD, Some("kopa")).await.expect("the new kopa");
-        next.execute("CREATE TABLE theirs (id INT)", &[]).await.unwrap();
+        next.simple_query(&format!("{amy}; CREATE TABLE theirs (id INT); GRANT SELECT ON theirs TO amy")).await.unwrap();
 
         // (`simple_query` is one request. `count` asks first whether the
         // server knows EXEC, and goes on over a connection of a new login.)

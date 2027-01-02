@@ -37,7 +37,7 @@ async fn seed(client: &tokio_postgres::Client) {
 /// Every outer row is compared against every inner value: a statement that
 /// runs for a long time while scanning, which is where cancellation is
 /// checked.
-const SLOW: &str = "SELECT COUNT(*) FROM cr WHERE n NOT IN (SELECT n FROM cr)";
+const SLOW: &str = "SELECT COUNT(*) FROM cr a WHERE NOT EXISTS (SELECT 1 FROM cr b WHERE b.n * a.n < -1 - a.id)";
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_cancel_request_stops_the_running_statement() {
@@ -74,8 +74,11 @@ async fn a_cancel_request_stops_the_running_statement() {
         db.message()
     );
 
+    // The client does not wait until the server has read its last request, and
+    // one read after the next statement began is that statement's.
+    tokio::time::sleep(Duration::from_millis(500)).await;
     // The session survives, and the next statement is not cancelled by any
-    // request still in flight from above.
+    // request from above.
     let n: i64 = client
         .query_one("SELECT COUNT(*) FROM cr", &[])
         .await

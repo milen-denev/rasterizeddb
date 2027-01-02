@@ -191,27 +191,15 @@ async fn a_subquery_correlated_on_a_mixed_case_column() {
     );
 }
 
-/// Two outer columns that differ only in case are two columns; the LATERAL
-/// pass tells outer columns apart without regard to case, so it refuses the
-/// pair rather than answer with one's value for the other.
+/// Two columns that differ only in case would be read as one here: a table
+/// of them is refused when it is made, not answered with one's value for the
+/// other.
 #[tokio::test(flavor = "multi_thread")]
-async fn outer_columns_differing_only_in_case_are_refused_not_confused() {
+async fn columns_differing_only_in_case_are_refused_not_confused() {
     let server = TestServer::start().await.expect("server");
     let pool = server.connect_sqlx().await.expect("connect");
-    exec(&pool, r#"CREATE TABLE cs (id int PRIMARY KEY, val int, "Val" int)"#).await;
-    exec(&pool, "CREATE TABLE cp (id int PRIMARY KEY, a int, b int)").await;
-    exec(&pool, "INSERT INTO cs VALUES (1, 10, 20)").await;
-    exec(&pool, "INSERT INTO cp VALUES (1, 10, 20), (2, 20, 10)").await;
-    let answer: Result<Vec<(i32, i64)>, _> = sqlx::query_as(
-        r#"SELECT o.id, (SELECT COUNT(*) FROM cp p WHERE p.a = o.val AND p.b = o."Val") FROM cs o"#,
-    )
-    .fetch_all(&pool)
-    .await;
-    match answer {
-        // The right answer, should the pair ever be supported.
-        Ok(rows) => assert_eq!(rows, vec![(1, 1)]),
-        Err(e) => assert!(e.to_string().contains("differ only"), "{e}"),
-    }
+    let e = sqlx::query(r#"CREATE TABLE cs (id int PRIMARY KEY, val int, "Val" int)"#).execute(&pool).await.expect_err("refused");
+    assert!(e.to_string().contains("differ only in case"), "{e}");
 }
 
 /// A join over schema-qualified tables, as EF Core writes every table of a

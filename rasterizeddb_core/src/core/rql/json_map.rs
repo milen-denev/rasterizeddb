@@ -40,6 +40,51 @@ use serde_json::Value;
 use crate::core::db_type::DbType;
 use crate::core::value_codec;
 
+tokio::task_local! {
+    /// Whether the statement being run stores its JSON columns whole.
+    static WHOLE: bool;
+    /// Whether the node that made the schema change being run again takes
+    /// documents apart.
+    static APART: bool;
+}
+
+/// What [`crate::json_shadow_tables`] says, or said where the schema change
+/// was made that a member of a Raft group runs again: members that store one
+/// column in two ways could not take each other's rows.
+pub fn takes_apart() -> bool {
+    APART.try_with(|apart| *apart).unwrap_or_else(|_| crate::json_shadow_tables())
+}
+
+/// Runs `fut`, a schema change of a node that takes documents apart or not.
+#[cfg(feature = "sharding_raft")]
+pub(crate) fn as_taken_apart<F: std::future::Future>(apart: bool, fut: F) -> impl std::future::Future<Output = F::Output> {
+    APART.scope(apart, fut)
+}
+
+/// Whether a column declared `JSON` or `JSONB` now is taken apart into a
+/// table of its own: when [`takes_apart`] says so, and the
+/// table is not one whose rows are, or will be, in row groups. A document
+/// apart from its row is not carried there.
+pub fn shreds_new_columns() -> bool {
+    takes_apart() && !stored_whole()
+}
+
+/// Whether this runs under [`storing_whole`] or [`stored_whole_in`].
+pub fn stored_whole() -> bool {
+    WHOLE.try_with(|whole| *whole).unwrap_or(false)
+}
+
+/// Runs `fut`, whose statements store a JSON column they declare whole when
+/// `whole`, whatever the setting is.
+pub fn storing_whole<F: std::future::Future>(whole: bool, fut: F) -> impl std::future::Future<Output = F::Output> {
+    WHOLE.scope(whole, fut)
+}
+
+/// [`storing_whole`] for what does not wait.
+pub fn stored_whole_in<R>(whole: bool, f: impl FnOnce() -> R) -> R {
+    WHOLE.sync_scope(whole, f)
+}
+
 /// Prefix marking a table as the engine's rather than the user's.
 pub const SHADOW_TABLE_PREFIX: &str = "__json_";
 
@@ -201,8 +246,7 @@ pub fn infer(value: &Value) -> Inferred {
 /// Whether a string is a timestamp rather than merely text.
 ///
 /// Requires the shape of a date — digits separated by `-` — so that a bare
-/// number, which `parse_timestamp_us` accepts as an epoch, is not mistaken for
-/// one.
+/// number, which PostgreSQL reads as `YYYYMMDD`, is not mistaken for one.
 fn looks_like_timestamp(text: &str) -> bool {
     let trimmed = text.trim();
     if trimmed.len() < 8 {
@@ -217,7 +261,7 @@ fn looks_like_timestamp(text: &str) -> bool {
     {
         return false;
     }
-    value_codec::parse_timestamp_us(trimmed).is_some()
+    value_codec::parse_iso_timestamp(trimmed, true).is_some()
 }
 
 /// Whether a string is an address rather than text that happens to parse.
@@ -245,7 +289,7 @@ fn array_literal(items: &[Value]) -> String {
         };
         let needs_quotes = text.is_empty()
             || text.eq_ignore_ascii_case("NULL")
-            || text.contains([',', '{', '}', '"', '\\', ' ']);
+            || text.contains([',', '{', '}', '"', '\\', ' ', '\t', '\n', '\r', '\x0b', '\x0c']);
         if needs_quotes {
             parts.push(format!(
                 "\"{}\"",
@@ -369,26 +413,31 @@ fn sidecar_name<S: crate::core::storage_providers::traits::StorageIO>(
     format!("{}_{}", schema_io.get_name().replace(".db", ""), "JSON.db")
 }
 
+/// Whether this process has met a JSON column kept as a `UUID`.
+static REFERENCES_SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether a `uuid` may be the reference a JSON column stores: a field does
+/// not say which of the two it is, and `doc = '{"a":1}'` is no bad uuid.
+pub fn references_seen() -> bool {
+    REFERENCES_SEEN.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Reads a table's JSON column registrations.
 pub async fn load<S: crate::core::storage_providers::traits::StorageIO>(
     schema_io: rclite::Arc<S>,
-) -> Vec<JsonColumn> {
-    let io = schema_io.create_new(sidecar_name(&schema_io)).await;
+) -> std::io::Result<Vec<JsonColumn>> {
+    let io = crate::core::torn_tail::open_sidecar(&*schema_io, sidecar_name(&schema_io)).await?;
     let len = io.get_len().await;
 
     let mut out: Vec<JsonColumn> = Vec::new();
     if len < JSON_COLUMN_SIZE {
-        return out;
+        return Ok(out);
     }
 
     let mut buffer = vec![0u8; JSON_COLUMN_SIZE as usize];
     for i in 0..(len / JSON_COLUMN_SIZE) {
         let mut position = i * JSON_COLUMN_SIZE;
-        if io
-            .read_data_into_buffer(&mut position, &mut buffer)
-            .await
-            .is_err()
-        {
+        if !crate::core::torn_tail::read_record(&io, &mut position, &mut buffer).await? {
             break;
         }
         // A record of zeros is an append a power cut kept the length of and
@@ -398,6 +447,7 @@ pub async fn load<S: crate::core::storage_providers::traits::StorageIO>(
         }
         match JsonColumn::from_vec(&buffer) {
             Ok(entry) => {
+                REFERENCES_SEEN.store(true, std::sync::atomic::Ordering::Relaxed);
                 out.retain(|e| !e.column.eq_ignore_ascii_case(&entry.column));
                 if !entry.is_deleted {
                     out.push(entry);
@@ -407,7 +457,7 @@ pub async fn load<S: crate::core::storage_providers::traits::StorageIO>(
         }
     }
 
-    out
+    Ok(out)
 }
 
 /// Records a JSON column.
@@ -428,6 +478,7 @@ pub fn stage<S: crate::core::storage_providers::traits::StorageIO>(
     writes: &mut crate::core::torn_tail::SidecarWrites,
     entry: &JsonColumn,
 ) -> std::io::Result<()> {
+    REFERENCES_SEEN.store(true, std::sync::atomic::Ordering::Relaxed);
     writes.add(crate::core::torn_tail::sidecar_name(schema_io, "JSON.db"), &entry.into_vec());
     Ok(())
 }
@@ -484,10 +535,10 @@ mod tests {
         }
     }
 
-    /// `parse_timestamp_us` accepts a bare integer as an epoch, so a numeric
-    /// string would otherwise become a timestamp.
+    /// `'20240101'` is a date where one is asked for; in a document it is text.
     #[test]
     fn a_numeric_string_is_text_not_a_date() {
+        assert_eq!(scalar(json!("20240101")).0, DbType::STRING);
         assert_eq!(scalar(json!("12345")).0, DbType::STRING);
         assert_eq!(scalar(json!("2026")).0, DbType::STRING);
         assert_eq!(scalar(json!("not a date")).0, DbType::STRING);

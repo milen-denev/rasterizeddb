@@ -311,7 +311,7 @@ async fn scalar_subquery_keeps_its_cardinality_error() {
     let (_s, pool) = server().await;
     seed(&pool).await;
     let err = ids(&pool, "SELECT id FROM o WHERE b = (SELECT a FROM t WHERE flag = 1)").await;
-    assert!(err.as_ref().is_err_and(|e| e.contains("at most one")), "{err:?}");
+    assert!(err.as_ref().is_err_and(|e| e.contains("more than one row returned by a subquery")), "{err:?}");
     assert_eq!(
         ids(&pool, "SELECT id FROM o WHERE b = (SELECT a FROM t WHERE id = 4)").await,
         Ok(vec![3]),

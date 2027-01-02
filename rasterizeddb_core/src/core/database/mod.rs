@@ -1,10 +1,21 @@
 pub mod catalog;
+pub(crate) mod copy_check;
 pub mod identity;
 pub mod generation;
 pub mod incompat;
 pub mod index_checkpoint;
+pub mod opening;
+#[cfg(test)]
+mod opening_tests;
 #[cfg(feature = "sharding_2pc")]
 mod prepared;
+#[cfg(feature = "sharding_2pc")]
+mod prepared_held;
+#[cfg(feature = "sharding_2pc")]
+mod prepared_older;
+pub mod ledger_moment;
+#[cfg(feature = "sharding_2pc")]
+pub(crate) use prepared::{prepared_gate, prepared_held_for_a_mark, prepared_in, prepared_line};
 #[cfg(test)]
 mod catalogue_present_tests;
 #[cfg(all(test, feature = "storage_pools"))]
@@ -74,6 +85,7 @@ mod path_index_pruning_tests;
 pub mod relation;
 pub mod slots;
 pub mod table_for;
+mod kept_names;
 mod unopened;
 #[cfg(test)]
 mod unopened_tests;
@@ -432,6 +444,11 @@ pub struct TransactionFamily {
         StdArc<crate::replication::Replication>,
         StdArc<TransactionManager>,
     )>,
+    /// Its place in the change stream, given to the replication slots only
+    /// once the commit is durable: with the record above, by publishing or
+    /// by the drop. One that was aborted instead is not given.
+    #[cfg(feature = "logical_replication")]
+    streamed: Option<(crate::core::mvcc::TxId, crate::core::cdc::Prepared, StdArc<TransactionManager>)>,
     /// A Raft group has it as an entry, and its outcome is in the log here
     /// ([`Database::log_committed`]).
     logged: bool,
@@ -450,14 +467,40 @@ type OwnEntry = crate::core::shard::raft_apply::OwnCommit;
 type OwnEntry = ();
 
 impl TransactionFamily {
+    #[cfg(feature = "logical_replication")]
+    fn release_streamed(&mut self) {
+        if let Some((root, streamed, transactions)) = self.streamed.take()
+            && transactions.outcome(root) == crate::core::mvcc::TxOutcome::Committed
+        {
+            streamed.release();
+        }
+    }
+
+    /// Committed, and nobody can say whether it is on disk: no slot is told
+    /// of it, nor of what comes after it, before the next start.
+    #[cfg(feature = "logical_replication")]
+    pub(crate) fn hold_streamed(&mut self) {
+        if let Some((_, streamed, _)) = self.streamed.take() {
+            streamed.hold();
+        }
+    }
+
     /// Every id, whether or not its writes survived.
     pub fn ids(&self) -> Vec<crate::core::mvcc::TxId> {
         self.members.iter().map(|(id, _)| *id).collect()
+    }
+
+    /// Whether its outcome is in the log already, as a Raft group's entry.
+    #[cfg(test)]
+    pub(crate) fn logged(&self) -> bool {
+        self.logged
     }
 }
 
 impl Drop for TransactionFamily {
     fn drop(&mut self) {
+        #[cfg(feature = "logical_replication")]
+        self.release_streamed();
         let Some((root, replication, transactions)) = self.record.take() else {
             return;
         };
@@ -530,7 +573,9 @@ pub(crate) const RENAMED_SUFFIXES: &[&str] = &[
     "_schema_COLMAN.db",
     // Derived: the filter rebuilds from the pointers and the sequence from
     // `load_id_sequence`, so a failure to copy either is recoverable. They are
-    // copied anyway because copying is cheaper than rebuilding.
+    // copied anyway because copying is cheaper than rebuilding, and because
+    // `_seq.db` also holds how far the table's `SERIAL` counters got
+    // (`row::table::serials`), which the rows left do not say.
     "_flt.db",
     "_seq.db",
     // Row checksums (`core::row_checksums`). Not derivable: a copy without
@@ -1637,6 +1682,10 @@ fn pool_has_placement(_pool: &StoragePool, _table_name: &str) -> bool {
     false
 }
 
+/// How many databases this process has begun to open: what `/readyz` tells
+/// of a start (`ops_http`).
+pub(crate) static OPENS_BEGUN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 pub struct Database {
     /// The names of the views this database may hold (`rql::views`).
     pub(crate) views: crate::core::rql::views::ViewRegistry,
@@ -1646,6 +1695,8 @@ pub struct Database {
     pub(crate) types: crate::core::rql::user_types::TypeRegistry,
     /// The domains' names (`rql::domains`).
     pub(crate) domains: crate::core::rql::user_types::TypeRegistry,
+    /// The names of the collations clients made (`rql::collations`).
+    pub(crate) collations: crate::core::rql::user_types::TypeRegistry,
     /// The names of the routines this database may hold (`rql::functions`).
     pub(crate) functions: crate::core::rql::functions::FunctionRegistry,
     /// The tables that may have triggers (`rql::triggers`).
@@ -1657,6 +1708,9 @@ pub struct Database {
     /// Which engine catalogue tables are registered, one bit each
     /// (`slots::ENGINE_CATALOGUE_TABLES`); see `Database::has_table`.
     catalogue_present: std::sync::atomic::AtomicU32,
+    /// Whether a name with an ASCII capital was ever registered; see
+    /// `Database::folded_key`.
+    cased_names: std::sync::atomic::AtomicBool,
     /// Serialises the recomputation of `catalogue_present`.
     catalogue_noting: parking_lot::Mutex<()>,
     /// Hash-partitioned tables by logical name. Each one's schema-only shell
@@ -1673,6 +1727,9 @@ pub struct Database {
     /// Names a CREATE or a partitioned DROP is working on (see
     /// [`Database::claim_name`]).
     name_claims: DashMap<String, (), ahash::RandomState>,
+    /// The names with punctuation an earlier release stored as written
+    /// (`kept_names`).
+    kept_names: tokio::sync::OnceCell<std::collections::HashSet<String>>,
     /// Serialises partitioned CREATE and DROP, so the per-database cap on
     /// declared partitions counts what is really there.
     partition_ddl: tokio::sync::Mutex<()>,
@@ -1772,6 +1829,9 @@ pub struct Database {
     /// (`block_ddl`): copies of the tables it changed and the tables it
     /// created, undone if it aborts.
     block_ddl: DashMap<crate::core::mvcc::TxId, Vec<block_ddl::Step>, ahash::RandomState>,
+    /// The tables that open blocks found there for a `CREATE … IF NOT EXISTS`,
+    /// by the block's root transaction (`undo_a_late_create`).
+    found_there: parking_lot::Mutex<Vec<(crate::core::mvcc::TxId, String)>>,
 
     /// Held by a rename, plain or partitioned (`rename_partitioned`), from
     /// its check of `held_names` to its last word on the intent: there is one `__rename.intent` (and one
@@ -1801,6 +1861,11 @@ pub struct Database {
     /// port). Built lazily: a database that never uses it allocates nothing.
     #[cfg(feature = "kv_cache")]
     pub kv_cache: crate::core::kv_cache::KvCacheHandle,
+
+    /// This database's entry in the list a clean stop writes `.warm` files
+    /// for, which goes with it (`core::warm_file`). `None` in memory.
+    #[cfg(any(feature = "kv_cache", feature = "query_stats"))]
+    _warm: Option<StdArc<crate::core::warm_file::Opened>>,
 
     /// The message broker (`BROKER …` statements and the broker ports).
     /// Opened lazily: a database that never uses it opens nothing.
@@ -1846,8 +1911,12 @@ impl Database {
     /// anything is opened, and a root log installed here is uninstalled again,
     /// so a refused open leaves nothing behind but the log it would not replay.
     pub async fn try_new_named(location: &str, in_memory: bool, name: &str) -> Result<Self, String> {
+        OPENS_BEGUN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut installed_root_log = false;
         if !in_memory {
+            crate::core::ledger_hooks::forget_store(location);
+            use crate::core::storage_providers::handles;
+            handles::require(handles::FOR_A_DATABASE).map_err(|e| e.to_string())?;
             let dir_exists = tokio::fs::metadata(location).await.is_ok();
 
             if !dir_exists {
@@ -1859,6 +1928,12 @@ impl Database {
             // since writing to it would leave files that format describes
             // wrong for the build that wrote them (V14).
             if let Err(e) = incompat::check(std::path::Path::new(location)) {
+                return Err(format!("refusing to open the database at {location}: {e}"));
+            }
+            // A backup copy that is not whole, or has no record of which
+            // transactions committed, is refused here for the same reason: its
+            // rows would read as never committed, and a vacuum deletes those.
+            if let Err(e) = copy_check::refuse(std::path::Path::new(location)) {
                 return Err(format!("refusing to open the database at {location}: {e}"));
             }
             // Rows here may point at NUMERICs in their tails: every read from
@@ -1881,6 +1956,11 @@ impl Database {
             // its records describe, and the replay that runs once the cause is
             // cleared would put the older records back over them, silently. So
             // the open is refused, as the other fatal startup paths are.
+            //
+            // One at a time per directory: it may be a storage location of
+            // another database too (`opening.rs`).
+            let location_lock = opening::location_lock(location);
+            let _alone = location_lock.lock();
             match crate::core::wal::open_and_recover(location) {
                 Ok((w, stats)) => {
                     if stats.applied > 0 || stats.rolled_back > 0 {
@@ -1912,6 +1992,13 @@ impl Database {
                     ));
                 }
             }
+            // Again: the rows may have been in the log alone.
+            if let Err(e) = copy_check::refuse_without_outcomes(std::path::Path::new(location)) {
+                if installed_root_log {
+                    let _ = crate::core::wal::remove_for(location);
+                }
+                return Err(format!("refusing to open the database at {location}: {e}"));
+            }
         }
 
         // Before any file is opened: the pool decides which directories exist
@@ -1931,6 +2018,13 @@ impl Database {
         let kv_stores = open_kv_stores(location, in_memory);
         let seeds: SeedCache = DashMap::default();
         let backups = pool_mirrors(&storage);
+        #[cfg(feature = "storage_pools")]
+        if !in_memory && let Err(e) = crate::core::storage::mirror::begin(location, &backups) {
+            if installed_root_log {
+                let _ = crate::core::wal::remove_for(location);
+            }
+            return Err(format!("refusing to open the database at {location}: {e}"));
+        }
 
         // The catalogue, the row store and the schema are mirrored along with
         // everything else. A backup directory that held every table but not the
@@ -1981,7 +2075,7 @@ impl Database {
                 if installed_root_log {
                     let _ = crate::core::wal::remove_for(location);
                 }
-                return Err(format!("refusing to open the database at {location}: its catalogue's schema could not be written: {e}"));
+                return Err(format!("refusing to open the database at {location}: its catalogue's schema could not be read or written: {e}"));
             }
         };
 
@@ -2070,13 +2164,35 @@ impl Database {
         {
             error!("The transaction status log is not covered by the WAL: {}", e);
         }
-        // The savepoints of a transaction prepared before this start belong to
-        // it, before anything reads a row.
+        // Before the first id is handed out, and before a vacuum starts below.
+        if !backups.is_empty() {
+            status.copy_to(&backups);
+        }
+        // What 1.2.10 kept of its prepared transactions, before the savepoints
+        // it names are taken for a crash's.
         #[cfg(feature = "sharding_2pc")]
-        let prepared = if in_memory { Vec::new() } else { prepared::families_at_open(std::path::Path::new(location)) };
-        #[cfg(not(feature = "sharding_2pc"))]
-        let prepared: Vec<(crate::core::mvcc::TxId, Vec<crate::core::mvcc::TxId>)> = Vec::new();
-        let transactions = StdArc::new(TransactionManager::with_prepared(status, &prepared));
+        let (status, brought_over) = {
+            let mut status = status;
+            let on_disk = !in_memory && status.path().is_some();
+            let brought_over = match on_disk.then(|| prepared_older::take_over(std::path::Path::new(location), &mut status)) {
+                None => true,
+                Some(Ok(brought_over)) => brought_over,
+                Some(Err(e)) => {
+                    if installed_root_log {
+                        let _ = crate::core::wal::remove_for(location);
+                    }
+                    return Err(format!("refusing to open the database at {location}: {e}"));
+                }
+            };
+            (status, brought_over)
+        };
+        let transactions = StdArc::new(TransactionManager::new(status));
+        // Prepared transactions whole again, with their savepoints, before
+        // anything asks how an id ended.
+        #[cfg(feature = "sharding_2pc")]
+        if !in_memory && brought_over {
+            prepared::settle_at_open(location, &transactions);
+        }
         // A block's DDL a crash interrupted (`block_ddl`): before any table
         // opens, the copies of a block that did not commit put back, and the
         // tables it created named, to drop once the database is open.
@@ -2099,6 +2215,11 @@ impl Database {
             )
             .await
         };
+
+        #[cfg(feature = "storage_pools")]
+        if !in_memory {
+            storage.note_catalogue(&tables_names.iter().map(|(name, _)| name.as_str()).collect());
+        }
 
         // After WAL recovery, the catalogue read and the block DDL above
         // (which may move a partitioned table's catalogue row back to the uid
@@ -2141,6 +2262,9 @@ impl Database {
         // `memory:` tables found with no definition, each handled once (an
         // older build could leave several rows for one).
         let mut memory_ghosts: Vec<String> = Vec::new();
+        // Left closed with files in a directory: no copy of them was looked at.
+        #[cfg(feature = "storage_pools")]
+        let mut unopened: Vec<String> = Vec::new();
         // Every table left closed below, whatever for: what its files hold is
         // not known, and must not be forgotten past.
         let mut not_open = unopened::Unopened::default();
@@ -2200,6 +2324,10 @@ impl Database {
             // the same shape as an empty table and reads as data loss.
             if !backend_is_openable(&storage, &kv_stores, &table_name) {
                 not_open.hold(&table_name, &transactions, &partition_maintenance);
+                #[cfg(feature = "storage_pools")]
+                if storage.is_waiting(&table_name) {
+                    unopened.push(table_name);
+                }
                 continue;
             }
             // A table placed on a second disk is opened from a seed rooted
@@ -2248,12 +2376,23 @@ impl Database {
             // query then says the table does not exist, where opening it would
             // answer `SELECT *` with rows carrying no fields.
             if table.schema_unreadable {
+                let why = table.schema_unread_why.take().unwrap_or_default();
+                // The next start opens it: a server that goes on without the
+                // table says it does not exist.
+                if crate::core::storage_providers::handles::says_none_left(&why) {
+                    if installed_root_log {
+                        let _ = crate::core::wal::remove_for(location);
+                    }
+                    return Err(format!("refusing to open the database at {location}: table \"{table_name}\" could not be opened: {why}"));
+                }
                 error!(
-                    "table '{}' is left unopened: its schema could not be read",
-                    table_name
+                    "table '{}' is left unopened: its schema could not be read: {}",
+                    table_name, why
                 );
                 if unopened::may_hold_rows(location, files_in.as_deref(), &table_name) {
                     not_open.hold(&table_name, &transactions, &partition_maintenance);
+                } else {
+                    not_open.without_rows(&table_name);
                 }
                 continue;
             }
@@ -2267,7 +2406,7 @@ impl Database {
                 continue;
             }
             if table.schema.special.is_special() && !in_memory {
-                crate::core::ledger_hooks::database_opened(location);
+                crate::core::ledger_hooks::database_opened(location, &table.schema);
                 // Past every id the chain names, before a statement runs: a
                 // restored database's log may end below some (see
                 // `LedgerHooks::highest_chained_tx`).
@@ -2299,6 +2438,10 @@ impl Database {
                         e
                     );
                     not_open.hold(&table_name, &transactions, &partition_maintenance);
+                    continue;
+                }
+                if let Err(e) = incompat::fence_unique_keys(std::path::Path::new(location), &table.schema) {
+                    error!("table '{table_name}' is left unopened: the directory could not be marked for its unique keys: {e}");
                     continue;
                 }
                 if let Err(e) = incompat::fence_numeric_own_scale(std::path::Path::new(location), &table.schema.fields) {
@@ -2361,6 +2504,18 @@ impl Database {
         pool_forget_statement_relations(&storage);
 
         let replication = StdArc::new(crate::replication::Replication::new());
+        #[cfg(feature = "kv_cache")]
+        let kv_cache = {
+            let handle = crate::core::kv_cache::KvCacheHandle::new((!in_memory).then_some(location));
+            handle.fill(transactions.opened_at());
+            // Its writes travel on this database's replication stream.
+            handle.attach_replication(replication.clone());
+            handle
+        };
+        #[cfg(feature = "query_stats")]
+        if !in_memory {
+            crate::core::query_stats::read_warm(std::path::Path::new(location), name, transactions.opened_at());
+        }
         let database = Database {
             #[cfg(test)]
             legacy_numeric_slot: std::sync::atomic::AtomicBool::new(false),
@@ -2370,17 +2525,20 @@ impl Database {
             declared_partitions: Default::default(),
             types: crate::core::rql::user_types::TypeRegistry::default(),
             domains: crate::core::rql::user_types::TypeRegistry::default(),
+            collations: crate::core::rql::user_types::TypeRegistry::default(),
             functions: crate::core::rql::functions::FunctionRegistry::default(),
             triggers: crate::core::rql::triggers::TriggerRegistry::default(),
             id,
             name: name.to_string(),
             catalogue_present: std::sync::atomic::AtomicU32::new(slots::catalogue_bits(&table_slots)),
+            cased_names: std::sync::atomic::AtomicBool::new(slots::any_cased(&table_slots)),
             catalogue_noting: parking_lot::Mutex::new(()),
             table_slots,
             partitioned_tables: DashMap::with_hasher(ahash::RandomState::new()),
             fk_reverse: parking_lot::RwLock::new(slots::FkReverse::default()),
             fk_onto_itself: std::sync::atomic::AtomicBool::new(false),
             name_claims: DashMap::with_hasher(ahash::RandomState::new()),
+            kept_names: tokio::sync::OnceCell::new(),
             partition_ddl: tokio::sync::Mutex::new(()),
             partition_maintenance,
             unopened: parking_lot::Mutex::new(not_open),
@@ -2397,7 +2555,7 @@ impl Database {
                 transactions.set_row_locks(&row_locks);
                 row_locks
             },
-            schema_generation: StdArc::new(std::sync::atomic::AtomicU64::new(0).into()),
+            schema_generation: StdArc::new(std::sync::atomic::AtomicU64::new(first_schema_generation()).into()),
             shape_epoch: std::sync::atomic::AtomicU64::new(0).into(),
             replication: replication.clone(),
             location: (!in_memory).then(|| location.to_string()),
@@ -2406,16 +2564,20 @@ impl Database {
             seeds,
             held_names: parking_lot::Mutex::new(held.into_iter().collect()),
             block_ddl: DashMap::with_hasher(ahash::RandomState::new()),
+            found_there: parking_lot::Mutex::new(Vec::new()),
             rename_serial: tokio::sync::Mutex::new(()),
             catalogue_services,
+            #[cfg(any(feature = "kv_cache", feature = "query_stats"))]
+            _warm: (!in_memory).then(|| {
+                crate::core::warm_file::register(
+                    location,
+                    name,
+                    #[cfg(feature = "kv_cache")]
+                    kv_cache.clone(),
+                )
+            }),
             #[cfg(feature = "kv_cache")]
-            kv_cache: {
-                let handle = crate::core::kv_cache::KvCacheHandle::new((!in_memory).then_some(location));
-                handle.load_snapshot_if_present();
-                // Its writes travel on this database's replication stream.
-                handle.attach_replication(replication.clone());
-                handle
-            },
+            kv_cache,
             #[cfg(feature = "broker")]
             broker: {
                 let handle = crate::core::broker::BrokerHandle::new((!in_memory).then_some(location), name);
@@ -2436,9 +2598,15 @@ impl Database {
             waiting.for_each(|copy| database.left_unopened(&copy));
         }
         drop(startup_forget_pause);
+        // Nobody else has asked for a lock yet.
+        #[cfg(feature = "sharding_2pc")]
+        database.retake_prepared_locks();
         // Durable replication slots, open again at their confirmed positions.
         #[cfg(feature = "logical_replication")]
         crate::core::cdc::recover(&database);
+        // Every table that opens is open, and every copy of its files up to date.
+        #[cfg(feature = "storage_pools")]
+        crate::core::storage::mirror::finish(&backups, &database.transactions, &unopened);
         Ok(database)
     }
 
@@ -2654,6 +2822,31 @@ impl Database {
         &self,
         tx: crate::core::mvcc::TxId,
     ) -> std::io::Result<TransactionFamily> {
+        self.commit_durable(tx, true)
+    }
+
+    /// [`Database::commit_written_transaction`] for a transaction another
+    /// node committed and this one applied. Strict replication's question,
+    /// whether this node reaches enough peers to take a write
+    /// (`Replication::admit_write`), is not asked: the write was taken
+    /// already, by its origin. Asked here, a node back from a restart refused
+    /// its peers' records for as long as too few of them were streaming, a
+    /// peer whose record is refused stops counting the link as streaming, and
+    /// restarting the nodes one after the other ended with every one of them
+    /// refusing writes.
+    pub fn commit_applied_transaction(
+        &self,
+        tx: crate::core::mvcc::TxId,
+    ) -> std::io::Result<TransactionFamily> {
+        self.commit_durable(tx, false)
+    }
+
+    /// `began_here` is false for a transaction a peer sent.
+    fn commit_durable(
+        &self,
+        tx: crate::core::mvcc::TxId,
+        began_here: bool,
+    ) -> std::io::Result<TransactionFamily> {
         self.transactions.check_ids_reserved(tx)?;
         #[cfg(feature = "sharding_raft")]
         if crate::core::shard::capture::active() {
@@ -2667,7 +2860,7 @@ impl Database {
         let _place = crate::core::shard::capture::active().then(|| crate::core::cdc::hold_place(self.id));
         let mut family = self.family_of(tx);
         #[allow(unused_variables)]
-        let (streamed, own_entry) = match self.before_commit(tx, &mut family) {
+        let (streamed, own_entry) = match self.before_commit(tx, &mut family, began_here) {
             Ok(Some(ready)) => ready,
             Ok(None) => {
                 // Aborted already; what is left of it here is let go.
@@ -2687,6 +2880,11 @@ impl Database {
                 return Err(e);
             }
         };
+        // The slots are told of it once it is durable, by the family.
+        #[cfg(feature = "logical_replication")]
+        {
+            family.streamed = streamed.map(|s| (tx, s, self.transactions.clone()));
+        }
         #[cfg_attr(not(feature = "sharding_raft"), allow(unused_mut))]
         let mut committed = self.commit_family(tx, family);
         // Its outcome into the log here, not by the caller, who would undo it
@@ -2701,19 +2899,17 @@ impl Database {
                 // It stays committed (`raft_apply::stays_committed`), and so
                 // do its tables: the caller finds no DDL step to undo, and the
                 // intents tell the next start, as after a crash.
-                std::mem::forget(self.block_ddl.remove(&tx));
+                self.block_ddl_left(tx);
+                // The next start applies the entry and streams it then: its
+                // place is kept, so that no slot confirms past it before.
+                #[cfg(feature = "logical_replication")]
+                committed.hold_streamed();
                 return Err(e);
             }
             committed.logged = true;
             if self.block_ddl.contains_key(&tx) {
                 crate::core::shard::raft_apply::note_ddl_block(self.id, tx);
             }
-        }
-        // After the log has it: a restart applies the entry of one that
-        // failed there, and streams it then. Dropped, it gives its place up.
-        #[cfg(feature = "logical_replication")]
-        if let Some(streamed) = streamed {
-            streamed.release();
         }
         Ok(committed)
     }
@@ -2746,6 +2942,7 @@ impl Database {
         &self,
         tx: crate::core::mvcc::TxId,
         family: &mut TransactionFamily,
+        began_here: bool,
     ) -> std::io::Result<Option<(Streamed, Option<OwnEntry>)>> {
         // A ledger table's chain entry, ahead of the commit and of the
         // replication record: on failure nothing has been committed.
@@ -2765,7 +2962,7 @@ impl Database {
         if after {
             self.replication_takes(tx, family)?;
         }
-        let before = if after { None } else { Some(self.prepare_streams(tx, family, false)?) };
+        let before = if after { None } else { Some(self.prepare_streams(tx, family, began_here, false)?) };
         // A shard's Raft group: the write is proposed and applied by a
         // quorum before it becomes visible here (sharding-plan.md B3).
         // After the ledger's rows, which travel in the entry, and every
@@ -2782,6 +2979,7 @@ impl Database {
                 .into_iter()
                 .map(|id| (id, self.transactions.outcome(id) != TxOutcome::Aborted))
                 .collect();
+            crate::core::shard::capture::fits(self.id, &members).map_err(std::io::Error::other)?;
             crate::core::shard::raft_apply::propose_commit(self, &members, tx)?
         } else {
             None
@@ -2807,7 +3005,9 @@ impl Database {
         if let Some(streamed) = before {
             return Ok(Some((streamed, own_entry)));
         }
-        match self.prepare_streams(tx, family, true) {
+        // (Strict replication was asked before the group: refused now, the
+        // entry would halt this replica.)
+        match self.prepare_streams(tx, family, began_here, true) {
             Ok(streamed) => Ok(Some((streamed, own_entry))),
             Err(e) => {
                 #[cfg(feature = "sharding_raft")]
@@ -2819,19 +3019,26 @@ impl Database {
         }
     }
 
+    /// Forgets the DDL steps of `tx`, which stays committed though its log
+    /// failed: nobody undoes them, and their intents tell the next start.
+    pub(crate) fn block_ddl_left(&self, tx: crate::core::mvcc::TxId) {
+        std::mem::forget(self.block_ddl.remove(&tx));
+    }
+
     /// What statement replication and the change streams keep of `tx`, ahead
-    /// of its commit: on failure the caller aborts it. `accepted`: a Raft
-    /// group has it already.
+    /// of its commit: on failure the caller aborts it. `after`: a Raft group
+    /// has it already.
     fn prepare_streams(
         &self,
         tx: crate::core::mvcc::TxId,
         family: &mut TransactionFamily,
-        accepted: bool,
+        began_here: bool,
+        after: bool,
     ) -> std::io::Result<Streamed> {
-        self.prepare_replication(tx, family, accepted)?;
+        self.prepare_replication(tx, family, after || !began_here)?;
         // The change stream's place in the commit order, taken before the
         // commit is visible (a later writer of the same rows prepares after
-        // it) and released once it is.
+        // it) and released once it is durable, by the family.
         #[cfg(feature = "logical_replication")]
         if crate::core::cdc::active() {
             let members: Vec<(crate::core::mvcc::TxId, bool)> = self
@@ -2840,8 +3047,13 @@ impl Database {
                 .into_iter()
                 .map(|id| (id, self.transactions.outcome(id) != crate::core::mvcc::TxOutcome::Aborted))
                 .collect();
-            return crate::core::cdc::prepare_for(self, tx, &members);
+            // Only while nobody else was told of the commit may a cancelled
+            // statement end here.
+            let may_stop = !after && !self.replication.is_active();
+            return crate::core::cdc::prepare(self.id, tx, &members, may_stop);
         }
+        #[cfg(not(feature = "logical_replication"))]
+        let _ = after;
         Ok(Streamed::default())
     }
 
@@ -2877,8 +3089,8 @@ impl Database {
         }
     }
 
-    /// In a Raft group: whether `tx`'s transaction was doomed by a
-    /// foreign write to its rows (already aborted; its COMMIT must fail with
+    /// In a Raft group: whether `tx`'s transaction was doomed by a foreign
+    /// write to its rows (already aborted; its COMMIT must fail with
     /// 40001 whichever path it takes, the read-only one included).
     ///
     /// Also true for any transaction already aborted underneath its
@@ -2904,42 +3116,6 @@ impl Database {
         }
     }
 
-    /// The Raft group applies the entry of `tx`, this node's, and no session
-    /// waits for it: the server restarted, or the answer was lost. If `tx` is
-    /// prepared here and has all the rows of the entry, it commits: `true`,
-    /// and there is nothing to apply. One that may lack some is rolled back,
-    /// and the entry is applied. Its COMMIT PREPARED finds it committed.
-    #[cfg(all(feature = "sharding_raft", feature = "sharding_2pc"))]
-    pub(crate) fn prepared_went_through(&self, tx: crate::core::mvcc::TxId) -> Result<bool, String> {
-        if self.transactions.outcome(tx) != crate::core::mvcc::TxOutcome::InProgress || !self.prepared()?.values().any(|t| *t == tx) {
-            return Ok(false);
-        }
-        if !self.prepared_is_whole(tx)? {
-            self.give_way_to_entry(tx)?;
-            return Ok(false);
-        }
-        // Its statements for the replication peers, which a restart emptied.
-        let unsent = self.statements_for_entry(tx);
-        let mut family = self.family_of(tx);
-        #[allow(unused_variables)]
-        let streamed = self.prepare_streams(tx, &mut family, true).map_err(|e| e.to_string())?;
-        for id in self.transactions.family_of(tx) {
-            crate::core::shard::capture::discard(self.id, id);
-        }
-        // (As `Database::finish_prepared` does.)
-        crate::core::rql::privileges::note_catalogue_write(self.id, tx);
-        let _family = self.commit_family(tx, family);
-        self.transactions.flush_deferred().map_err(|e| e.to_string())?;
-        if let Some(unsent) = unsent {
-            self.replication.note_capture_failure(unsent);
-        }
-        #[cfg(feature = "logical_replication")]
-        if let Some(streamed) = streamed {
-            streamed.release();
-        }
-        Ok(true)
-    }
-
     /// Certified replication's half of the commit: `Here(index)` when an
     /// entry passed and this commit must settle it.
     #[cfg(feature = "sharding_raft")]
@@ -2961,6 +3137,7 @@ impl Database {
         // commit in progress waited on that commit for ever. A restart tells
         // this node's own entries apart by their transaction's outcome
         // (`ShardMachine::apply_command`).
+        crate::core::shard::capture::fits(self.id, &members).map_err(std::io::Error::other)?;
         let passed = certified::propose_commit(self, group, node, &members, tx)?;
         log::debug!("certified: tx {tx}: {passed:?}; committing");
         Ok(passed)
@@ -2975,24 +3152,9 @@ impl Database {
         }
     }
 
-    /// Whether the rows of transaction `tx`, which this database's ledger
-    /// chain names, do not count: it aborted, or has not ended (one whose
-    /// COMMIT PREPARED had no answer is chained already). As recorded on disk: the
-    /// chain keeps its entries for good, and once vacuum had let the outcome
-    /// be forgotten, which reads as committed, VERIFY LEDGER reported the rows
-    /// of a commit a crash had cut off as missing.
-    pub fn chained_tx_aborted(&self, tx: crate::core::mvcc::TxId) -> Result<bool, String> {
-        let outcome = match self.location {
-            Some(_) => self.transactions.recorded_outcome(tx).map_err(|e| e.to_string())?,
-            // In memory nothing else has it, and no crash leaves such entries.
-            None => self.transactions.outcome(tx),
-        };
-        // (Not of a change outside transactions, nor of an id this database
-        // never gave out.)
-        let open = || {
-            tx != crate::core::mvcc::transaction::NO_TX && tx < self.transactions.next_id() && self.transactions.unfinished(tx)
-        };
-        Ok(outcome == crate::core::mvcc::TxOutcome::Aborted || open())
+    /// Now, as a ledger statement reads its tables and judges the chain.
+    pub fn ledger_moment(&self) -> ledger_moment::LedgerMoment {
+        ledger_moment::LedgerMoment::now(&self.transactions, self.location.is_some())
     }
 
     /// Whether every ledger table and vault here admits `write`: what a
@@ -3031,8 +3193,8 @@ impl Database {
     /// [`Database::commit_written_transaction`] takes before the commit is
     /// known to do nothing here, since a transaction logged ahead can no
     /// longer be refused. One storage location, no ledger, no replication of
-    /// any kind, no change stream, no savepoints, and ids the reservation
-    /// covers.
+    /// any kind, no change stream, no savepoints, no sequence's value that is
+    /// yet to be written ahead, and ids the reservation covers.
     pub(crate) fn may_commit_ahead(&self, tx: crate::core::mvcc::TxId) -> bool {
         let Some(location) = self.location.as_deref() else {
             return false;
@@ -3044,8 +3206,17 @@ impl Database {
             return false;
         }
         // One that writes through statements of its own (`UPDATE … FROM`, a
-        // batch of rows to each): the first of them is not the last write.
+        // batch of rows to each): the first of them would log the outcome,
+        // and a crash before the last keep those written until then.
         if !self.transactions.is_statement_scoped(tx) {
+            return false;
+        }
+        // It may still be refused as it ends.
+        if crate::core::rql::deferred_constraints::unsettled() {
+            return false;
+        }
+        // Values it took may have to be written ahead first.
+        if crate::core::rql::sequence_catalog::has_taken_uncovered(self, tx) {
             return false;
         }
         #[cfg(feature = "sharding_raft")]
@@ -3086,9 +3257,27 @@ impl Database {
         self.commit_family(tx, family)
     }
 
+    /// Sends the peers `statements`, which this node ran outside every
+    /// transaction: what a session's temporary tables came to. As a record of
+    /// its own that nobody waits for, nor strict replication refuses: it is
+    /// done here, and the session may be gone.
+    pub(crate) fn tell_peers(&self, statements: &[String]) {
+        if statements.is_empty() || !self.replication.is_active() {
+            return;
+        }
+        let tx = self.transactions.begin();
+        // (Not marked with a client's zone, which no such statement reads.)
+        crate::core::statement_clock::for_no_client(|| {
+            statements.iter().for_each(|sql| self.replication.note_statement(tx, sql, None));
+        });
+        let _ = self.replication.commit_record(tx);
+        drop(self.commit_transaction(tx));
+    }
+
     /// Writes `tx`'s replication record, if it captured anything, and ties it
     /// to `family`. See `Replication::prepare_family` for why this comes
-    /// before the commit. `accepted`: a Raft group has the transaction.
+    /// before the commit. `accepted`: a peer's transaction, or one a Raft group
+    /// has.
     fn prepare_replication(
         &self,
         tx: crate::core::mvcc::TxId,
@@ -3101,7 +3290,8 @@ impl Database {
         let wrote = self.transactions.wrote_family(tx);
         // Under strict replication a node that cannot reach enough peers
         // takes no writes. Asked here, before the commit, so a refusal
-        // leaves nothing committed and the caller aborts. Not of what a Raft
+        // leaves nothing committed and the caller aborts. Not of a peer's
+        // transaction (`commit_applied_transaction`), nor of what a Raft
         // group has accepted, another member's entry or this one's: refused,
         // it halted this replica, and again after each restart.
         #[cfg(feature = "sharding_raft")]
@@ -3120,6 +3310,9 @@ impl Database {
     }
 
     fn commit_family(&self, tx: crate::core::mvcc::TxId, family: TransactionFamily) -> TransactionFamily {
+        #[cfg(feature = "sharding")]
+        crate::core::shard::clock::commit(self.id, &self.transactions, tx, || self.transactions.commit(tx));
+        #[cfg(not(feature = "sharding"))]
         self.transactions.commit(tx);
         // After the commit, so "committed before another began" implies
         // "visible to its snapshot" (`mvcc::ssi`, Order with the snapshot).
@@ -3141,6 +3334,29 @@ impl Database {
         self.row_locks.release_owner(owner);
     }
 
+    /// Gives a committed transaction's changes to the replication slots, once
+    /// the commit is on disk. `logged`: its outcome is in the log already, as
+    /// every commit's is that is published. That of a prepared transaction
+    /// may not be. Asked, because the outcomes of others that wait would be
+    /// logged with it, and need a sync of their own.
+    #[cfg(feature = "logical_replication")]
+    pub(crate) fn tell_slots(&self, family: &mut TransactionFamily, logged: bool) {
+        if family.streamed.is_none() {
+            return;
+        }
+        // Under `synchronous_commit = off` the commit is not on disk yet,
+        // nor is a prepared transaction's here, and a durable slot's consumer
+        // would keep what a crash took back. Nothing is left to sync otherwise.
+        let staged = || if logged { Ok(()) } else { self.transactions.flush_deferred() };
+        if crate::core::cdc::is_spooled(self.id)
+            && let Err(e) = staged().and_then(|()| self.sync_own_location())
+        {
+            error!("Could not make a transaction durable, so no replication slot is told of it, nor of any after it, before the next start: {}", e);
+            family.hold_streamed();
+        }
+        family.release_streamed();
+    }
+
     /// Hands a committed, durable transaction to the peers.
     ///
     /// Assigning its sequence number happens here rather than at commit, for
@@ -3157,6 +3373,8 @@ impl Database {
     /// time. The message leads with SQLSTATE 08007, for the client.
     #[must_use = "under strict replication a commit the peers missed must reach the client"]
     pub async fn publish_transaction(&self, mut family: TransactionFamily) -> Result<(), String> {
+        #[cfg(feature = "logical_replication")]
+        self.tell_slots(&mut family, true);
         if let Some((root, replication, _)) = family.record.take() {
             return replication.publish_prepared(root).await;
         }
@@ -3187,6 +3405,8 @@ impl Database {
             return TransactionFamily {
                 members: vec![(tx, true)],
                 record: None,
+                #[cfg(feature = "logical_replication")]
+                streamed: None,
                 logged: false,
             };
         }
@@ -3199,6 +3419,8 @@ impl Database {
                 .map(|id| (id, self.transactions.outcome(id) != TxOutcome::Aborted))
                 .collect(),
             record: None,
+            #[cfg(feature = "logical_replication")]
+            streamed: None,
             logged: false,
         }
     }
@@ -3220,6 +3442,10 @@ impl Database {
         // Read before the abort: nothing prunes the parent map today, but
         // relying on that would make this quietly wrong the day something does.
         let family = self.family_of(tx);
+        // Its savepoints' changes too, which `family` lists only where this
+        // node replicates: they stayed in memory for good.
+        #[cfg(feature = "logical_replication")]
+        let streamed = if crate::core::cdc::active() { self.transactions.family_of(tx) } else { Default::default() };
         self.transactions.abort(tx);
         self.transactions.ssi.aborted(tx);
         // Rows only, as in `commit_transaction`. An autocommit attempt that
@@ -3231,10 +3457,8 @@ impl Database {
         self.replication.on_abort_family(&family.ids());
         crate::core::rql::deferred_constraints::forget(self.id, tx);
         #[cfg(feature = "logical_replication")]
-        if crate::core::cdc::active() {
-            for id in family.ids() {
-                crate::core::cdc::discard(self.id, id);
-            }
+        for id in streamed {
+            crate::core::cdc::discard(self.id, id);
         }
     }
 
@@ -3350,6 +3574,15 @@ impl Database {
         Self::start_one_replication(database, None)
     }
 
+    /// Lets go of its tables, whose files then close: the database was
+    /// dropped, with no session left. A native connection whose session was
+    /// ended keeps the database itself until its client goes, and the files
+    /// kept their room on the disk until then.
+    pub(crate) fn let_go_of_tables(&self) {
+        self.table_slots.clear();
+        self.partitioned_tables.clear();
+    }
+
     /// Stops `database`'s replication: its links end, and it takes no more
     /// records. Its files stay, positions and all.
     pub fn stop_replication(&self) {
@@ -3368,7 +3601,7 @@ impl Database {
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
 
         database.open_replication_storage()?;
-        replication.set_active(true);
+        replication.start_gathering(&database.transactions);
         // Numbers the key/value cache's writes, on this (the main) runtime.
         replication.ensure_kv_flusher();
 
@@ -3434,6 +3667,16 @@ impl Database {
     pub async fn drop_table(&self, table_name: &str) -> io::Result<bool> {
         let _changed = SchemaChanged::unless_internal(&self.schema_generation, table_name);
         self.drop_table_to_depth(table_name, 0, true).await
+    }
+
+    /// Whether a JSON column of a table there is keeps its documents in
+    /// `shadow`.
+    pub(crate) fn json_shadow_in_use(&self, shadow: &str) -> bool {
+        self.table_names().iter().any(|name| {
+            self.schema_view(name).is_some_and(|view| {
+                view.schema().json_columns.iter().any(|c| !c.is_deleted && c.shadow_table.eq_ignore_ascii_case(shadow))
+            })
+        })
     }
 
     /// `drop_table`, tracking how far into a chain of JSON shadow tables it has
@@ -3636,16 +3879,36 @@ impl Database {
                 if json.is_deleted {
                     continue;
                 }
-                // A shadow can itself hold JSON columns, so this walks the chain.
-                if let Err(e) =
-                    Box::pin(self.drop_table_to_depth(&json.shadow_table, depth + 1, false)).await
-                {
-                    // The parent is already gone; failing here would report a
-                    // drop that did happen as one that did not.
-                    error!(
-                        "Dropped {} but could not drop its JSON shadow table {}: {}",
-                        table_name, json.shadow_table, e
-                    );
+                // A table renamed keeps its shadows' names, and one made
+                // under its old name since writes to the same ones.
+                if self.json_shadow_in_use(&json.shadow_table) {
+                    info!("Kept JSON shadow table {}: another table's documents are in it", json.shadow_table);
+                    continue;
+                }
+                // A shadow's own objects and arrays are in shadows of theirs,
+                // which its schema does not list as JSON columns: they are
+                // found by name, while the shadow is still there to read.
+                let mut shadows = Vec::new();
+                crate::core::rql::executor::shadow_tables_under(self, &json.shadow_table, depth + 1, &mut shadows);
+                if shadows.is_empty() {
+                    shadows.push(json.shadow_table.clone());
+                }
+                for (i, shadow) in shadows.iter().enumerate() {
+                    let dropped = match self.has_table(shadow) {
+                        true => Box::pin(self.drop_table_to_depth(shadow, depth + 1, false)).await,
+                        // One dropped with the shadow that holds it is gone.
+                        false if i > 0 => continue,
+                        // Nothing else would let go of what it holds.
+                        false => Box::pin(self.drop_unopened(shadow, false)).await,
+                    };
+                    if let Err(e) = dropped {
+                        // The parent is already gone; failing here would report a
+                        // drop that did happen as one that did not.
+                        error!(
+                            "Dropped {} but could not drop its JSON shadow table {}: {}",
+                            table_name, shadow, e
+                        );
+                    }
                 }
             }
         } else {
@@ -3866,6 +4129,9 @@ impl Database {
         if let Some(relation) = self.relation(old_name) {
             crate::core::ledger_hooks::admit_io(relation.schema(), crate::core::ledger_hooks::WriteKind::Alter("RENAME"))?;
         }
+        // The name a column-only table's changed layout is marked under.
+        #[cfg(feature = "columnar")]
+        let marked_as = self.relaid_key(old_name);
         // §7: under ACCESS EXCLUSIVE on both names, taken in name order by
         // the statement before anything here ran.
         debug_assert!(
@@ -3886,7 +4152,13 @@ impl Database {
         }
         // Only as a destination, as the other reserved prefixes: renaming a
         // table off it is how one created before the refusal is kept.
-        if let Some(reason) = crate::core::rql::cte::reserved_name_refusal(new_name) {
+        // A temporary table's rename, and one a rollback puts back under its
+        // name (`block_ddl::set_aside`), stay a session's.
+        let temporary = crate::core::rql::cte::of_one_session(old_name, new_name)
+            || (old_name.starts_with(block_ddl::ASIDE_PREFIX) && new_name.starts_with(crate::core::rql::cte::SESSION_TABLE_PREFIX));
+        if !temporary
+            && let Some(reason) = crate::core::rql::cte::reserved_name_refusal(new_name)
+        {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, reason));
         }
         // The old name only as far as the copy below needs: a name that is not
@@ -4138,11 +4410,27 @@ impl Database {
         drop(table);
         self.take_table(old_name);
         self.open_renamed_table(new_name).await;
+        // The mark goes with the table: a snapshot older than its last
+        // `ADD COLUMN` is refused under the new name too.
+        #[cfg(feature = "columnar")]
+        if let (Some(from), Some(to)) = (marked_as, self.relaid_key(new_name)) {
+            crate::core::columnar::store::move_relaid(&from, &to);
+        }
 
         info!("Renamed table {} to {}", old_name, new_name);
         Ok(())
         })
         .await
+    }
+
+    /// What a plain table's changed layout is marked under
+    /// (`columnar::store::note_relaid`).
+    #[cfg(feature = "columnar")]
+    fn relaid_key(&self, table: &str) -> Option<String> {
+        match self.relation(table)? {
+            relation::Relation::Plain(table) => Some(crate::core::columnar::store::relaid_key(&table)),
+            relation::Relation::Partitioned(_) => None,
+        }
     }
 
     /// A rename's test points: the power-loss failpoint `test.rename.<label>`,
@@ -4422,6 +4710,28 @@ impl Database {
             .unwrap_or_else(|| TableBackend::Directory(root.clone()));
         if current == *destination {
             return Ok(0);
+        }
+        if let (TableBackend::Directory(from), TableBackend::Directory(to)) = (&current, destination) {
+            // The copy empties what it finds there, which would be the table.
+            if crate::core::partition::files::same_dir(from, to) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("{to} is {from}, the directory the table is in, under another name"),
+                ));
+            }
+        }
+        // And would be the table another database has there under the name.
+        if let TableBackend::Directory(to) = destination
+            && !crate::core::partition::files::same_dir(to, &root)
+            && let Some(other) = self.storage.kept_by_another(to, table_name)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!(
+                    "the database {other:?} keeps a table \"{table_name}\" in {to}, or it cannot be told that it does \
+                     not: a table moved there would replace it"
+                ),
+            ));
         }
 
         if !self.has_table(table_name) {
@@ -4945,8 +5255,8 @@ impl Database {
                 new_name,
             )
             .await
-            .create_new(format!("{}_schema.db", new_name))
-            .await,
+            .try_create_new(format!("{}_schema.db", new_name))
+            .await?,
         );
 
         let mut schema = TableSchema::load(schema_io.clone())
@@ -5041,11 +5351,7 @@ impl Database {
             .map_err(|e| io::Error::other(format!("{e:?}")))?;
 
         let (last_id, table_length) = match pointer_iterator.read_last().await {
-            // `id` widens to u128 under `enable_long_row` but is allocated from
-            // a u64, so it never exceeds one. The cast is a no-op by default and
-            // a real narrowing under that feature, which is why it stays.
-            #[allow(clippy::unnecessary_cast)]
-            Some(pointer) => (pointer.id as u64, pointer.position),
+            Some(pointer) => (pointer.id, pointer.position),
             None => (0, 0),
         };
 
@@ -5054,8 +5360,6 @@ impl Database {
             self.db_io_rows.clone(),
             &AtomicU64::new(last_id),
             &AtomicU64::new(table_length),
-            #[cfg(feature = "enable_long_row")]
-            0,
             &row_write,
         )
         .await
@@ -5154,8 +5458,6 @@ pub(super) async fn swap_catalogue_uid_in(
             io_rows.clone(),
             &AtomicU64::new(last_id),
             &AtomicU64::new(table_length),
-            #[cfg(feature = "enable_long_row")]
-            0,
             &row_write,
             Some(txn),
             None,
@@ -5249,7 +5551,7 @@ impl Database {
         if self.has_table(table_name) || self.is_partitioned(table_name) {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
-                "Table already exists",
+                format!("relation \"{table_name}\" already exists"),
             ));
         }
         // Its foreign keys, and the ones naming it, as PostgreSQL checks
@@ -5270,6 +5572,7 @@ impl Database {
             warn!("CREATE TABLE refused: {}", reason);
             return Err(io::Error::new(io::ErrorKind::AlreadyExists, reason));
         }
+        crate::core::storage_providers::handles::require(crate::core::storage_providers::handles::FOR_A_TABLE)?;
         self.add_table_unguarded(create_table).await
     }
 
@@ -5304,13 +5607,22 @@ impl Database {
         {
             self.require_composite_foreign_keys()?;
         }
-        // A column-only table's rows are not where a key's check, or a
-        // document's store, would look for them.
+        if create_table.unique_keys.iter().any(|k| k.nulls_equal) && temp_seed(&create_table.table_name).is_none() {
+            self.may_have_equal_nulls(&create_table.table_name)?;
+        }
+        if create_table.unique_keys.iter().any(|k| k.exclusion.is_some()) && temp_seed(&create_table.table_name).is_none() {
+            self.may_exclude(&create_table.table_name)?;
+        }
+        if create_table.unique_keys.iter().any(|k| k.deferral.deferrable()) {
+            self.may_defer_keys(&create_table.table_name, create_table.special, false)?;
+        }
+        // A column-only table's rows are not where a document's store would
+        // look for them.
         if create_table.special.is_column_only() {
-            let what = if create_table.primary_key.is_some() || !create_table.unique_columns.is_empty() || !create_table.unique_keys.is_empty() {
-                Some("a PRIMARY KEY or UNIQUE constraint")
-            } else if !create_table.foreign_keys.is_empty() {
-                Some("a FOREIGN KEY")
+            let what = if create_table.unique_keys.iter().any(|k| k.exclusion.is_some()) {
+                Some("an EXCLUDE constraint")
+            } else if create_table.unique_keys.iter().any(|k| k.predicate.is_some()) {
+                Some("a partial unique index")
             } else if !create_table.json_columns.is_empty() {
                 Some("a JSON column")
             } else {
@@ -5321,6 +5633,13 @@ impl Database {
                     io::ErrorKind::InvalidInput,
                     format!("0A000: {what} is not supported on a column-only table (\"{}\")", create_table.table_name),
                 ));
+            }
+            let keyed = create_table.primary_key.is_some() || !create_table.unique_columns.is_empty() || !create_table.unique_keys.is_empty();
+            if keyed && temp_seed(&create_table.table_name).is_none() {
+                #[cfg(feature = "sharding_raft")]
+                crate::core::shard::members::may_have_keys(&create_table.table_name)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+                self.require_on_disk(incompat::COLUMN_ONLY_KEYS_V1)?;
             }
         }
         // A ledger table or vault: the directory is fenced first.
@@ -5376,14 +5695,16 @@ impl Database {
         }
 
         let mut table =
-            Table::new_with_constraints_sized(table_name, seed, columns, &create_table.unique_columns, &own_scale)
+            Table::new_with_constraints_sized(table_name, seed, columns, &create_table.unique_columns, &own_scale, true)
                 .await;
         // Its schema or a field record could not be written: nothing is
         // catalogued, and the files go.
         if table.schema_unreadable {
+            let why = table.schema_unread_why.take();
             self.abandon_create(table_name, Some(table), intent, pinned).await;
+            let why = why.map(|why| format!(": {why}")).unwrap_or_default();
             return Err(io::Error::other(format!(
-                "table {table_name}: its schema could not be written; not created"
+                "table {table_name}: its schema could not be written; not created{why}"
             )));
         }
         table.scope_cache_to_database(self.id);
@@ -5521,6 +5842,62 @@ impl Database {
             Some(root) => incompat::require(std::path::Path::new(root), flag),
             None => Ok(()),
         }
+    }
+
+    /// Marks the directory as holding what `flag` (`incompat`) names. Nothing
+    /// to mark for a database in memory.
+    pub(crate) fn require_on_disk(&self, flag: &str) -> io::Result<()> {
+        match self.location.as_deref() {
+            Some(root) => incompat::require(std::path::Path::new(root), flag),
+            None => Ok(()),
+        }
+    }
+
+    /// Before `table` is given a key whose NULLs are equal: refused while a
+    /// member of the Raft group would not know what it is, and the directory
+    /// marked for it.
+    pub(crate) fn may_have_equal_nulls(&self, table: &str) -> io::Result<()> {
+        #[cfg(feature = "sharding_raft")]
+        crate::core::shard::members::may_have_equal_nulls(table)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        #[cfg(not(feature = "sharding_raft"))]
+        let _ = table;
+        self.require_on_disk(incompat::UNIQUE_NULLS_V1)
+    }
+
+    /// [`Self::may_have_equal_nulls`], of an exclusion constraint.
+    pub(crate) fn may_exclude(&self, table: &str) -> io::Result<()> {
+        #[cfg(feature = "sharding_raft")]
+        crate::core::shard::members::may_exclude(table).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        #[cfg(not(feature = "sharding_raft"))]
+        let _ = table;
+        self.require_on_disk(incompat::EXCLUSION_V1)
+    }
+
+    /// [`Self::may_have_equal_nulls`], of `text`, which is to be kept and may
+    /// name a function by its signature (`rql::overloads`).
+    pub(crate) fn may_keep_calls(&self, text: &str) -> Result<(), String> {
+        if crate::core::rql::overloads::uncoded(text) == text {
+            return Ok(());
+        }
+        #[cfg(feature = "sharding_raft")]
+        crate::core::shard::members::may_name_a_function(&crate::core::rql::overloads::uncoded(text))?;
+        self.require_on_disk(incompat::NAMED_CALLS_V1).map_err(|e| e.to_string())
+    }
+
+    /// Before `table` is given a DEFERRABLE key: refused where its check
+    /// cannot be put off.
+    pub(crate) fn may_defer_keys(&self, table: &str, special: crate::core::row::schema::SpecialTable, partitioned: bool) -> io::Result<()> {
+        let refused = |what: String| Err(io::Error::new(io::ErrorKind::InvalidInput, what));
+        if special.is_column_only() || partitioned {
+            let kind = if partitioned { "a hash-partitioned table" } else { "a column-only table" };
+            return refused(format!("0A000: a DEFERRABLE key of {kind} is not supported (\"{table}\")"));
+        }
+        #[cfg(feature = "sharding_raft")]
+        if temp_seed(table).is_none() {
+            crate::core::shard::members::may_defer_keys(table).or_else(refused)?;
+        }
+        Ok(())
     }
 
     fn creates_durably(&self, table_name: &str) -> bool {
@@ -5793,7 +6170,9 @@ impl Database {
         auth: crate::native_auth::NativeAuthConfig,
         listen: NativeListen,
     ) -> io::Result<()> {
-        Self::bind_native(database, catalog, auth, listen, true).await?.run().await
+        let server = Self::bind_native(database, catalog, auth, listen, true).await?;
+        crate::handover::listener_ready();
+        server.run().await
     }
 
     /// Binds the native listener(s) `listen` describes for the catalogue's
@@ -5909,6 +6288,8 @@ impl Database {
             ));
         }
 
+        let open = StdArc::new(NativeConnections::default());
+
         // The unix socket, decided and bound before the TCP listener so that
         // a socket that cannot be served stops start-up before anything does.
         let socket_server = match listen.socket.as_ref() {
@@ -5943,8 +6324,7 @@ impl Database {
             // Ctrl+C and SIGTERM stop the accept loop and let in-flight queries
             // finish, rather than dropping every connection where it stands.
             if on_signals {
-                let shutdown = server.shutdown_handle();
-                crate::shutdown::on_termination(move || shutdown.shutdown());
+                drain_on_termination(server.shutdown_handle(), open.clone());
             }
             Some(server)
         } else {
@@ -5971,8 +6351,7 @@ impl Database {
         let socket = socket_server.map(|(socket_server, socket_requires_auth)| {
             let socket_server = Arc::new(socket_server);
             if on_signals {
-                let shutdown = socket_server.shutdown_handle();
-                crate::shutdown::on_termination(move || shutdown.shutdown());
+                drain_on_termination(socket_server.shutdown_handle(), open.clone());
             }
 
             let socket_context = NativeContext {
@@ -5989,6 +6368,7 @@ impl Database {
             socket,
             context,
             listen,
+            open,
         })
     }
 }
@@ -6000,6 +6380,7 @@ pub struct NativeServer {
     socket: Option<(Arc<TcpServer>, NativeContext)>,
     context: NativeContext,
     listen: NativeListen,
+    open: StdArc<NativeConnections>,
 }
 
 impl NativeServer {
@@ -6051,12 +6432,14 @@ impl NativeServer {
             socket,
             context,
             listen,
+            open,
         } = self;
+        let socket_open = open.clone();
         let socket_task = socket.map(|(socket_server, context)| {
             tokio::spawn(async move {
                 info!("Also listening on {}", socket_server.local_endpoint());
                 if let Err(e) = socket_server
-                    .run_with_answers(context, open_seated(native_seats(&socket_server)), serve_native_request)
+                    .run_with_answers(context, open_seated(socket_open, native_seats(&socket_server)), serve_native_request)
                     .await
                 {
                     error!("The unix socket listener stopped with an error: {}", e);
@@ -6068,7 +6451,7 @@ impl NativeServer {
             let fut = async move {
                 info!("Database started, listening on {}", listen);
                 if let Err(e) = server
-                    .run_with_answers(context, open_seated(native_seats(&server)), serve_native_request)
+                    .run_with_answers(context, open_seated(open, native_seats(&server)), serve_native_request)
                     .await
                 {
                     error!("Server stopped with an error: {}", e);
@@ -6281,12 +6664,18 @@ async fn write_schema_sidecars(
 }
 
 /// The catalogue's schema, written first when there is none. An error when
-/// that write fails (a full disk at the first open): `add_field` used to drop
+/// that write fails (a full disk at the first open), or when it is there and
+/// cannot be read (no file handle left): `add_field` used to drop
 /// a field whose write failed and `save` then panicked on the rest.
 async fn load_db_data_schema<S: StorageIO>(schema_io: Arc<S>) -> io::Result<TableSchema> {
-    if let Ok(schema) = TableSchema::load(schema_io.clone()).await {
-        info!("Loaded schema: {:?}", schema);
-        return Ok(schema);
+    match TableSchema::load(schema_io.clone()).await {
+        Ok(schema) => {
+            info!("Loaded schema: {:?}", schema);
+            return Ok(schema);
+        }
+        Err(e) if crate::core::torn_tail::says_no_schema(&e) => {}
+        // One that is there and could not be read is not written over.
+        Err(e) => return Err(e),
     }
     info!("Schema not found, creating new schema");
     let mut table = TableSchema::new("db_data".to_string(), false);
@@ -6716,7 +7105,7 @@ async fn copy_between(
 
     for suffix in RENAMED_SUFFIXES {
         let file = format!("{}{}", name, suffix);
-        let source = from.create_new(file.clone()).await;
+        let source = from.try_create_new(file.clone()).await?;
         let len = source.get_len().await;
         if len == 0 {
             // Sidecars are created lazily, so a table with no foreign keys has
@@ -6724,7 +7113,7 @@ async fn copy_between(
             continue;
         }
 
-        let destination = to.create_new(file.clone()).await;
+        let destination = to.try_create_new(file.clone()).await?;
         // A destination that already holds bytes is a leftover from a move that
         // did not finish. Appending to it would interleave two copies of the
         // table; emptying it first is the only safe reading.
@@ -6853,7 +7242,7 @@ fn dirs_reached(io: &DbStorageProvider, pool: &StoragePool) -> Vec<String> {
 #[cfg(feature = "s3_backup")]
 async fn deletion_permit(
     logs: &[StdArc<crate::core::wal::Wal>],
-) -> Option<tokio::sync::RwLockReadGuard<'static, ()>> {
+) -> Option<crate::core::backup::SharedGate> {
     if logs.is_empty() {
         return None;
     }
@@ -6910,7 +7299,7 @@ async fn deletion_permit(_logs: &[StdArc<crate::core::wal::Wal>]) -> Option<()> 
 async fn relocation_permit(
     file_backed: bool,
     table: &str,
-) -> Option<tokio::sync::RwLockReadGuard<'static, ()>> {
+) -> Option<crate::core::backup::SharedGate> {
     if !file_backed {
         return None;
     }
@@ -7179,13 +7568,13 @@ async fn copy_files(
                 continue;
             }
         }
-        let source = from.create_new(format!("{}{}", old_name, suffix)).await;
+        let source = from.try_create_new(format!("{}{}", old_name, suffix)).await?;
         let len = source.get_len().await;
         if len == 0 {
             continue;
         }
 
-        let destination = to.create_new(format!("{}{}", new_name, suffix)).await;
+        let destination = to.try_create_new(format!("{}{}", new_name, suffix)).await?;
 
         // Chunked rather than one allocation: a table is not bounded by
         // memory and a rename of a large one should not be.
@@ -7562,31 +7951,68 @@ pub(crate) struct NativeConnection {
     /// who it runs as from then on, in place of the anonymous principal.
     trust_principal: std::sync::OnceLock<StdArc<rastcp::session::Principal>>,
     multiplexed: bool,
-    session: std::sync::OnceLock<crate::pgwire::NativeSession>,
-    /// The id of the database its login was made to: by its first statement
-    /// the name may be another database's. `None` where the login fixes none.
-    logged_in_to: Option<u64>,
-    /// Closes the connection, where its listener lets it.
-    closer: Option<rastcp::server::ConnectionCloser>,
+    /// Emptied when the session is ended ([`crate::pgwire::NativeSession::in_slot`]):
+    /// its client may keep the connection for days, and the session keeps the
+    /// database, a dropped one's open files with it.
+    session: crate::pgwire::SessionSlot,
+    /// The database its login was made to, by name where the principal has
+    /// none, and by id: a name found again at the first statement may have
+    /// been given to another customer's database since.
+    home: Home,
     /// The connection asked for notices
     /// ([`crate::pgwire::NATIVE_NOTICES_PREFIX`]): its answers carry them.
     notices: std::sync::atomic::AtomicBool,
+    /// What the client calls itself ([`crate::pgwire::NATIVE_APPLICATION_PREFIX`]),
+    /// shared with the session: its `application_name` until a `SET`.
+    application: StdArc<std::sync::OnceLock<String>>,
     /// Its admission, decided at its first statement in its database and
     /// held for the connection's life: the role's place under its
     /// CONNECTION LIMIT and VALID UNTIL (R2), and the tenancy policy's
     /// admit (T7) with one of the database's connections, as a pgwire login
     /// is admitted. A refusal is kept and answers every request, except of a
     /// full database.
-    admission: tokio::sync::OnceCell<Result<(crate::auth::RoleSlot, crate::core::tenant_limits::Place), String>>,
+    admission: tokio::sync::OnceCell<Result<(), String>>,
+    /// The places it was admitted to, which the session's end gives back.
+    admitted: crate::pgwire::NativeAdmitted,
     /// Its row in `pg_stat_activity`, registered with its session, as a
     /// pgwire session's is; dropped (and the row gone) with the connection.
     activity: std::sync::OnceLock<crate::core::cancel::CancelRegistration>,
     /// Who is at the other end, for `client_addr`.
     peer: Option<std::net::SocketAddr>,
+    /// Its session's mode, which says whether it holds a block
+    /// (`pgwire::native_block_open`), and its place among the listener's
+    /// connections.
+    mode: StdArc<std::sync::atomic::AtomicU8>,
+    listed: Option<ListedConnection>,
     /// Its place at the port (`core::tenant_limits`), or why it has none.
     /// Taken as it logs in, not at its first statement: a connection that
     /// sends none holds one of the listener's all the same.
     seat: Option<Result<crate::core::tenant_limits::Place, NoSeat>>,
+    /// A gateway opened it, for a client of its own: whether that login is
+    /// kept to this shard.
+    #[cfg(feature = "sharding")]
+    by_gateway: Option<bool>,
+}
+
+/// The database a native connection was opened in ([`NativeConnection::home`]).
+struct Home {
+    name: Box<str>,
+    /// 0 where the login fixes no database.
+    id: std::sync::atomic::AtomicU64,
+    /// The role's `login_identity` there; 0 for a login by other means.
+    identity: u64,
+}
+
+impl Home {
+    fn new(name: &str, (id, identity): (u64, u64)) -> Self {
+        Self { name: name.into(), id: id.into(), identity }
+    }
+
+    /// Whether `database`, which has the name now, is another one.
+    fn is_not(&self, database: &Database) -> bool {
+        let id = self.id.load(std::sync::atomic::Ordering::Acquire);
+        id != 0 && id != database.id
+    }
 }
 
 /// Why a native connection has no place at its port, and what ends it.
@@ -7598,10 +8024,11 @@ struct NoSeat {
 /// How long a native connection without a place may take to ask why.
 const NO_SEAT_STAYS: std::time::Duration = std::time::Duration::from_secs(1);
 
-/// What opens the connections of a native listener with `seats` places
-/// ([`open_native_session`]). One that gets none is told so in answer to its
+/// What opens the connections of a native listener with `seats` places, each
+/// put with the `open` ones ([`open_listed`]). One that gets none is told so in answer to its
 /// first request, and closed.
 fn open_seated(
+    open: StdArc<NativeConnections>,
     seats: usize,
 ) -> impl Fn(
     &NativeContext,
@@ -7617,8 +8044,7 @@ fn open_seated(
           principal: &StdArc<rastcp::session::Principal>,
           connection: &rastcp::server::ConnectionInfo,
           closer: rastcp::server::ConnectionCloser| {
-        let mut opened = open_native_session(context, principal, connection);
-        opened.closer = Some(closer.clone());
+        let mut opened = open_listed(&open, context, principal, connection, closer.clone());
         if !crate::core::policy_hooks::installed() {
             return opened;
         }
@@ -7648,11 +8074,19 @@ impl NativeConnection {
             let mut key = [0u8; 4];
             crate::auth::fill_random(&mut key);
             let registration = crate::core::cancel::register_session(key);
+            #[cfg(feature = "sharding")]
+            if let Some(pinned) = self.by_gateway {
+                registration.session.opened_by_a_gateway(pinned);
+            }
             {
                 let mut a = registration.session.activity.lock().unwrap_or_else(|e| e.into_inner());
                 a.user = self.principal().user.clone();
                 a.database = session.database().name.clone();
-                a.application_name = "rastcp".to_string();
+                a.application_name = self
+                    .application
+                    .get()
+                    .cloned()
+                    .unwrap_or_else(|| crate::pgwire::NATIVE_APPLICATION_NAME.to_string());
                 a.protocol = "native";
                 a.client_addr = self.peer.map(|p| p.ip());
                 a.client_port = self.peer.map(|p| p.port());
@@ -7690,7 +8124,7 @@ impl NativeConnection {
                 b'I',
             );
         }
-        if self.session.get().is_some() || self.trust_principal.get().is_some() {
+        if self.session.load().is_some() || self.trust_principal.get().is_some() {
             return refuse(
                 "08P01",
                 "a connection names its role before its first statement, once",
@@ -7707,7 +8141,7 @@ impl NativeConnection {
         if let Err(message) = crate::auth::trust_login(&target, role, None).await {
             return refuse("28000", &message, b'I');
         }
-        let principal = rastcp::session::Principal { user: role.to_string(), superuser: false, database: None };
+        let principal = rastcp::session::Principal { user: role.to_string(), superuser: false, database: None, proven: None };
         if self.trust_principal.set(StdArc::new(principal)).is_err() {
             return refuse("08P01", "a connection names its role once", b'I');
         }
@@ -7720,12 +8154,31 @@ impl NativeConnection {
         }
     }
 
+    /// Answers a [`crate::pgwire::NATIVE_APPLICATION_PREFIX`] request: what
+    /// the client calls itself. It grants nothing, so any connection may, but
+    /// only once and before its first statement, which lists it.
+    fn name_application(&self, name: &[u8]) -> Vec<u8> {
+        use crate::pgwire::{native_simple_complete as complete, native_simple_error as refuse};
+
+        let Ok(name) = std::str::from_utf8(name) else {
+            return refuse("22021", "the application's name is not valid UTF-8", b'I');
+        };
+        if self.activity.get().is_some() || self.application.set(crate::pgwire::native_application_shown(name)).is_err() {
+            return refuse(
+                "08P01",
+                "a connection names its application once, before its first statement; use SET application_name later",
+                b'I',
+            );
+        }
+        complete("SET")
+    }
+
     /// The database the login named, or the listener's.
     fn login_database(&self) -> &str {
         self.principal
             .database
             .as_deref()
-            .unwrap_or(&self.context.database.name)
+            .unwrap_or(&self.home.name)
     }
 
     /// The connection's session, made in `name` if it has none yet.
@@ -7737,22 +8190,65 @@ impl NativeConnection {
     fn session_in(
         &self,
         name: &str,
-    ) -> Result<&crate::pgwire::NativeSession, (&'static str, String)> {
-        if let Some(session) = self.session.get() {
+    ) -> Result<StdArc<crate::pgwire::NativeSession>, (&'static str, String)> {
+        if let Some(session) = self.session.load_full() {
             return Ok(session);
+        }
+        let ended = || ("57P01", crate::pgwire::NATIVE_ENDED_MESSAGE.to_string());
+        if self.ended() {
+            return Err(ended());
         }
         let database =
             resolve_native_database(self.context.catalog.as_deref(), &self.context.database, name)?;
-        if name == self.login_database() && self.logged_in_to.is_some_and(|id| id != database.id) {
-            // Dropped since the login, and the name given to another.
-            if let Some(closer) = &self.closer {
-                closer.close();
-            }
-            return Err(("57P01", format!("database \"{name}\" is not the one this connection logged in to: log in again")));
+        if name == self.login_database() && self.home.is_not(&database) {
+            // Since `keeps_home` looked: the next request looks again.
+            return Err(ended());
         }
-        let made = native_session_in(&self.context, database, self.principal(), self.multiplexed);
-        let _ = self.session.set(made);
-        Ok(self.session.get().expect("set just above"))
+        let made = native_session_in(&self.context, database, self.principal(), self.multiplexed)
+            .with_mode(self.mode.clone())
+            .with_application(self.application.clone())
+            .in_slot(&self.session, &self.admitted);
+        self.session.compare_and_swap(std::ptr::null::<crate::pgwire::NativeSession>(), Some(StdArc::new(made)));
+        // None: ended by now.
+        self.session.load_full().ok_or_else(ended)
+    }
+
+    /// Whether the database that has the name of its login is the one it
+    /// logged in to, asked until the connection has a session. A branch that
+    /// was reset or promoted is another database with the same roles: the
+    /// login holds there if the role has the same credentials. Otherwise the
+    /// name was given to another database since, and the connection is ended.
+    async fn keeps_home(&self) -> bool {
+        if self.session.load().is_some() || self.ended() {
+            return true;
+        }
+        // One that is not there, or not ready, is refused by `session_in`.
+        let Ok(database) = resolve_native_database(self.context.catalog.as_deref(), &self.context.database, self.login_database()) else {
+            return true;
+        };
+        if !self.home.is_not(&database) {
+            return true;
+        }
+        let role = crate::auth::lookup_role(&database, &self.principal.user).await;
+        if self.home.identity != 0 && role.and_then(|r| r.login_identity()) == Some(self.home.identity) {
+            self.home.id.store(database.id, std::sync::atomic::Ordering::Release);
+            return true;
+        }
+        crate::pgwire::native_end(&self.mode);
+        false
+    }
+
+    /// Closes the connection once it has answered, where it has a socket:
+    /// its client then opens another.
+    fn close(&self) {
+        if let Some(listed) = &self.listed {
+            listed.close();
+        }
+    }
+
+    /// Whether its session was ended (`pg_terminate_backend`, a forced DROP).
+    fn ended(&self) -> bool {
+        crate::pgwire::native_ended(&self.mode)
     }
 
     /// Answers a [`crate::pgwire::NATIVE_DATABASE_PREFIX`] request naming
@@ -7786,7 +8282,7 @@ impl NativeConnection {
             );
         }
 
-        if let Some(session) = self.session.get()
+        if let Some(session) = self.session.load_full()
             && session.database().name != name
         {
             return refuse(
@@ -7827,7 +8323,7 @@ impl NativeConnection {
 
     /// Whether the connection's session holds an open transaction block.
     pub(crate) fn in_block(&self) -> bool {
-        self.session.get().is_some_and(|s| s.in_block())
+        self.session.load().as_ref().is_some_and(|s| s.in_block())
     }
 }
 
@@ -7839,42 +8335,72 @@ impl NativeConnection {
 pub(crate) fn gateway_native_connection(
     catalog: &Arc<catalog::DatabaseCatalog>,
     database: Arc<Database>,
-    role: &str,
-    superuser: bool,
+    role: &crate::auth::Role,
     multiplexed: bool,
+    pinned: bool,
 ) -> (NativeContext, StdArc<NativeConnection>) {
+    let home = Home::new(&database.name, (database.id, role.login_identity().unwrap_or(0)));
+    let principal = StdArc::new(rastcp::session::Principal::new(&role.name, role.is_superuser).in_database(database.name.clone()));
     let context = NativeContext {
-        database: database.clone(),
+        // Not the session's own: a client that stays connected would keep it
+        // open once dropped.
+        database: catalog.get(catalog.default_name()).unwrap_or(database),
         authentication_required: true,
         catalog: Some(catalog.clone()),
         statement_timeout: None,
     };
-    let principal = StdArc::new(rastcp::session::Principal::new(role, superuser).in_database(database.name.clone()));
     let connection = StdArc::new(NativeConnection {
+        home,
         context: context.clone(),
         principal,
         trust_principal: std::sync::OnceLock::new(),
         multiplexed,
-        session: std::sync::OnceLock::new(),
-        logged_in_to: Some(database.id),
-        closer: None,
+        session: crate::pgwire::SessionSlot::default(),
         notices: std::sync::atomic::AtomicBool::new(false),
+        application: StdArc::default(),
         admission: tokio::sync::OnceCell::new(),
+        admitted: Default::default(),
         activity: std::sync::OnceLock::new(),
         peer: None,
+        mode: StdArc::default(),
+        listed: None,
         seat: None,
+        #[cfg(feature = "sharding")]
+        by_gateway: Some(pinned),
     });
     (context, connection)
 }
 
-/// One request of a gateway's native connection, and whether a block is
-/// open after it.
+/// Admits a gateway's native `connection` as it is opened, so that its client
+/// is refused at its login and not at its first statement: SQLSTATE and
+/// message. Its places are the connection's own from then on
+/// ([`NativeConnection::admission`]).
 #[cfg(feature = "sharding")]
-pub(crate) async fn serve_gateway_native(context: NativeContext, connection: StdArc<NativeConnection>, request: Vec<u8>) -> (Vec<u8>, bool) {
+pub(crate) async fn admit_gateway_native(connection: &NativeConnection, database: &Arc<Database>) -> Result<(), (&'static str, String)> {
+    let slot = admit_native(&connection.context, database, &connection.principal).await?;
+    let place = crate::core::tenant_limits::place_soon(database, connection.principal.superuser)
+        .await
+        .map_err(|refused| (refused.code, refused.message))?;
+    *connection.admitted.lock().unwrap_or_else(|e| e.into_inner()) = Some((slot, place));
+    let _ = connection.admission.set(Ok(()));
+    Ok(())
+}
+
+/// One request of a gateway's native connection, and whether a block is
+/// open after it; with `asked`, what changed of what the connection holds
+/// (`pgwire::gateway_report`).
+#[cfg(feature = "sharding")]
+pub(crate) async fn serve_gateway_native(
+    context: NativeContext,
+    connection: StdArc<NativeConnection>,
+    request: Vec<u8>,
+    asked: bool,
+) -> (Vec<u8>, bool, Vec<crate::pgwire::gateway_report::Report>) {
     let principal = connection.principal.clone();
     let answer = serve_native_request(context, principal, connection.clone(), request).await;
     let in_block = connection.in_block();
-    (answer, in_block)
+    let reports = connection.session.load_full().filter(|_| asked).map(|s| s.reports()).unwrap_or_default();
+    (answer, in_block, reports)
 }
 
 /// [`NativeServer::direct_endpoint`]: opens [`NativeDirect`] connections.
@@ -7891,36 +8417,42 @@ impl DirectEndpoint {
     /// connection is the trust caller a socket connection would be, and
     /// `login` is unused.
     pub async fn connect(&self, login: Option<&str>) -> NativeDirect {
-        self.connect_in(login, None).await
+        self.connect_in(login, &self.context.database, false).await
     }
 
-    /// `named`: the id of the endpoint's database, where the caller chose it.
-    async fn connect_in(&self, login: Option<&str>, named: Option<u64>) -> NativeDirect {
+    /// `named`: the caller chose the database, which stays the one it is.
+    async fn connect_in(&self, login: Option<&str>, database: &Arc<Database>, named: bool) -> NativeDirect {
         let context = self.context.clone();
+        let mut identity = 0;
         let principal = match login {
             Some(user) if context.authentication_required => {
-                let superuser = crate::auth::lookup_role(&context.database, user)
-                    .await
-                    .is_some_and(|r| r.is_superuser);
-                rastcp::session::Principal::new(user, superuser)
+                let role = crate::auth::lookup_role(database, user).await;
+                identity = role.as_ref().and_then(|r| r.login_identity()).unwrap_or(0);
+                rastcp::session::Principal::new(user, role.is_some_and(|r| r.is_superuser))
             }
             _ => rastcp::session::Principal::anonymous(),
         };
+        let id = if named || context.authentication_required { database.id } else { 0 };
         let connection = StdArc::new(NativeConnection {
+            home: Home::new(&database.name, (id, identity)),
             context: context.clone(),
             principal: StdArc::new(principal),
             trust_principal: std::sync::OnceLock::new(),
             // One request at a time, as a `rastcp/1` connection: transaction
             // control needs that.
             multiplexed: false,
-            session: std::sync::OnceLock::new(),
-            logged_in_to: named,
-            closer: None,
+            session: crate::pgwire::SessionSlot::default(),
             notices: std::sync::atomic::AtomicBool::new(false),
+            application: StdArc::default(),
             admission: tokio::sync::OnceCell::new(),
+            admitted: Default::default(),
             activity: std::sync::OnceLock::new(),
             peer: None,
+            mode: StdArc::default(),
+            listed: None,
             seat: None,
+            #[cfg(feature = "sharding")]
+            by_gateway: None,
         });
         NativeDirect { context, connection }
     }
@@ -7940,10 +8472,7 @@ impl DirectEndpoint {
                 "28000: role \"{user}\" does not exist in database \"{name}\": roles are per database"
             ));
         }
-        let id = database.id;
-        let mut context = self.context.clone();
-        context.database = database;
-        Ok(DirectEndpoint { context }.connect_in(login, Some(id)).await)
+        Ok(self.connect_in(login, &database, true).await)
     }
 }
 
@@ -7975,14 +8504,17 @@ impl NativeDirect {
 
     /// Serves one request: what a client would have written to the socket,
     /// answered with what the server would have written back.
-    pub async fn request(&self, request: Vec<u8>) -> Vec<u8> {
-        serve_native_request(
+    ///
+    /// Of a named type, so that an application that spawns it need not prove
+    /// every statement path inside it `Send`: that ran past the compiler's
+    /// recursion limit in the caller's own crate.
+    pub fn request(&self, request: Vec<u8>) -> std::pin::Pin<Box<dyn Future<Output = Vec<u8>> + Send + 'static>> {
+        Box::pin(serve_native_request(
             self.context.clone(),
             self.connection.principal.clone(),
             self.connection.clone(),
             request,
-        )
-        .await
+        ))
     }
 }
 
@@ -7998,26 +8530,114 @@ fn open_native_session(
     // caller does, one that logged in as an authenticated one's.
     let mut context = context.clone();
     context.authentication_required &= !principal.is_anonymous();
-    // As the first statement will look for it; one that is gone already is
-    // none that has the name later (no database has this id).
-    let logged_in_to = (principal.database.is_some() || context.authentication_required).then(|| {
-        let name = principal.database.as_deref().unwrap_or(&context.database.name);
-        resolve_native_database(context.catalog.as_deref(), &context.database, name).map_or(u64::MAX, |database| database.id)
+    let name = principal.database.as_deref().unwrap_or(&context.database.name);
+    let proven = principal.proven.or_else(|| {
+        // One that is gone already is none that has the name later (no
+        // database has this id).
+        (principal.database.is_some() || context.authentication_required).then(|| {
+            resolve_native_database(context.catalog.as_deref(), &context.database, name)
+                .map_or((u64::MAX, 0), |database| (database.id, 0))
+        })
     });
+    let home = Home::new(name, proven.unwrap_or_default());
     NativeConnection {
+        home,
         context,
         principal: principal.clone(),
         trust_principal: std::sync::OnceLock::new(),
         multiplexed: connection.multiplexed,
-        session: std::sync::OnceLock::new(),
-        logged_in_to,
-        closer: None,
+        session: crate::pgwire::SessionSlot::default(),
         notices: std::sync::atomic::AtomicBool::new(false),
+        application: StdArc::default(),
         admission: tokio::sync::OnceCell::new(),
+        admitted: Default::default(),
         activity: std::sync::OnceLock::new(),
         peer: connection.peer.socket_addr(),
+        mode: StdArc::default(),
+        listed: None,
         seat: None,
+        #[cfg(feature = "sharding")]
+        by_gateway: None,
     }
+}
+
+/// [`open_native_session`] on a listener that closes its connections one by
+/// one when it stops.
+fn open_listed(
+    open: &StdArc<NativeConnections>,
+    context: &NativeContext,
+    principal: &StdArc<rastcp::session::Principal>,
+    connection: &rastcp::server::ConnectionInfo,
+    closer: rastcp::server::ConnectionCloser,
+) -> NativeConnection {
+    let mut opened = open_native_session(context, principal, connection);
+    opened.listed = Some(open.add(opened.mode.clone(), closer));
+    opened
+}
+
+/// The open connections of a native listener, each with whether it holds a
+/// transaction block and how to close it.
+#[derive(Default)]
+pub(crate) struct NativeConnections {
+    next: std::sync::atomic::AtomicU64,
+    open: parking_lot::Mutex<std::collections::HashMap<u64, (StdArc<std::sync::atomic::AtomicU8>, rastcp::server::ConnectionCloser)>>,
+}
+
+impl NativeConnections {
+    fn add(self: &StdArc<Self>, mode: StdArc<std::sync::atomic::AtomicU8>, closer: rastcp::server::ConnectionCloser) -> ListedConnection {
+        let id = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.open.lock().insert(id, (mode, closer));
+        ListedConnection { list: self.clone(), id }
+    }
+
+    /// Closes every connection outside a block: one running a statement
+    /// after it has answered.
+    fn close_idle(&self) {
+        for (mode, closer) in self.open.lock().values() {
+            if !crate::pgwire::native_block_open(mode) {
+                closer.close();
+            }
+        }
+    }
+}
+
+struct ListedConnection {
+    list: StdArc<NativeConnections>,
+    id: u64,
+}
+
+impl ListedConnection {
+    fn close(&self) {
+        if let Some((_, closer)) = self.list.open.lock().get(&self.id) {
+            closer.close();
+        }
+    }
+}
+
+impl Drop for ListedConnection {
+    fn drop(&mut self) {
+        self.list.open.lock().remove(&self.id);
+    }
+}
+
+/// At the process's stop: the listener accepts nothing more and closes the
+/// connections outside a block; one in a block is closed when the block
+/// ends, or at the deadline, its block rolled back.
+fn drain_on_termination(shutdown: rastcp::server::ShutdownHandle, open: StdArc<NativeConnections>) {
+    crate::shutdown::on_termination(move || {
+        shutdown.stop_accepting();
+        tokio::spawn(async move {
+            let deadline = tokio::time::Instant::now() + crate::shutdown::drain_grace(std::time::Duration::from_secs(10));
+            loop {
+                open.close_idle();
+                if shutdown.active_connections() == 0 || tokio::time::Instant::now() >= deadline {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            shutdown.shutdown();
+        });
+    });
 }
 
 /// A session in the listener's own database, for a connection that is
@@ -8054,12 +8674,12 @@ fn native_session_in(
 }
 
 /// Whether the role a native connection runs as may open one in `database`:
-/// its place under its CONNECTION LIMIT, or why not.
+/// its place under its CONNECTION LIMIT, or why not (SQLSTATE and message).
 async fn admit_native(
     context: &NativeContext,
     database: &Arc<Database>,
     principal: &rastcp::session::Principal,
-) -> Result<crate::auth::RoleSlot, String> {
+) -> Result<crate::auth::RoleSlot, (&'static str, String)> {
     // Only a password proves a credential here; a listener without
     // authentication is held to the limit but not to VALID UNTIL.
     let slot = crate::auth::admit_role_login(
@@ -8068,8 +8688,7 @@ async fn admit_native(
         principal.superuser,
         context.authentication_required,
     )
-    .await
-    .map_err(|(_, message)| message)?;
+    .await?;
     let ctx = crate::core::policy_hooks::SessionContext {
         role: &principal.user,
         database: &database.name,
@@ -8078,7 +8697,7 @@ async fn admit_native(
     };
     crate::core::policy_hooks::tenancy()
         .admit(&ctx)
-        .map_err(|e| e.trim_start_matches("28000: ").to_string())?;
+        .map_err(|e| ("28000", e.trim_start_matches("28000: ").to_string()))?;
     Ok(slot)
 }
 
@@ -8101,6 +8720,10 @@ async fn serve_native_request(
     // exactly as it did.
     if let Some(answer) = express_native_request(&connection, &request_vec) {
         return answer;
+    }
+    if !connection.keeps_home().await {
+        connection.close();
+        return crate::pgwire::native_ended_answer(&request_vec);
     }
     if let Some(rest) = request_vec.strip_prefix(crate::pgwire::NATIVE_ROLE_PREFIX) {
         return connection.name_role(rest).await;
@@ -8126,18 +8749,17 @@ async fn serve_native_request(
             .store(true, std::sync::atomic::Ordering::Relaxed);
         return crate::pgwire::native_simple_complete("SET");
     }
+    if let Some(name) = request_vec.strip_prefix(crate::pgwire::NATIVE_APPLICATION_PREFIX) {
+        return connection.name_application(name);
+    }
     let session = match connection.session_in(connection.login_database()) {
         Ok(session) => session,
-        // A marked request is answered in its own form: in the plain one a
-        // client reads a server that does not know such requests.
-        Err((code @ "57P01", message))
-            if request_vec.first() == Some(&crate::pgwire::NATIVE_MARK)
-                && !request_vec.starts_with(rastcp::exec::PREFIX)
-                && crate::pgwire::native_split_cancelable(&request_vec).is_none() =>
-        {
-            return crate::pgwire::native_simple_error(code, &message, b'I');
+        Err(("57P01", _)) => {
+            if connection.ended() {
+                connection.close();
+            }
+            return crate::pgwire::native_ended_answer(&request_vec);
         }
-        Err((code @ "57P01", message)) => return error_response(&format!("{message} (SQLSTATE {code})")),
         Err((_, message)) => return error_response(&message),
     };
     let admitted = connection
@@ -8151,11 +8773,20 @@ async fn serve_native_request(
             let place = crate::core::tenant_limits::place_soon(database, principal.superuser)
                 .await
                 .map_err(|refused| format!("{} (SQLSTATE {})", refused.message, refused.code))?;
-            Ok::<_, String>(admit_native(&context, database, &principal).await.map(|slot| (slot, place)))
+            let slot = match admit_native(&context, database, &principal).await {
+                Ok(slot) => slot,
+                Err((_, message)) => return Ok(Err(message)),
+            };
+            *connection.admitted.lock().unwrap_or_else(|e| e.into_inner()) = Some((slot, place));
+            if connection.ended() {
+                // Its end may have looked for them before they were there.
+                connection.admitted.lock().unwrap_or_else(|e| e.into_inner()).take();
+            }
+            Ok::<_, String>(Ok(()))
         })
         .await;
     match admitted {
-        Ok(Ok(_)) => {}
+        Ok(Ok(())) => {}
         Ok(Err(message)) => return error_response(message),
         Err(message) => return error_response(&message),
     }
@@ -8171,15 +8802,20 @@ async fn serve_native_request(
     // A connection that asked for notices has them carried with each
     // answer; any other is answered exactly as before.
     let notices = connection.notices.load(std::sync::atomic::Ordering::Relaxed);
-    let activity = connection.activity(session).session.clone();
+    let activity = connection.activity(&session).session.clone();
     activity.statement_started(&crate::pgwire::native_statement_shown(&request_vec));
+    // A gateway's client names the shard with each request (`route=`).
+    #[cfg(feature = "sharding")]
+    if activity.roams() {
+        activity.shard_named(crate::pgwire::one_shard::names_its_shard(&request_vec));
+    }
     let viewer = crate::core::cancel::Viewer { user: principal.user.clone(), superuser: principal.superuser };
     // Its statements are published in the connection's slot: what
     // `pg_cancel_backend` and a gateway's `CloseSession` stop
     // (`NativeConnection::client_left`).
     let answer = crate::pgwire::with_session_cancel(
         activity.clone(),
-        crate::core::cancel::VIEWER.scope(viewer, process_native_request_for(context, principal, Some(session), request_vec, notices)),
+        crate::core::cancel::VIEWER.scope(viewer, process_native_request_for(context, principal, Some(&*session), request_vec, notices)),
     )
     .await;
     activity.became_idle(if session.in_block() { b'T' } else { b'I' });
@@ -8215,7 +8851,8 @@ fn express_native_request(connection: &NativeConnection, request: &[u8]) -> Opti
     if !request.starts_with(rastcp::exec::PREFIX) || !crate::core::rql::express::enabled() {
         return None;
     }
-    let session = connection.session.get()?;
+    let session = connection.session.load();
+    let session = session.as_ref()?;
     if !matches!(connection.admission.get(), Some(Ok(_)))
         || !native_learned_lane_on()
         || crate::core::policy_hooks::installed()
@@ -8312,13 +8949,13 @@ async fn process_native_request_for(
             );
         };
         let inner = inner.to_vec();
-        return with_sqlstate(
+        // Of an erased type, as in `run_native_query_in`.
+        let running: std::pin::Pin<Box<dyn std::future::Future<Output = Vec<u8>> + Send + '_>> =
             Box::pin(crate::pgwire::with_session_cancel(
                 registration.session(),
                 process_native_request_plain(context, principal, session, inner, notices),
-            ))
-            .await,
-        );
+            ));
+        return with_sqlstate(running.await);
     }
     with_sqlstate(process_native_request_plain(context, principal, session, request_vec, notices).await)
 }
@@ -8354,6 +8991,9 @@ fn with_sqlstate(mut answer: Vec<u8>) -> Vec<u8> {
         return answer;
     }
     let code = crate::pgwire::sqlstate_of_message(message);
+    // Said once, at the end: not in front of the message too.
+    let led = message.len() - crate::pgwire::without_code(message, code).len();
+    answer.drain(at + 1..at + 1 + led);
     answer.extend_from_slice(format!(" (SQLSTATE {code})").as_bytes());
     answer
 }
@@ -8414,6 +9054,10 @@ async fn process_native_request_plain(
         }
     };
 
+    // The names an older release stored as written (`kept_names`), read once.
+    if context.database.kept_names_unread() {
+        Box::pin(Database::read_kept_names(&context.database)).await;
+    }
     // A marked request (`pgwire::native_session::answer_marked`): the
     // simple-query form, whose text is a PostgreSQL simple query run by the
     // connection's session through pgwire's own path (its gates, statement
@@ -8430,13 +9074,28 @@ async fn process_native_request_plain(
         Ok(text) => std::borrow::Cow::Borrowed(text),
         Err(_) => String::from_utf8_lossy(&request_vec),
     };
+    // Its quoted names as they are stored, as pgwire reads a statement
+    // (`sql_scan::stored_identifiers`), and the template's with them.
+    let mut exec_template = exec_template;
+    let query = match context.database.stored_names_in(&query) {
+        Some(stored) => {
+            if let Some(template) = &mut exec_template
+                && let Some(sql) = context.database.stored_names_in(&template.sql)
+            {
+                template.sql = sql;
+            }
+            std::borrow::Cow::Owned(stored)
+        }
+        None => query,
+    };
     // An EXEC request whose template this connection runs from a learned
     // parse (`NativeSession::text_ready`, which says why): the checks below
     // that read only the statement's words were made of it when it was
     // learned and are not made again. What can change between two
     // executions is asked here, every time: an open block, a policy that
     // reads statements, and what `learned_needs_session_path` lists.
-    let mut exec_template = exec_template;
+    // Read before the checks below ask what the role may do.
+    let rights = session.and_then(crate::pgwire::NativeSession::rights_at);
     // What this statement's check allows the connection's role, asked again
     // of each relation it opens (`core::rights`).
     let mut allowed: Option<StdArc<crate::core::rights::Rights>> = None;
@@ -8461,6 +9120,8 @@ async fn process_native_request_plain(
     if ready.is_none() {
     if let Some((_, message)) = crate::core::stack_limit::refuse_nesting(query.as_bytes())
         .or_else(|| crate::core::rql::privileges::hand_written_search(&query))
+        .or_else(|| crate::core::sql_scan::settled_comments(&query).err().map(crate::core::sql_scan::text_refusal))
+        .or_else(|| crate::core::sql_scan::out_of_place(&query))
     {
         return error_response(&message);
     }
@@ -8510,10 +9171,20 @@ async fn process_native_request_plain(
                 let verb = statement.tag();
                 info!("Received {} from {}", verb, principal);
 
+                // A login whose transactions are read-only: its session
+                // refuses this as it does any write.
+                if let Some(session) = session
+                    && session.starts_read_only().await
+                {
+                    return Box::pin(session.run_alone(&query)).await;
+                }
+
                 // A write as any other: a follower of a Raft group refuses it.
                 // Run here, it changed this replica's roles alone.
                 #[cfg(feature = "sharding_raft")]
-                if let Err(e) = Box::pin(crate::core::shard::raft_apply::statement_barrier(&query)).await {
+                if crate::core::shard::raft_apply::replicated()
+                    && let Err(e) = Box::pin(crate::core::shard::raft_apply::statement_barrier(&query)).await
+                {
                     return error_response(&e);
                 }
 
@@ -8657,12 +9328,52 @@ async fn process_native_request_plain(
         return Box::pin(native_index_checkpoint(&context.database, name)).await;
     }
 
+    if let Some(message) = crate::core::rql::ddl_words::refusal(&query) {
+        return error_response(&format!("{message} (SQLSTATE 42601)"));
+    }
+
+    // What may not stand in an expression a table keeps, as on pgwire: by the
+    // client's own text, before a function's body is put in it.
+    let mut refused = crate::core::rql::declared_text::refusal(&context.database, &query);
+    if refused.is_none() && crate::core::rql::declared_text::is_index(&query) {
+        refused = Box::pin(crate::core::rql::declared_text::changing_function(&context.database, &query, None)).await;
+    }
+    if let Some(mut refusal) = refused {
+        // Whose the table is comes first, as in PostgreSQL.
+        if !native_admin(&context, &principal, session).await
+            && let Some(first) =
+                Box::pin(crate::pgwire::privilege_statements::check_role(&context.database, &principal.user, None, &query)).await
+        {
+            refusal = first;
+        }
+        let (code, message) = refusal;
+        return error_response(&format!("{message} (SQLSTATE {code})"));
+    }
+    if let Some(message) = crate::core::rql::default_types::refusal(&context.database, &query) {
+        return error_response(&format!("{message} (SQLSTATE 42804)"));
+    }
+
     // A statement naming one of the engine's catalogues (`rdb_roles`,
     // `__rdb_*`): pgwire's path refuses it, or reads `rdb_roles` through its
     // masked projection (`privileges::catalog_refusal`, `mask_role_catalog`).
     // This path does neither, so it never runs one: any role read every
     // verifier here and could write itself superuser.
     if crate::core::rql::privileges::may_name_catalog(&query) {
+        // The internal call of a JavaScript function, as on pgwire: refused,
+        // or, in a dump's declaration, run there as the call it stands for.
+        match crate::core::rql::stored_calls::client_text(&query) {
+            Ok(std::borrow::Cow::Borrowed(_)) => {}
+            Ok(std::borrow::Cow::Owned(text)) => {
+                return match session {
+                    Some(session) => {
+                        let run = Box::pin(session.run_alone(&text));
+                        if notices { crate::pgwire::native_with_notices(run).await } else { run.await }
+                    }
+                    None => error_response("a function call in a declaration needs a connection session, which this caller does not have"),
+                };
+            }
+            Err((_, message)) => return error_response(&message),
+        }
         if let Some((_, message)) = crate::core::rql::privileges::catalog_refusal(&query) {
             return error_response(&message);
         }
@@ -8695,6 +9406,16 @@ async fn process_native_request_plain(
     }
     }
 
+    // On a replica of a Raft group, as on pgwire: a follower refuses a
+    // write, and a read waits until this replica may serve it. Read here
+    // unasked, a follower answered from what it had applied so far.
+    #[cfg(feature = "sharding_raft")]
+    if crate::core::shard::raft_apply::replicated()
+        && let Err(e) = Box::pin(crate::core::shard::raft_apply::statement_barrier(&query)).await
+    {
+        return error_response(&e);
+    }
+
     let statement_timeout = context.statement_timeout;
     // Who reads, for a database with encrypted columns: the executor
     // decrypts a ciphertext cell for a role holding its vault's SELECT, and
@@ -8702,8 +9423,13 @@ async fn process_native_request_plain(
     // none, so a statement naming no encrypted table (`SELECT 'rdbenc1:…'`,
     // a copy of a cell in another table) had any connection's ciphertext
     // decrypted. Asked only where there is something to decrypt.
-    let reader = if crate::core::column_crypto::active(&context.database) {
-        Some((principal.user.clone(), native_admin(&context, &principal, session).await))
+    // And for a role held to privileges where there are functions: one that
+    // a column's DEFAULT calls may read a table (`table_defaults::allowed`),
+    // and with no role said it was read for anyone.
+    let decrypts = crate::core::column_crypto::active(&context.database);
+    let reader = if decrypts || context.database.has_table(crate::core::rql::functions::FUNCTION_TABLE) {
+        let admin = native_admin(&context, &principal, session).await;
+        (decrypts || !admin).then(|| (principal.user.clone(), admin))
     } else {
         None
     };
@@ -8715,7 +9441,7 @@ async fn process_native_request_plain(
 
     #[cfg(not(feature = "query_stats"))]
     {
-        as_reader(reader, run_native_query_in(&query, context.database, session, runs, exec_template, ready, statement_timeout, notices)).await
+        as_reader(reader, run_native_query_in(&query, context.database, session, runs, exec_template, ready, statement_timeout, notices, rights)).await
     }
 
     // Recorded for `SHOW QUERIES` the same way a statement arriving over the
@@ -8726,7 +9452,7 @@ async fn process_native_request_plain(
         let Some(recording) = crate::core::query_stats::begin() else {
             return as_reader(
                 reader,
-                run_native_query_in(&query, context.database, session, runs, exec_template, ready, statement_timeout, notices),
+                run_native_query_in(&query, context.database, session, runs, exec_template, ready, statement_timeout, notices, rights),
             )
             .await;
         };
@@ -8734,7 +9460,7 @@ async fn process_native_request_plain(
         let response = crate::core::query_stats::observe(recording.probe(), async {
             let response = as_reader(
                 reader,
-                run_native_query_in(&query, context.database, session, runs, exec_template, ready, statement_timeout, notices),
+                run_native_query_in(&query, context.database, session, runs, exec_template, ready, statement_timeout, notices, rights),
             )
             .await;
             // Counted inside the scope: outside it the statement's counters are
@@ -8887,15 +9613,19 @@ async fn run_native_query_in(
     ready: Option<crate::pgwire::NativeTextStep>,
     statement_timeout: Option<std::time::Duration>,
     notices: bool,
+    // The generation the rights of a role held to them were asked at.
+    rights: Option<u64>,
 ) -> Vec<u8> {
     // Room to read a long text, as the pgwire listener asks for it.
     let for_text = match crate::core::large_memory::text_need(query.as_bytes()) {
         0 => None,
-        need => match Box::pin(crate::core::large_memory::room_for_text(query.len() as u64, need)).await {
+        need => match Box::pin(crate::core::large_memory::room_for_text_in(&database.name, query.len() as u64, need)).await {
             Ok(room) => Some(room),
             Err(e) => return error_response(e),
         },
     };
+    // Past the statement: what is written after it can be stopped too.
+    let (mut stop, mut published) = (None, None);
     let response = match session {
         Some(session) => {
             // The signal scopes the statement's boxed future, not a copy of
@@ -8905,23 +9635,35 @@ async fn run_native_query_in(
                 let base = session.statement_cancel(statement_timeout).finishing(crate::core::cancel::writes(query)).with_reserved(for_text.as_ref().map_or(0, |room| room.bytes()));
                 StdArc::new(if notices { base.collecting_notices() } else { base })
             };
+            session.js_statement(&signal);
+            // Of an erased type: an embedding crate proves a request's future
+            // `Send` up to here, at its own recursion limit, and not through
+            // all a statement may run.
+            let running: std::pin::Pin<Box<dyn std::future::Future<Output = Vec<u8>> + Send + '_>> =
+                match rights {
+                    None => Box::pin(crate::core::rights::held(
+                        runs,
+                        run_native_query_learning(query, database.clone(), session, template, ready),
+                    )),
+                    Some(seen) => Box::pin(run_native_in_force(query, database.clone(), session, runs, template, ready, seen)),
+                };
             // For a cancelable request: the statement a `CANCEL` carrying its
             // token stops, for as long as it runs and no longer (the guard
             // clears the slot on every way out).
-            let _published =
-                crate::pgwire::current_session_cancel().map(|session| session.publish(signal.clone()));
+            published = crate::pgwire::current_session_cancel().map(|session| session.publish(signal.clone()));
+            stop = Some(signal.clone());
             let response = crate::core::rql::sequence::session::scoped(
                 session.sequence_scope(),
                 crate::core::cancel::STATEMENT_CANCEL.scope(
                     signal.clone(),
-                    crate::core::stack_limit::answered(Box::pin(crate::core::rights::held(
-                        runs,
-                        run_native_query_learning(query, database.clone(), session, template, ready),
-                    ))),
+                    crate::core::stack_limit::answered(running),
                 ),
             )
             .await;
-            let response = timed_out_answer(response, &signal);
+            let mut response = timed_out_answer(response, &signal);
+            if response.first() == Some(&3) {
+                response = Box::pin(session.told(response, &signal, query)).await;
+            }
             if notices {
                 crate::pgwire::native_engine_notices_answer(response, signal.take_notices())
             } else {
@@ -8929,12 +9671,52 @@ async fn run_native_query_in(
             }
         }
         None => {
-            let run = crate::core::rights::held(runs, run_native_query(query, database.clone()));
-            crate::core::stack_limit::answered(run).await
+            let running: std::pin::Pin<Box<dyn std::future::Future<Output = Vec<u8>> + Send + '_>> =
+                Box::pin(crate::core::rights::held(runs, run_native_query(query, database.clone())));
+            crate::core::stack_limit::answered(running).await
         }
     };
-    crate::core::rql::sequence_catalog::flush(&database, None).await;
-    response
+    let values = session.map(|session| session.sequence_scope().values);
+    let flushing = crate::core::rql::sequence_catalog::flush(&database, values.as_deref(), None);
+    let flushed = match stop {
+        Some(signal) => crate::core::cancel::STATEMENT_CANCEL.scope(signal, flushing).await,
+        None => flushing.await,
+    };
+    drop(published);
+    match flushed {
+        Err(e) if response.first() != Some(&3) => error_response(&e),
+        _ => response,
+    }
+}
+
+/// [`run_native_query_learning`] for a role held to its rights, asked at
+/// generation `seen`: the statement's tables are locked first, and one whose
+/// rights have changed by then runs on the session's path, which asks again.
+async fn run_native_in_force(
+    query: &str,
+    database: Arc<Database>,
+    session: &crate::pgwire::NativeSession,
+    runs: crate::core::rights::Runs,
+    template: Option<crate::pgwire::NativeTemplate>,
+    ready: Option<crate::pgwire::NativeTextStep>,
+    seen: u64,
+) -> Vec<u8> {
+    let (transactions, row_locks) = (database.transactions.clone(), database.row_locks.clone());
+    // (Not around `run_alone`: the session's path says itself what each of
+    // its steps is held to.)
+    let run = Box::pin(crate::core::rights::held(runs, async move {
+        match session.still_in_force(query, seen).await {
+            Ok(true) => Some(run_native_query_learning(query, database, session, template, ready).await),
+            Ok(false) => None,
+            Err(e) => Some(error_response(&e)),
+        }
+    }));
+    let kind = crate::core::mvcc::owner::OwnerKind::Native;
+    match crate::core::mvcc::owner::statement(&transactions, &row_locks, kind, run).await {
+        Some(response) => response,
+        // (Its locks are let go: the session's statement takes its own.)
+        None => Box::pin(session.run_alone(query)).await,
+    }
 }
 
 /// An autocommit statement on a connection: from a parse learned for its
@@ -8956,7 +9738,10 @@ async fn run_native_query_learning(
         None => session.text_step(query, template),
     };
     match step {
-        NativeTextStep::Plain => run_native_query(query, database).await,
+        NativeTextStep::Plain => match Box::pin(run_native_point_union(query, &database, session)).await {
+            Some(answer) => answer,
+            None => run_native_query(query, database).await,
+        },
         NativeTextStep::Run {
             template,
             rows,
@@ -8991,6 +9776,45 @@ async fn run_native_query_learning(
             response
         }
     }
+}
+
+/// A `UNION ALL` of point reads, each from its own learned parse, as pgwire
+/// answers it (`pgwire::point_unions`); `None` for any other statement, and
+/// where one of them has none.
+async fn run_native_point_union(query: &str, database: &Arc<Database>, session: &crate::pgwire::NativeSession) -> Option<Vec<u8>> {
+    use crate::pgwire::PointUnion;
+    if !native_learned_lane_on() || !crate::core::rql::express::enabled() || crate::core::policy_hooks::installed() {
+        return None;
+    }
+    let branches = crate::pgwire::point_union_branches(query)?;
+    for _ in 0..branches.len() + 2 {
+        match session.point_union(&branches) {
+            PointUnion::Rows { answer, fields, scales, text_typed } => {
+                NATIVE_LEARNED_LANE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return Some(match crate::pgwire::native_answer_needs_retag_given(&answer, text_typed) {
+                    true => crate::pgwire::native_retag(answer, fields.as_deref(), scales.as_deref()),
+                    false => answer,
+                });
+            }
+            PointUnion::Unlearned(n) => {
+                session.point_union_lesson(&branches[n]);
+                if run_native_branch(branches[n].text(), database.clone(), session).await.first() == Some(&3) {
+                    return None;
+                }
+            }
+            PointUnion::Declined => return None,
+        }
+    }
+    None
+}
+
+/// One branch run as a statement of its own, to learn its parse.
+fn run_native_branch<'a>(
+    branch: &'a str,
+    database: Arc<Database>,
+    session: &'a crate::pgwire::NativeSession,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Vec<u8>> + Send + 'a>> {
+    Box::pin(run_native_query_learning(branch, database, session, None, None))
 }
 
 /// A learned parse with this statement's values, run as the plain path runs
@@ -9037,16 +9861,19 @@ async fn run_native_learned(
 /// An error answer (status 3, then its message) with each quoted name that
 /// holds a space as the client wrote it: the statement text stores a
 /// stand-in for the space (`sql_scan::spaced_identifiers`), and pgwire's
-/// error writer turns it back the same way. Over native a duplicate key was
+/// error writer turns it back the same way, a user's own text left as it is
+/// ([`crate::pgwire::names_as_written`]). Over native a duplicate key was
 /// reported for `Total_0x20_Amount_0x20_x`.
 fn error_names_as_written(response: Vec<u8>) -> Vec<u8> {
     if response.first() != Some(&3) {
         return response;
     }
-    match std::str::from_utf8(&response[1..]).map(crate::core::sql_scan::shown_spaces) {
-        Ok(std::borrow::Cow::Owned(message)) => error_response(&message),
-        _ => response,
+    let Ok(message) = std::str::from_utf8(&response[1..]) else { return response };
+    if !message.contains("_0x") {
+        return response;
     }
+    let shown = crate::pgwire::names_as_written(message, crate::pgwire::sqlstate_for(message)).into_owned();
+    if shown == message { response } else { error_response(&shown) }
 }
 
 async fn run_native_query(query: &str, database: Arc<Database>) -> Vec<u8> {
@@ -9058,6 +9885,10 @@ async fn run_native_query(query: &str, database: Arc<Database>) -> Vec<u8> {
     let mut alone = if query.contains(';') { crate::pgwire::split_statements(query) } else { Vec::new() };
     let alone = if alone.len() == 1 { alone.pop() } else { None };
     let query = alone.as_deref().unwrap_or(query);
+    // Words no part of a write takes (`rql::whole_clauses`), as over pgwire.
+    if let Some((_, message)) = crate::core::rql::whole_clauses::refusal(query, crate::core::statement_clock::front_end()) {
+        return error_response(&message);
+    }
     // An autocommit statement is its own transaction: `now()` is its start,
     // one instant for every call and row of it, as pgwire's
     // `execute_single_statement` sets (`statement_clock`). With no clock set
@@ -9072,8 +9903,10 @@ async fn run_native_query(query: &str, database: Arc<Database>) -> Vec<u8> {
     // between two showed in one and not the other. Not inside a scope
     // already (a native block runs through pgwire's path), which a nested
     // one would reset.
-    let scoped = crate::core::rql::statement_snapshot::is_read_only(query)
-        && !crate::core::rql::statement_snapshot::in_scope();
+    let reads_only = crate::core::rql::statement_snapshot::is_read_only(query);
+    let scoped = reads_only && !crate::core::rql::statement_snapshot::in_scope();
+    // As `pgwire::ships_its_text`, whose scan of the text is done above.
+    let shipped = !reads_only && database.replication.is_active();
     let body = Box::pin(run_native_query_body(query, database));
     let body = async move {
         let response = if scoped { crate::core::rql::statement_snapshot::scope(body).await } else { body.await };
@@ -9082,28 +9915,47 @@ async fn run_native_query(query: &str, database: Arc<Database>) -> Vec<u8> {
     if crate::core::statement_clock::current().is_some() {
         return body.await;
     }
-    let clock = crate::core::statement_clock::StatementClock::starting(None);
+    let mut clock = crate::core::statement_clock::StatementClock::starting(None);
+    clock.shipped = shipped;
     crate::core::statement_clock::scope(clock, body).await
 }
 
 async fn run_native_query_body(query: &str, database: Arc<Database>) -> Vec<u8> {
-    if let Some(message) = crate::core::rql::unique_key::exclusion_refusal(query, |name| database.has_table(name)) {
+    // `"A"` is not the column `a` (`rql::exact_names`), as over pgwire.
+    if let Some(message) = crate::core::rql::exact_names::refused(&database, query, &|_| None, &|_| None) {
         return error_response(&message);
     }
     crate::core::rql::functions::read_names(&database).await;
+    let spared = crate::core::rql::exact_names::spared(&database, query, &|_| None);
+    let query = spared.as_deref().unwrap_or(query);
+    let of_groups = match crate::core::rql::outer_aggregates::rewrite_in(&database, query, &|_| None) {
+        Ok(text) => text,
+        Err((_, message)) => return error_response(&message),
+    };
+    let query = of_groups.as_deref().unwrap_or(query);
+    // `b = 1`, `max(b)` with a boolean `b` (`wire_types::refusal`).
+    if let Some((_, message)) = crate::core::rql::wire_types::refusal(&database, query, &|_| None) {
+        return error_response(&message);
+    }
+    let with_collations = match crate::core::rql::collations::rewrite(&database, query, None).await {
+        Ok(text) => text,
+        Err((_, message)) => return error_response(&message),
+    };
+    let query = with_collations.as_deref().unwrap_or(query);
     let rewritten = match crate::pgwire::rewrite_statement_text(&database, query) {
         Ok(text) => text,
         Err((_, message)) => return error_response(&message),
     };
     let stmt = rewritten.as_ref();
     // Enum types in their stored form (`rql::user_types`); their own
-    // statements are the PostgreSQL protocol's.
+    // statements are a session's, which this request has none of.
     if crate::core::rql::user_types::parse_type_statement(stmt).is_some()
         || crate::core::rql::domains::parse_domain_statement(stmt).is_some()
+        || crate::core::rql::collations::parse(stmt).is_some()
     {
         return error_response(
-            "type statements are not supported over the native protocol yet; use the PostgreSQL protocol for this \
-             statement",
+            "a type statement needs a session: send it over a native connection of its own, or over the PostgreSQL \
+             protocol",
         );
     }
     let with_types = match crate::core::rql::user_types::rewrite(&database, stmt, None).await {
@@ -9111,12 +9963,15 @@ async fn run_native_query_body(query: &str, database: Arc<Database>) -> Vec<u8> 
         Err((_, message)) => return error_response(&message),
     };
     let stmt = with_types.as_deref().unwrap_or(stmt);
+    let with_blanks = crate::core::rql::char_blanks::rewrite_in(&database, stmt, &|_| None);
+    let stmt = with_blanks.as_deref().unwrap_or(stmt);
     if let Some(message) = crate::core::rql::assignment::refusal(&database, stmt) {
         return error_response(&message);
     }
     // `CREATE TABLE t (LIKE s …)`, as the PostgreSQL protocol runs it
     // (`rql::create_like`): the table as written out, then its indexes.
-    match crate::core::rql::create_like::expand(&database, stmt, &|name: &str| name.to_string()) {
+    let beside = Box::pin(crate::core::rql::create_like::beside(&database, stmt, None)).await;
+    match crate::core::rql::create_like::expand(&database, stmt, &|name: &str| name.to_string(), &beside) {
         Some(Err((_, message))) => return error_response(&message),
         Some(Ok((text, after))) => {
             let reply = Box::pin(run_native_query_body(&text, database.clone())).await;
@@ -9160,6 +10015,10 @@ async fn run_native_query_body(query: &str, database: Arc<Database>) -> Vec<u8> 
         );
     }
 
+    if let Some(message) = crate::core::rql::lexer_alter::misplaced_in_index(stmt) {
+        return error_response(&message);
+    }
+
     // A unique index is a constraint here, as on pgwire.
     let unique;
     let stmt = match crate::core::rql::lexer_alter::unique_index_as_constraint(stmt) {
@@ -9184,18 +10043,14 @@ async fn run_native_query_body(query: &str, database: Arc<Database>) -> Vec<u8> 
     // A replicating node's peers run the text again, so a write carries the
     // values of its `now()`, `random()` and `gen_random_uuid()`.
     let deterministic;
-    let stmt = if database.replication.is_active() {
-        match crate::core::rql::replicated_values::fold_write(stmt, &database).await {
-            crate::core::rql::replicated_values::Fold::Unchanged => stmt,
-            crate::core::rql::replicated_values::Fold::Rewritten(text) => {
-                crate::core::rql::prepared::note_rewritten();
-                deterministic = text;
-                deterministic.as_str()
-            }
-            crate::core::rql::replicated_values::Fold::Refused(message) => return error_response(&message),
+    let stmt = match crate::core::rql::replicated_values::fold_repeated(stmt, &database).await {
+        crate::core::rql::replicated_values::Fold::Unchanged => stmt,
+        crate::core::rql::replicated_values::Fold::Rewritten(text) => {
+            crate::core::rql::prepared::note_rewritten();
+            deterministic = text;
+            deterministic.as_str()
         }
-    } else {
-        stmt
+        crate::core::rql::replicated_values::Fold::Refused(message) => return error_response(&message),
     };
 
     // `WHERE created_at < NOW()`: the constant parts evaluated once, before
@@ -9208,6 +10063,11 @@ async fn run_native_query_body(query: &str, database: Arc<Database>) -> Vec<u8> 
         crate::core::rql::prepared::note_rewritten();
     }
     let stmt = folded.as_str();
+
+    // A view and a function called in `FROM` are queries by now.
+    if let Some(reason) = crate::core::rql::table_column_lists::too_many_names_in(&database, stmt) {
+        return error_response(&reason);
+    }
 
     // An outer column a subquery names bare, qualified by its relation
     // (`rql::outer_columns`), so the correlated passes below find it.
@@ -9238,7 +10098,14 @@ async fn run_native_query_body(query: &str, database: Arc<Database>) -> Vec<u8> 
     // pgwire opens, commits or replays around them, and a native statement
     // has no such transaction to hand them. The reads share the statement's
     // one snapshot (`run_native_query`), the bodies' included.
-    if crate::core::rql::cte::has_with_clause(stmt) || crate::core::rql::cte::next_derived_table(stmt).is_some() {
+    // (A DELETE whose USING is one runs whole in the engine.)
+    let derived = crate::core::rql::cte::next_derived_table(stmt)
+        .is_some_and(|(start, ..)| !crate::core::rql::cte::is_a_deletes_source(stmt, start));
+    // A set operation too, whose branches may each hold one or a `LATERAL`
+    // item (`rql::set_branches`).
+    let set_operation =
+        crate::core::rql::set_branches::may_be_one(stmt) && crate::core::rql::statement_snapshot::is_read_only(stmt);
+    if set_operation || crate::core::rql::cte::has_with_clause(stmt) || derived {
         if !crate::core::rql::statement_snapshot::is_read_only(stmt) {
             return error_response(
                 "a write with WITH (a CTE) or FROM (SELECT …) (a derived table) is not supported over the native \
@@ -9349,6 +10216,11 @@ async fn run_native_statement(query: &str, database: Arc<Database>) -> Vec<u8> {
         .as_bytes()
         .get(..6)
         .is_some_and(|w| w.eq_ignore_ascii_case(b"UPDATE") || w.eq_ignore_ascii_case(b"DELETE"));
+    // Nor in a DEFAULT, a CHECK or any other expression a table keeps: refused,
+    // as pgwire refuses it.
+    if let Some((code, message)) = crate::core::rql::table_defaults::written_query_refusal(query) {
+        return error_response(&format!("{message} (SQLSTATE {code})"));
+    }
     let flattened;
     let query = if !write
         && (crate::core::rql::subquery::find_in_subquery(query).is_some()
@@ -9403,7 +10275,9 @@ async fn run_native_statement(query: &str, database: Arc<Database>) -> Vec<u8> {
     let read = matches!(query_purpose, crate::core::rql::lexer_s1::QueryPurpose::QueryRows(_));
     // A named owner for the native protocol's statements (§7 Owner;
     // finding L3): never `FROZEN_TX`, and one per statement.
-    let response = execute_as(crate::core::mvcc::owner::OwnerKind::Native, query_purpose, database.clone()).await;
+    let sleeps = read && crate::core::rql::no_from::sleeps_per_row(query);
+    let run = execute_as(crate::core::mvcc::owner::OwnerKind::Native, query_purpose, database.clone());
+    let response = if sleeps { Box::pin(crate::core::cancel::sleeping_after(run)).await } else { run.await };
     if read && let Some(ended) = crate::core::cancel::ended_reading() {
         return error_response(ended);
     }
@@ -9436,6 +10310,15 @@ fn rows_of(response: &[u8]) -> u64 {
         Some(2) => crate::core::row::row::count_serialized_rows(&response[1..]),
         _ => 0,
     }
+}
+
+/// Where a database's `schema_generation` starts: each instance opened in
+/// this process counts from a number of its own, so a database dropped and
+/// created again under its name never repeats a generation the first one had
+/// (a gateway tells the two apart by it, `shard::rshard`).
+fn first_schema_generation() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) << 32
 }
 
 /// Bumps the schema generation when dropped — that is, once the change it

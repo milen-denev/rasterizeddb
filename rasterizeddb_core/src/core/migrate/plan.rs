@@ -258,13 +258,17 @@ fn plan_table(table: &SourceTable, options: &ImportOptions) -> Result<TablePlan,
             if let Some(scale) = types::numeric_scale(column.type_modifier) {
                 let declared_precision = types::numeric_precision(column.type_modifier);
                 if scale >= 0
-                    && declared_precision
-                        .is_some_and(|p| p > i32::from(crate::core::rql::type_modifier::SCALED_SLOT_PRECISION))
+                    && declared_precision.is_some_and(|p| {
+                        // Up to 38 digits, too many places can be asked for
+                        // as text.
+                        (p > i32::from(crate::core::rql::type_modifier::SCALED_SLOT_PRECISION)
+                            || options.wide_numeric != WideNumeric::Text)
+                            && crate::core::rql::type_modifier::numeric_keeps_own_scale(Some((p as u16, scale as u16)))
+                    })
                 {
-                    // Past 38 digits the column keeps each value at its own
-                    // scale, held to the declaration (any scale up to the
-                    // precision): its values are checked as numbers, not as
-                    // units at the scale.
+                    // The column keeps each value at its own scale, held to
+                    // the declaration: its values are checked as numbers, not
+                    // as units at the scale.
                     let precision = declared_precision.unwrap_or_default();
                     mapping.declared = format!("NUMERIC({}, {})", precision, scale);
                 } else if scale >= 0 && scale <= crate::core::rql::type_modifier::MAX_DECIMAL_SCALE as i32
@@ -398,13 +402,15 @@ fn plan_table(table: &SourceTable, options: &ImportOptions) -> Result<TablePlan,
             }
             let name = constraint_name(&key.name, &table.name, &key.columns, &mut used_names);
             let columns = key.columns.join(", ");
-            definitions.push(format!("CONSTRAINT {} UNIQUE ({})", name, columns));
+            let unique = if key.nulls_equal { "UNIQUE NULLS NOT DISTINCT" } else { "UNIQUE" };
+            let when = key.deferral.sql();
+            definitions.push(format!("CONSTRAINT {} {unique} ({}){when}", name, columns));
             drop_constraints.push(format!(
                 "ALTER TABLE {} DROP CONSTRAINT {}",
                 table.name, name
             ));
             add_constraints.push(format!(
-                "ALTER TABLE {} ADD CONSTRAINT {} UNIQUE ({})",
+                "ALTER TABLE {} ADD CONSTRAINT {} {unique} ({}){when}",
                 table.name, name, columns
             ));
         }
@@ -458,6 +464,7 @@ fn plan_table(table: &SourceTable, options: &ImportOptions) -> Result<TablePlan,
                 statement.push_str(" ON UPDATE ");
                 statement.push_str(action);
             }
+            statement.push_str(key.deferral.sql());
             // A key the source never validated may hold rows that break it
             // there too: carried over as it is, enforced on new writes only.
             if !key.validated {
@@ -646,6 +653,7 @@ fn truncate(value: &str) -> String {
 mod tests {
     use super::*;
     use crate::core::migrate::source::{ForeignKey, UniqueKey};
+    use crate::core::rql::foreign_key::Deferral;
 
     fn column(name: &str, type_name: &str, not_null: bool) -> SourceColumn {
         SourceColumn {
@@ -733,13 +741,15 @@ mod tests {
         source.unique_keys = vec![UniqueKey {
             name: "users_email_key".to_string(),
             columns: vec!["email".to_string()],
+            nulls_equal: false,
+            deferral: Deferral::DeferrableImmediate,
         }];
         let plan = plan_one(source);
 
         assert!(plan.create.contains("PRIMARY KEY (id)"), "{}", plan.create);
         assert!(
             plan.create
-                .contains("CONSTRAINT users_email_key UNIQUE (email)"),
+                .contains("CONSTRAINT users_email_key UNIQUE (email) DEFERRABLE"),
             "{}",
             plan.create
         );
@@ -754,7 +764,7 @@ mod tests {
             plan.add_constraints,
             vec![
                 "ALTER TABLE users ADD CONSTRAINT users_pkey PRIMARY KEY (id)",
-                "ALTER TABLE users ADD CONSTRAINT users_email_key UNIQUE (email)",
+                "ALTER TABLE users ADD CONSTRAINT users_email_key UNIQUE (email) DEFERRABLE",
             ]
         );
     }
@@ -777,15 +787,22 @@ mod tests {
             UniqueKey {
                 name: "t_c_key".to_string(),
                 columns: vec!["c".to_string()],
+                nulls_equal: true,
+                deferral: Default::default(),
             },
             UniqueKey {
                 name: "weird-name!".to_string(),
                 columns: vec!["b".to_string()],
+                nulls_equal: false,
+                deferral: Default::default(),
             },
         ];
         let plan = plan_one(source);
 
         assert_eq!(plan.drop_constraints.len(), plan.add_constraints.len());
+        // What the source says of the NULLs of a key comes with it.
+        assert!(plan.create.contains("CONSTRAINT t_c_key UNIQUE NULLS NOT DISTINCT (c)"), "{}", plan.create);
+        assert!(plan.add_constraints.contains(&"ALTER TABLE t ADD CONSTRAINT t_c_key UNIQUE NULLS NOT DISTINCT (c)".to_string()));
         for drop in &plan.drop_constraints {
             let name = drop.rsplit(' ').next().unwrap();
             assert!(
@@ -844,6 +861,7 @@ mod tests {
             validated: true,
             match_full: false,
             on_delete_columns: Vec::new(),
+            deferral: Default::default(),
         }];
         let plan = plan_one(source);
         assert_eq!(
@@ -874,6 +892,7 @@ mod tests {
             validated: false,
             match_full: false,
             on_delete_columns: Vec::new(),
+            deferral: Default::default(),
         }];
         let plan = plan_one(source);
         assert_eq!(
@@ -901,13 +920,14 @@ mod tests {
             validated: true,
             match_full: true,
             on_delete_columns: vec!["b".to_string()],
+            deferral: Deferral::DeferrableDeferred,
         }];
         let plan = plan_one(source);
         assert_eq!(
             plan.foreign_keys,
             vec![
                 "ALTER TABLE child ADD CONSTRAINT fk FOREIGN KEY (a, b) REFERENCES parent (x, y) MATCH FULL \
-                 ON DELETE SET NULL (b) ON UPDATE CASCADE"
+                 ON DELETE SET NULL (b) ON UPDATE CASCADE DEFERRABLE INITIALLY DEFERRED"
             ]
         );
         assert!(!plan.notes.iter().any(|n| n.contains("fk")), "{:?}", plan.notes);
@@ -946,10 +966,9 @@ mod tests {
     }
 
     #[test]
-    fn a_numeric_finer_than_the_storage_holds_is_refused_up_front() {
+    fn a_numeric_finer_than_the_units_hold_is_declared_as_it_was() {
         let mut c = column("amount", "numeric", false);
-        // Past `MAX_DECIMAL_SCALE`, which a column of 38 digits or fewer
-        // cannot hold.
+        // Past `MAX_DECIMAL_SCALE`: kept at each value's own scale.
         let scale = crate::core::rql::type_modifier::MAX_DECIMAL_SCALE as i32 + 1;
         c.type_modifier = ((38 << 16) | scale) + 4;
         c.formatted_type = format!("numeric(38,{})", scale);
@@ -958,9 +977,9 @@ mod tests {
             notes: Vec::new(),
         };
 
-        let error = plan(&schema, &ImportOptions::default()).unwrap_err();
-        assert!(error.contains("decimal places"), "{}", error);
-        assert!(error.contains("--pg-import-wide-numeric text"), "{}", error);
+        let planned = plan(&schema, &ImportOptions::default()).expect("numeric(38,31) is a number");
+        let mapping = &planned.tables[0].columns[0].mapping;
+        assert_eq!((mapping.declared.clone(), mapping.decimal_scale), (format!("NUMERIC(38, {scale})"), None));
 
         let options = ImportOptions {
             wide_numeric: WideNumeric::Text,

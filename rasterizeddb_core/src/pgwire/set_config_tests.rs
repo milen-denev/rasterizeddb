@@ -433,13 +433,22 @@ async fn the_native_protocol_answers_set_config() {
         // 3 begins an error.
         assert_ne!(answer.first(), Some(&3), "{sql}: {}", String::from_utf8_lossy(&answer));
     }
-    // PostgreSQL keeps the role for the next statement; an autocommit native
-    // statement leaves nothing behind, so it is not answered as set.
+    // The connection's next statement finds the role, as over pgwire.
     let mut s = session(&db);
     ok(&db, &mut s, "CREATE ROLE bob LOGIN PASSWORD 'pw'").await;
     let answer = native.run_alone("SELECT set_config('role', 'bob', false)").await;
+    assert_ne!(answer.first(), Some(&3), "{}", String::from_utf8_lossy(&answer));
+    let answer = native.run_alone("SELECT current_user").await;
+    assert!(String::from_utf8_lossy(&answer).contains("bob"), "{}", String::from_utf8_lossy(&answer));
+    // A connection many callers share keeps nothing, and says so.
+    let shared = NativeSession::new(db.clone(), "rasterized", true, true, true);
+    let answer = shared.run_alone("SELECT set_config('role', 'bob', false)").await;
     assert_eq!(answer.first(), Some(&3));
     assert!(String::from_utf8_lossy(&answer).contains("0A000"));
+    // One made for the statement alone is no loss: refused when the empty
+    // value it leaves behind counted as a setting.
+    let answer = shared.run_alone("SELECT set_config('app.org', '7', true), current_setting('app.org')").await;
+    assert_ne!(answer.first(), Some(&3), "{}", String::from_utf8_lossy(&answer));
 }
 
 // setconfig-11
@@ -508,4 +517,85 @@ async fn no_setting_lifts_a_tenants_statement_timeout() {
     ok(&db, &mut s, "SET statement_timeout = 0").await;
     s.state.tenant_timeout_ms = Some(100);
     fails(&db, &mut s, "SELECT pg_sleep(5)", "57014").await;
+}
+
+/// `DateStyle`, `client_encoding` and `work_mem` do nothing here, and a value
+/// that is none is refused as PostgreSQL refuses it, however it is set. It
+/// was acknowledged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_value_that_is_none_is_refused_for_a_setting_that_does_nothing() {
+    let db = db().await;
+    let mut s = session(&db);
+    for sql in [
+        "SET DateStyle = 'ISO, MDY'",
+        "SET datestyle TO iso, dmy",
+        "SET client_encoding TO 'UTF8'",
+        "SET client_encoding = 'utf-8'",
+        "SET NAMES 'utf8'",
+        "SET work_mem = '64MB'",
+        "SELECT set_config('datestyle', 'ISO', false)",
+        "RESET client_encoding",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    for sql in [
+        "SET DateStyle = 'bogus'",
+        "SET client_encoding TO 'bogus'",
+        "SET NAMES 'bogus'",
+        "SET work_mem = 'lots'",
+        "SET SESSION work_mem = 1",
+        // Outside a block, where it sets nothing.
+        "SET LOCAL work_mem = 'lots'",
+        "SELECT set_config('work_mem', 'lots', false)",
+        "SELECT set_config('datestyle', 'bogus', true)",
+    ] {
+        fails(&db, &mut s, sql, "22023").await;
+    }
+    assert_eq!(row(&db, &mut s, "SHOW work_mem").await, "64MB");
+    ok(&db, &mut s, "BEGIN").await;
+    fails(&db, &mut s, "SET LOCAL client_encoding = 'bogus'", "22023").await;
+    fails(&db, &mut s, "SELECT 1", "25P02").await;
+    ok(&db, &mut s, "ROLLBACK").await;
+}
+
+/// `EXPLAIN EXECUTE` shows the plan of the prepared statement with its
+/// arguments, and with `ANALYZE` runs it. It said `Utility statement:
+/// execute`, and ran nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_explained_execute_is_the_prepared_statements() {
+    let db = db().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE ex1 (id INT PRIMARY KEY, n INT)").await;
+    ok(&db, &mut s, "PREPARE q(int) AS SELECT n FROM ex1 WHERE id = $1").await;
+    ok(&db, &mut s, "PREPARE i(int, int) AS INSERT INTO ex1 VALUES ($1, $2)").await;
+    assert_eq!(row(&db, &mut s, "EXPLAIN EXECUTE q(1)").await, "Scan on ex1");
+    assert_eq!(row(&db, &mut s, "EXPLAIN EXECUTE i(1, 2)").await, "Insert on ex1");
+    assert_eq!(row(&db, &mut s, "SELECT count(*) FROM ex1").await, "0");
+    assert_eq!(row(&db, &mut s, "EXPLAIN (ANALYZE) EXECUTE i(1, 2);").await, "Insert on ex1");
+    assert_eq!(row(&db, &mut s, "EXECUTE q(1)").await, "2");
+    let json = row(&db, &mut s, "EXPLAIN (ANALYZE, FORMAT JSON) EXECUTE q(1)").await;
+    assert!(json.contains("\"Actual Rows\": 1"), "{json}");
+    fails(&db, &mut s, "EXPLAIN EXECUTE nosuch", "26000").await;
+    fails(&db, &mut s, "EXPLAIN EXECUTE q", "42601").await;
+    // Only a query or a write is prepared, so none runs itself.
+    for body in ["EXECUTE own", "EXPLAIN EXECUTE own", "/* a */ EXECUTE own", "COPY (EXECUTE own) TO STDOUT"] {
+        fails(&db, &mut s, &format!("PREPARE own AS {body}"), "42601").await;
+        fails(&db, &mut s, "EXECUTE own", "26000").await;
+        fails(&db, &mut s, "EXPLAIN EXECUTE own", "26000").await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_function_whose_name_is_part_of_another_is_not_called() {
+    let db = db().await;
+    let mut s = session(&db);
+    // `nt` is in `current_setting`; the second statement is asyncpg's.
+    ok(&db, &mut s, "CREATE FUNCTION nt(a int) RETURNS int LANGUAGE sql AS 'SELECT a'").await;
+    ok(&db, &mut s, "SET application_name = 'one'").await;
+    assert_eq!(
+        row(&db, &mut s, "SELECT current_setting('application_name') AS cur, set_config('application_name', 'two', false) AS new").await,
+        "one|two"
+    );
+    assert_eq!(row(&db, &mut s, "SELECT current_setting('jit') AS cur, set_config('jit', 'off', false) AS new").await, "off|off");
+    assert_eq!(row(&db, &mut s, "SELECT 'nt(1)' AS cur, set_config('jit', 'off', false) AS new").await, "nt(1)|off");
 }

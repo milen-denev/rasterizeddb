@@ -127,6 +127,27 @@ test('reads go to a replica only when asked', { skip }, async () => {
   }
 });
 
+test('inet, cidr and SHOW SESSIONS come back whole', { skip }, async () => {
+  const { rows } = await db.query({ sql: "SELECT inet '10.0.0.1' AS a, inet '2001:db8::1/64' AS b, cidr '10.1.2.3/32' AS c" });
+  assert.deepEqual(rows, [{ a: '10.0.0.1', b: '2001:db8::1/64', c: '10.1.2.3/32' }]);
+  // DESCRIBE once named one column of thirteen, and reading the row threw.
+  const sessions = await db.query({ sql: 'SHOW SESSIONS' });
+  assert.equal(sessions.columns.length, 13);
+  assert.ok(sessions.rows.length >= 1);
+  assert.equal(Object.keys(sessions.rows[0]).length, 13);
+});
+
+test("one caller's settings are not the next caller's", { skip }, async () => {
+  const own = connect({ socket: (await trustServer()).socket, pool: { multiplex: false, max: 1 } });
+  try {
+    const before = (await own.query({ sql: 'SHOW search_path' })).rows;
+    await own.query({ sql: 'SET search_path = elsewhere' });
+    assert.deepEqual((await own.query({ sql: 'SHOW search_path' })).rows, before);
+  } finally {
+    await own.close();
+  }
+});
+
 test('the server version', { skip }, async () => {
   const v = await db.serverVersion();
   assert.match(v.version, /^\d+\.\d+\.\d+$/);
@@ -241,5 +262,27 @@ test("Kysely's migrator takes its lock and runs each migration once", { skip }, 
     assert.ok(!cols.rows.some((c) => c.column_name === 'age'));
   } finally {
     await k.destroy();
+  }
+});
+
+test('a connection that closes before the column names came leaves no rejection behind', { skip }, async () => {
+  const unhandled = [];
+  const note = (e) => unhandled.push(e);
+  const describe = Client.prototype.describe;
+  const db = connect({ socket: (await trustServer()).socket });
+  process.on('unhandledRejection', note);
+  try {
+    await db.query(sql`CREATE TABLE late_names (n TEXT)`);
+    // The names are asked for beside the statement; here that answer fails after the statement's own came.
+    Client.prototype.describe = function (...a) {
+      return describe.apply(this, a).then(() => new Promise((_, no) => setTimeout(() => no(new Error('connection closed')), 20)));
+    };
+    assert.equal((await db.query(sql`INSERT INTO late_names VALUES (${'x'})`)).affected, 1);
+    await new Promise((r) => setTimeout(r, 60));
+    assert.deepEqual(unhandled, []);
+  } finally {
+    Client.prototype.describe = describe;
+    process.off('unhandledRejection', note);
+    await db.close();
   }
 });

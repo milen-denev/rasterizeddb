@@ -17,7 +17,7 @@ use crate::theme;
 use super::{framed, section_label, small_button};
 
 pub fn view(studio: &Studio) -> Element<'_, Message> {
-    let reload = Some(small_button("RELOAD", Some(Message::ReloadBranches)));
+    let reload = Some(small_button("REFRESH   F5", Some(Message::ReloadBranches)));
     let Some(snapshot) = &studio.branches else {
         return framed(
             "BRANCHES",
@@ -40,7 +40,7 @@ pub fn view(studio: &Studio) -> Element<'_, Message> {
     framed(
         "BRANCHES",
         reload,
-        scrollable(body).height(Fill).style(theme::scroller).into(),
+        scrollable(body).spacing(8).height(Fill).style(theme::scroller).into(),
     )
 }
 
@@ -131,17 +131,8 @@ fn create_form(studio: &Studio) -> Element<'_, Message> {
                 ]
                 .spacing(4),
                 value,
-                column![
-                    Space::new().height(15),
-                    super::toggle("Keep a merge base", form.keep_base, Message::BranchKeepBase),
-                ],
-                column![
-                    Space::new().height(15),
-                    super::primary_button(
-                        "CREATE BRANCH",
-                        statement.is_ok().then_some(Message::CreateBranch)
-                    ),
-                ],
+                container(super::toggle("Keep a merge base", form.keep_base, Message::BranchKeepBase)).padding([4, 0]),
+                super::primary_button("CREATE BRANCH", statement.is_ok().then_some(Message::CreateBranch)),
             ]
             .spacing(8)
             .align_y(iced::alignment::Vertical::Bottom),
@@ -179,7 +170,7 @@ fn branches<'a>(studio: &'a Studio, snapshot: &'a BranchesSnapshot) -> Element<'
     // any window narrower than the whole grid.
     let columns = vec![
         super::GridColumn::new("branch", "BRANCH", 140.0),
-        super::GridColumn::new("actions", "", 330.0).unsortable(),
+        super::GridColumn::new("actions", "CHANGE", 330.0).unsortable(),
         super::GridColumn::new("parent", "PARENT", 110.0),
         super::GridColumn::new("point", "POINT", 140.0),
         super::GridColumn::new("method", "METHOD", 70.0),

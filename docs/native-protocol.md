@@ -58,9 +58,13 @@ An answer's first byte says what follows:
 | 0 | done; optionally a `u64` count |
 | 1 | a `u64` count of rows affected |
 | 2 | rows, back to back |
-| 3 | an error: its message, ending in ` (SQLSTATE xxxxx)` when the server knew a code |
+| 3 | an error: its message, ending in ` (SQLSTATE xxxxx)` when the server knew a code. A gateway's own errors begin with the code instead: `57P03: message` |
 | 4 | PostgreSQL backend messages (the simple-query form, below) |
 | 5 | notices, then one of 0 to 3 (only on a connection that asked for them) |
+
+The message of a broken key or check ends with the key or the row, as much of it as the role may
+read: `…"t_pkey": key (id)=(1) already exists (SQLSTATE 23505)`,
+`…"t_n_check": failing row contains (3, -1) (SQLSTATE 23514)`.
 
 A row is `[u32 payload length]`, then per column `[u64 size][u64 schema id][data][u8 type tag]`.
 There are **no column names**: column *i* is item *i* of the select list. Tags and their data, all
@@ -84,13 +88,14 @@ supported" and carries on as before.
 | `\x01DATABASE;<name>` | simple-query form | Selects the database of a connection that ran no login exchange. Only before the connection's first statement. |
 | `\x01ROLE;<role>[\x1f<database>]` | simple-query form | Names the role a trust connection runs as (and optionally its database). Only before the first statement. |
 | `\x01NOTICES;` | simple-query form | From here on, an answer that has notices carries them (answer 5). |
+| `\x01APPLICATION;<name>` | simple-query form | What the client calls itself: the connection's `application_name` in `pg_stat_activity`, its first 63 bytes, until a `SET` (`rastcp` when it never says). Once, before the first statement. New in 1.3.0; `Client::connect_named` in the Rust client. |
 | `\x01EXEC;…` | as a statement | A statement's text and its values apart (below). |
 | `\x01SIMPLE[:options];<statements>` | answer 4 | The simple-query form (below). |
 | `\x01CANCEL;<token>` | simple-query form, tag `CANCEL 1` or `CANCEL 0` | Stops the statement running under `<token>` (a simple query's `cancel=<token>`, or a cancelable request's), for the same user. |
 | `\x01CANCELABLE:<token>;<request>` | as the request it wraps | A statement, or its `EXEC` form, that a `CANCEL` can stop (below). |
 | `\x01DESCRIBE;<statement>` | simple-query form | Names a statement's result columns without running it (below). |
 
-Setup requests (`DATABASE` or `ROLE`, then `NOTICES`) go out after the login and before anything else,
+Setup requests (`DATABASE` or `ROLE`, then `APPLICATION` if the client was given a name, then `NOTICES`) go out after the login and before anything else,
 on every connection a client opens, reconnects included. On `rastcp/2` they are ordinary frames with id 0.
 
 ### `\x01EXEC;` — text and values apart
@@ -125,6 +130,33 @@ know refuses the request.
 On `rastcp/1` a block opened here, or by a native `BEGIN`, lasts until it is ended: native statements
 and simple queries on the connection all run inside it. On `rastcp/2` a block must end in the request
 that began it.
+
+A message `S` (ParameterStatus: a name and a value, each ending in a NUL) may stand anywhere in an
+answer of this form, the answers to `NOTICES`, `DATABASE` and `ROLE` included, and holds for the
+connection. A client ignores a name it does not know. One is defined: `rdb.refusals` = `exact`, from a
+gateway whose `57P03` always means that nothing of the statement ran. Without it `57P03` may also
+stand for a statement whose fate is not known, so a client runs it again only when it saw the message
+(the clients' "safe to retry": `safeToRetry`, `IsSafeToRetry`, `is_safe_to_retry()`).
+
+### The session
+
+A `rastcp/1` connection is one session: settings, a role taken with `SET ROLE`, prepared statements,
+advisory locks and temporary tables last from one request to the next, in either form of request. They
+end with `RESET`, `DISCARD ALL` or the connection. A `SET` made inside a block ends with the block, even
+on `COMMIT`; a prepared statement, a temporary table and a session's advisory lock do not. So a pool
+sends `DISCARD ALL`, or closes the connection, when a statement changed the session, before it lends the
+connection to another caller. The Rust, JavaScript and .NET clients close it.
+
+A `rastcp/2` connection keeps nothing but its temporary tables between requests. A request whose one
+statement would only matter to the next (`SET`, `PREPARE`, `pg_advisory_lock`) is refused with `0A000`,
+and nothing is kept of it. `EXPLAIN` answers on both.
+
+`LISTEN` and `COPY … FROM STDIN` are refused with `0A000` on both. A session ended by
+`pg_terminate_backend` answers `57P01` to every request; the client opens a new connection.
+
+Behind a gateway a connection outlives a restart of its shard, with its settings and its `PREPARE`d
+statements. One that had a temporary table or sequence, an advisory lock or a `WITH HOLD` cursor is closed instead
+(`57P01`; `session_state_lost`, [gateway.md](gateway.md)).
 
 ### `\x01CANCELABLE:` — a native statement that can be stopped
 

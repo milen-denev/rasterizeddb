@@ -74,7 +74,7 @@ async fn foreign_keys_are_refused_cascaded_or_emptied_together() {
     run(&c, "INSERT INTO sr VALUES (2, 1), (3, 2)").await;
     run(&c, "DELETE FROM sr").await;
     assert_eq!(rows(&c, "SELECT count(*) FROM sr").await, ["0"]);
-    assert_eq!(code(&c, "DELETE FROM rr WHERE id = 2").await, "23503");
+    assert_eq!(code(&c, "DELETE FROM rr WHERE id = 2").await, "23001");
     run(&c, "TRUNCATE rr").await;
     assert_eq!(rows(&c, "SELECT count(*) FROM rr").await, ["0"]);
 

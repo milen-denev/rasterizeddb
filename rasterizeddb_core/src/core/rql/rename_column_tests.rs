@@ -357,6 +357,7 @@ async fn a_rename_onto_a_name_with_a_leftover_default_does_not_inherit_it() {
         &crate::core::rql::column_default::ColumnDefault {
             column: "c".to_string(),
             expression: "5".to_string(),
+            written: None,
             is_deleted: false,
             identity: None,
         },
@@ -438,6 +439,8 @@ async fn a_renamed_table_takes_the_serial_of_a_renamed_column() {
             "the new table took over the renamed table's counter"
         );
         assert_eq!(ints(&db, "SELECT c FROM s2 WHERE b = 3").await, vec![Some(3)]);
+        // A clean stop: a kill may skip ids.
+        let _ = db.seal_for_shutdown(std::time::Duration::from_secs(10)).await;
         drop(db);
     }
     let db = open(dir.path()).await;
@@ -598,6 +601,7 @@ async fn seed_leftover_default(db: &Arc<Database>, table: &str, column: &str, ex
         &crate::core::rql::column_default::ColumnDefault {
             column: column.to_string(),
             expression: expression.to_string(),
+            written: None,
             is_deleted: false,
             identity: None,
         },

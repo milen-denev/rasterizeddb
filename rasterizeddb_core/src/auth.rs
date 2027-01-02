@@ -208,6 +208,16 @@ pub(crate) fn fill_random(out: &mut [u8]) {
     aws_lc_rs::rand::fill(out).expect("AWS-LC's random generator failed");
 }
 
+/// Seeds the generator behind [`fill_random`] on a thread of its own. AWS-LC
+/// gathers the seed when the first random byte is asked for, 30 to 80 ms once
+/// per process, and that was the first login's to wait for.
+pub fn seed_random_early() {
+    let started = std::thread::Builder::new().name("random-seed".to_string()).spawn(|| fill_random(&mut [0u8; 32]));
+    if let Err(e) = started {
+        log::debug!("The random generator is seeded at its first use: {e}");
+    }
+}
+
 /// A nonce built from the printable ASCII SCRAM allows, excluding `,`.
 fn make_nonce() -> String {
     const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
@@ -754,6 +764,21 @@ pub struct Role {
 }
 
 impl Role {
+    /// A digest of the role's credentials and attributes, never 0; `None`
+    /// without a SCRAM verifier. Each verifier has a random salt of its own,
+    /// so a role of a dropped database is told from the role of the same name
+    /// in the database that has the name now, while one in a branch that was
+    /// reset or promoted is the same. For this process only.
+    pub(crate) fn login_identity(&self) -> Option<u64> {
+        use std::hash::{Hash, Hasher};
+        let Some(Verifier::Scram { iterations, salt, stored_key, server_key }) = &self.verifier else {
+            return None;
+        };
+        let mut digest = std::hash::DefaultHasher::new();
+        (iterations, salt, stored_key, server_key, self.can_login, self.is_superuser).hash(&mut digest);
+        Some(digest.finish().max(1))
+    }
+
     /// The `INSERT` that stores this role.
     pub fn insert_statement(&self) -> String {
         format!(
@@ -929,6 +954,35 @@ pub async fn all_roles(database: &rclite::Arc<crate::core::database::Database>) 
         .collect()
 }
 
+/// The name of every role transaction `tx` sees, and whether it is a
+/// superuser; `None` when the catalogue could not be read.
+pub(crate) fn roles_in(
+    database: &rclite::Arc<crate::core::database::Database>,
+    tx: Option<crate::core::mvcc::TxId>,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<std::collections::HashMap<String, bool>>> + Send>> {
+    use crate::core::rql::{executor, lexer_s1::recognize_query_purpose};
+    let database = database.clone();
+    Box::pin(async move {
+        if !database.has_table(ROLE_TABLE) {
+            return None;
+        }
+        let purpose = recognize_query_purpose(&format!("SELECT name, is_superuser FROM {ROLE_TABLE}"))?;
+        let response = match tx {
+            Some(tx) => executor::execute_in_txn(purpose, database, tx).await,
+            None => executor::execute_as(crate::core::mvcc::owner::OwnerKind::Auth, purpose, database).await,
+        };
+        if response.first() != Some(&2) {
+            return None;
+        }
+        let rows = crate::core::row::row::vec_into_rows(&response[1..]).ok()?;
+        let roles = rows.iter().filter_map(|row| {
+            let name = std::str::from_utf8(row.columns.first()?.data.into_slice()).ok()?.to_string();
+            Some((name, row.columns.get(1).is_some_and(|c| c.data.into_slice().first().copied().unwrap_or(0) != 0)))
+        });
+        Some(roles.collect())
+    })
+}
+
 /// What every login with an md5 verifier is told and logged (RD3): md5 is
 /// still accepted where it is configured, but a stolen verifier logs in as
 /// the role (it is the password's equivalent), and SCRAM is the default for
@@ -983,6 +1037,7 @@ pub async fn trust_login(
     if customer {
         return Err(format!("role \"{user}\" does not exist"));
     }
+    note_trust(database.id, bootstrap_user);
     if all_roles(database).await.is_empty() {
         return Ok(true);
     }
@@ -990,6 +1045,50 @@ pub async fn trust_login(
         return Ok(true);
     }
     Err(format!("role \"{user}\" does not exist"))
+}
+
+/// The databases, by `Database::id`, that names without a role have logged
+/// in to under `trust`, each with the bootstrap role's name where the
+/// listener has one.
+static TRUSTED: std::sync::LazyLock<parking_lot::RwLock<std::collections::HashMap<u64, Option<String>>>> =
+    std::sync::LazyLock::new(Default::default);
+
+fn note_trust(database: u64, bootstrap_user: Option<&str>) {
+    let known = |kept: Option<&Option<String>>| kept.is_some_and(|b| b.is_some() || bootstrap_user.is_none());
+    if !known(TRUSTED.read().get(&database)) {
+        TRUSTED.write().insert(database, bootstrap_user.map(str::to_string));
+    }
+}
+
+/// Whether `name`, the owner of an object, is a superuser: its role is one
+/// or, where names log in without a role, it is what [`trust_login`] makes an
+/// administrator of. Any other name with no role is not, a dropped role's
+/// too, nor is any when the roles cannot be read.
+pub async fn is_superuser(
+    database: &rclite::Arc<crate::core::database::Database>,
+    name: &str,
+    tx: Option<crate::core::mvcc::TxId>,
+) -> bool {
+    use crate::core::rql::{executor, lexer_s1::recognize_query_purpose};
+    if let Some(role) = lookup_role_in(database, name, tx).await {
+        return role.is_superuser;
+    }
+    let Some(bootstrap) = TRUSTED.read().get(&database.id).cloned() else { return false };
+    if !database.has_table(ROLE_TABLE) {
+        return true;
+    }
+    // Read again, all of them: a lookup that failed found nobody either.
+    let Some(purpose) = recognize_query_purpose(&format!("SELECT name FROM {ROLE_TABLE}")) else { return false };
+    let response = match tx {
+        Some(tx) => executor::execute_in_txn(purpose, database.clone(), tx).await,
+        None => executor::execute_as(crate::core::mvcc::owner::OwnerKind::Auth, purpose, database.clone()).await,
+    };
+    if response.first() != Some(&2) {
+        return false;
+    }
+    let Ok(rows) = crate::core::row::row::vec_into_rows(&response[1..]) else { return false };
+    let is_named = |row: &crate::core::row::row::Row| row.columns.first().is_some_and(|c| c.data.into_slice() == name.as_bytes());
+    rows.is_empty() || (bootstrap.as_deref() == Some(name) && !rows.iter().any(is_named))
 }
 
 /// Before the first `CREATE ROLE` of a `trust` server: makes the name the
@@ -1041,7 +1140,7 @@ pub async fn remove_roles(
         if lookup_role(database, name).await.is_none() {
             continue;
         }
-        execute_role_statement(database, RoleStatement::Drop { name: name.to_string(), if_exists: true }, method).await?;
+        execute_role_statement(database, RoleStatement::Drop { names: vec![name.to_string()], if_exists: true }, method).await?;
     }
     Ok(())
 }
@@ -1379,8 +1478,17 @@ pub enum RoleStatement {
         param: String,
         value: Option<String>,
     },
+    /// `ALTER DATABASE d SET p = v`, `RESET p`, `RESET ALL`, as
+    /// `SetConfig`: what every role's sessions in the database start with.
+    /// `ALTER ROLE ALL SET …` (`name` None) says the same, since a role
+    /// belongs to one database here.
+    DatabaseConfig {
+        name: Option<String>,
+        param: String,
+        value: Option<String>,
+    },
     Drop {
-        name: String,
+        names: Vec<String>,
         if_exists: bool,
     },
 }
@@ -1407,7 +1515,9 @@ impl RoleStatement {
             RoleStatement::AlterPassword { .. }
             | RoleStatement::Alter { .. }
             | RoleStatement::Rename { .. }
-            | RoleStatement::SetConfig { .. } => "ALTER ROLE",
+            | RoleStatement::SetConfig { .. }
+            | RoleStatement::DatabaseConfig { name: None, .. } => "ALTER ROLE",
+            RoleStatement::DatabaseConfig { .. } => "ALTER DATABASE",
             RoleStatement::Drop { .. } => "DROP ROLE",
         }
     }
@@ -1418,6 +1528,10 @@ impl RoleStatement {
 /// Kept out of `rdb_roles`, whose four columns every catalogue already has,
 /// so no catalogue is migrated; `DROP ROLE` clears them with its grants.
 pub const ROLE_ATTR_RELATION: &str = "@attr";
+
+/// Who holds the `ALTER DATABASE … SET` rows of [`ROLE_ATTR_RELATION`], in
+/// the place of a role.
+pub const DATABASE_SETTINGS: &str = "@database";
 
 /// One token of a role statement: a keyword or bare name (`Word`, as
 /// written), a quoted name, a string literal's value, a number, or
@@ -1473,7 +1587,7 @@ fn role_tokens(sql: &str) -> Result<Vec<RoleTok>, String> {
         } {
             // A comment runs to the end of its line.
             for n in chars.by_ref() {
-                if n == '\n' {
+                if matches!(n, '\n' | '\r') {
                     break;
                 }
             }
@@ -1655,7 +1769,13 @@ pub fn parse_role_statement(sql: &str) -> Option<Result<RoleStatement, String>> 
     let mut words = trimmed.split_whitespace();
     let verb = words.next()?.to_ascii_uppercase();
     let noun = words.next()?.to_ascii_uppercase();
-    if !matches!(verb.as_str(), "CREATE" | "ALTER" | "DROP") || !(noun == "ROLE" || noun == "USER") {
+    if !matches!(verb.as_str(), "CREATE" | "ALTER" | "DROP") {
+        return None;
+    }
+    if verb == "ALTER" && noun == "DATABASE" {
+        return parse_database_settings(trimmed);
+    }
+    if !(noun == "ROLE" || noun == "USER") {
         return None;
     }
     let tokens = match role_tokens(trimmed) {
@@ -1700,7 +1820,11 @@ pub fn parse_role_statement(sql: &str) -> Option<Result<RoleStatement, String>> 
                 ));
             }
             if is_word(rest.get(1), "SET") || is_word(rest.get(1), "RESET") {
-                return Some(role_set_config(name, &rest[1..]));
+                let set = role_set_config(name, &rest[1..]);
+                if is_word(rest.first(), "ALL") {
+                    return Some(set.map(|s| for_the_database(s, None)));
+                }
+                return Some(set);
             }
             let options = match role_options(&rest[1..]) {
                 Ok(options) => options,
@@ -1720,13 +1844,18 @@ pub fn parse_role_statement(sql: &str) -> Option<Result<RoleStatement, String>> 
         _ => {
             let if_exists = is_word(rest.first(), "IF") && is_word(rest.get(1), "EXISTS");
             let at = if if_exists { 2 } else { 0 };
-            let Some(name) = role_name(rest.get(at)) else {
-                return Some(Err("DROP ROLE names no role".to_string()));
-            };
-            if rest.len() > at + 1 {
-                return Some(Err("DROP ROLE drops one role at a time here".to_string()));
+            let mut names = Vec::new();
+            for (i, tok) in rest.iter().skip(at).enumerate() {
+                match (i % 2, role_name(Some(tok))) {
+                    (0, Some(name)) => names.push(name),
+                    (1, None) if *tok == RoleTok::Punct(',') => {}
+                    _ => return Some(Err("syntax error in DROP ROLE: a list of role names was expected".to_string())),
+                }
             }
-            Some(Ok(RoleStatement::Drop { name, if_exists }))
+            if names.is_empty() || rest.last() == Some(&RoleTok::Punct(',')) {
+                return Some(Err("DROP ROLE names no role".to_string()));
+            }
+            Some(Ok(RoleStatement::Drop { names, if_exists }))
         }
     }
 }
@@ -1788,6 +1917,34 @@ pub async fn role_attrs(
     out
 }
 
+/// `ALTER DATABASE d SET|RESET …` of a setting. `None` for every other
+/// `ALTER DATABASE` (`SET TABLESPACE` among them), which is not ours.
+fn parse_database_settings(sql: &str) -> Option<Result<RoleStatement, String>> {
+    // One that names no such word is not read any further.
+    if !sql.split_whitespace().any(|w| w.eq_ignore_ascii_case("SET") || w.eq_ignore_ascii_case("RESET")) {
+        return None;
+    }
+    let tokens = role_tokens(sql).ok()?;
+    let rest = tokens.get(2..)?;
+    if !(is_word(rest.get(1), "SET") || is_word(rest.get(1), "RESET")) || is_word(rest.get(2), "TABLESPACE") {
+        return None;
+    }
+    let name = match rest.first()? {
+        RoleTok::Word(w) => w.to_ascii_lowercase(),
+        RoleTok::Quoted(w) => w.clone(),
+        _ => return None,
+    };
+    Some(role_set_config(name.clone(), &rest[1..]).map(|s| for_the_database(s, Some(name))))
+}
+
+/// A setting read as a role's, as the database's.
+fn for_the_database(statement: RoleStatement, name: Option<String>) -> RoleStatement {
+    match statement {
+        RoleStatement::SetConfig { param, value, .. } => RoleStatement::DatabaseConfig { name, param, value },
+        other => other,
+    }
+}
+
 /// Whether `actor`, no superuser, may run `statement` (roles plan R2): a
 /// role changes its own password; a CREATEROLE role creates, alters and
 /// drops roles that are not superusers, and gives none SUPERUSER.
@@ -1828,8 +1985,17 @@ pub async fn role_statement_permitted(
         }
         RoleStatement::AlterPassword { name, .. }
         | RoleStatement::Rename { name, .. }
-        | RoleStatement::SetConfig { name, .. }
-        | RoleStatement::Drop { name, .. } => name,
+        | RoleStatement::SetConfig { name, .. } => name,
+        RoleStatement::Drop { names, .. } => {
+            for target in names {
+                if lookup_role_in(database, target, tx).await.is_some_and(|r| r.is_superuser) {
+                    return Err(format!("permission denied: only a superuser can alter or drop the superuser \"{target}\""));
+                }
+            }
+            return Ok(());
+        }
+        // Its owner's, who is CREATEROLE.
+        RoleStatement::DatabaseConfig { .. } => return Ok(()),
     };
     if lookup_role_in(database, target, tx).await.is_some_and(|r| r.is_superuser) {
         return Err(format!("permission denied: only a superuser can alter or drop the superuser \"{target}\""));
@@ -1868,30 +2034,10 @@ pub async fn role_may_connect(
     superuser: bool,
     by_password: bool,
 ) -> Result<Option<u64>, (&'static str, String)> {
-    if superuser {
-        return Ok(None);
+    match superuser {
+        true => Ok(None),
+        false => Ok(may_open(database, role, by_password).await?.conn_limit),
     }
-    // CONNECT on the database, PUBLIC's until `REVOKE CONNECT ON DATABASE …
-    // FROM PUBLIC`. An ACL that cannot be read refuses, as every privilege
-    // check here fails closed.
-    match crate::core::rql::privileges::load_shared(database, None).await {
-        Ok(rows) if crate::core::rql::privileges::may_use_database(&rows, role, "CONNECT") => {}
-        Ok(_) => {
-            return Err((
-                "42501",
-                format!("permission denied for database \"{}\": role \"{role}\" does not have CONNECT privilege", database.name),
-            ));
-        }
-        Err(e) => return Err(("42501", format!("permission denied for database \"{}\": {e}", database.name))),
-    }
-    let attrs = role_attrs(database, role, None).await;
-    if by_password
-        && let Some(until) = attrs.valid_until_us
-        && std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_micros() as i64) > until
-    {
-        return Err(("28P01", format!("password authentication failed for user \"{role}\"")));
-    }
-    Ok(attrs.conn_limit)
 }
 
 /// Admits a session that authenticated as `role` (roles plan R2): refused
@@ -1916,6 +2062,37 @@ pub async fn admit_role_login(
     Ok(RoleSlot(Some(key)))
 }
 
+/// Whether `role`, no superuser, may open a session in `database` now: it has
+/// CONNECT, and is within its `VALID UNTIL` when a password was proven. Its
+/// attributes, or SQLSTATE and message.
+pub(crate) async fn may_open(
+    database: &rclite::Arc<crate::core::database::Database>,
+    role: &str,
+    by_password: bool,
+) -> Result<StoredAttrs, (&'static str, String)> {
+    // CONNECT on the database, PUBLIC's until `REVOKE CONNECT ON DATABASE …
+    // FROM PUBLIC`. An ACL that cannot be read refuses, as every privilege
+    // check here fails closed.
+    match crate::core::rql::privileges::load_shared(database, None).await {
+        Ok(rows) if crate::core::rql::privileges::may_use_database(&rows, role, "CONNECT") => {}
+        Ok(_) => {
+            return Err((
+                "42501",
+                format!("permission denied for database \"{}\": role \"{role}\" does not have CONNECT privilege", database.name),
+            ));
+        }
+        Err(e) => return Err(("42501", format!("permission denied for database \"{}\": {e}", database.name))),
+    }
+    let attrs = role_attrs(database, role, None).await;
+    if by_password
+        && let Some(until) = attrs.valid_until_us
+        && std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_micros() as i64) > until
+    {
+        return Err(("28P01", format!("password authentication failed for user \"{role}\"")));
+    }
+    Ok(attrs)
+}
+
 /// `SET p {TO|=} v`, `RESET p` or `RESET ALL` after `ALTER ROLE name`.
 /// A dotted name (`rdb.shape_change`) and a value with a unit (`5s`) come
 /// in several tokens, put back together here.
@@ -1923,7 +2100,13 @@ fn role_set_config(name: String, tokens: &[RoleTok]) -> Result<RoleStatement, St
     let set = is_word(tokens.first(), "SET");
     let mut at = 1;
     let mut param = String::new();
-    while let Some(tok) = tokens.get(at) {
+    // `SET TIME ZONE v`, which has no `TO`.
+    let time_zone = set && is_word(tokens.get(1), "TIME") && is_word(tokens.get(2), "ZONE");
+    if time_zone {
+        param.push_str("timezone");
+        at = 2;
+    }
+    while let Some(tok) = tokens.get(at).filter(|_| !time_zone) {
         match tok {
             RoleTok::Word(w) if set && (w.eq_ignore_ascii_case("TO")) => break,
             RoleTok::Punct('=') => break,
@@ -1959,17 +2142,24 @@ fn role_set_config(name: String, tokens: &[RoleTok]) -> Result<RoleStatement, St
     };
     if !crate::pgwire::ROLE_SETTINGS.contains(&param.as_str()) {
         return Err(format!(
-            "ALTER ROLE … SET {param} is not supported: a role keeps only {}, which a session applies at its start",
+            "SET {param} is not supported here: a role or a database keeps only {}, which a session applies at its start",
             crate::pgwire::ROLE_SETTINGS.join(", ")
         ));
     }
     if !crate::pgwire::role_setting_valid(&param, &value) {
-        return Err(format!("invalid value for parameter \"{param}\": \"{value}\""));
+        return Err(format!("invalid value for parameter \"{}\": \"{value}\"", setting_shown(&param)));
     }
     Ok(RoleStatement::SetConfig { name, param, value: Some(value) })
 }
 
-/// The `ALTER ROLE … SET` values `role` keeps, as (parameter, value).
+/// A setting's name as PostgreSQL shows it.
+pub(crate) fn setting_shown(param: &str) -> &str {
+    if param == "timezone" { "TimeZone" } else { param }
+}
+
+/// The settings a session of `role` starts with, as (parameter, value): the
+/// role's own (`ALTER ROLE … SET`), and the database's (`ALTER DATABASE …
+/// SET`) for each parameter the role has none of.
 pub async fn role_settings(database: &rclite::Arc<crate::core::database::Database>, role: &str) -> Vec<(String, String)> {
     if !database.has_table(crate::core::rql::privileges::ACL_TABLE) {
         return Vec::new();
@@ -1977,10 +2167,23 @@ pub async fn role_settings(database: &rclite::Arc<crate::core::database::Databas
     let Ok(rows) = crate::core::rql::privileges::load_shared(database, None).await else {
         return Vec::new();
     };
-    rows.iter()
-        .filter(|r| r.relation == ROLE_ATTR_RELATION && r.grantee == role)
-        .filter_map(|r| r.privilege.strip_prefix("SET:").map(|p| (p.to_string(), r.grantor.clone())))
-        .collect()
+    let kept = |holder: &str| -> Vec<(String, String)> {
+        rows.iter()
+            .filter(|r| r.relation == ROLE_ATTR_RELATION && r.grantee == holder)
+            .filter_map(|r| r.privilege.strip_prefix("SET:").map(|p| (p.to_string(), r.grantor.clone())))
+            .collect()
+    };
+    let mut settings = kept(role);
+    // What a tenant sets for its database is not the operator's sessions'.
+    if crate::core::policy_hooks::tenancy().is_operator_role(role) {
+        return settings;
+    }
+    for (param, value) in kept(DATABASE_SETTINGS) {
+        if !settings.iter().any(|(p, _)| *p == param) {
+            settings.push((param, value));
+        }
+    }
+    settings
 }
 
 /// Removes `name`'s rows from the ACL (`privileges::ACL_TABLE`): its grants,
@@ -1992,13 +2195,16 @@ pub async fn role_settings(database: &rclite::Arc<crate::core::database::Databas
 /// A grant names a role folded as an identifier (`GRANT … TO Alice` is to
 /// `alice`), while a role keeps the case it was created with, so the folded
 /// name is cleared too, unless another role holds that name.
+///
+/// `asked`: only the refusal, nothing is removed.
 async fn drop_role_privileges(
     database: &rclite::Arc<crate::core::database::Database>,
     name: &str,
+    asked: bool,
     tx: Option<crate::core::mvcc::TxId>,
 ) -> Result<(), String> {
     use crate::core::rql::privileges;
-    if !database.has_table(privileges::ACL_TABLE) {
+    if !privileges::has_any(database) {
         return Ok(());
     }
     let mut names = vec![name.to_string()];
@@ -2023,7 +2229,7 @@ async fn drop_role_privileges(
             .take(10)
             .map(|o| match o.strip_prefix('@').and_then(|k| k.split_once(':')) {
                 Some((kind, object)) => format!("{kind} {object}"),
-                None => o.to_string(),
+                None => crate::core::rql::temp_views::shown_name(o).unwrap_or(o).to_string(),
             })
             .collect();
         listed.sort_unstable();
@@ -2034,16 +2240,12 @@ async fn drop_role_privileges(
             if owned.len() > listed.len() { ", …" } else { "" }
         ));
     }
+    if asked {
+        return Ok(());
+    }
     for n in &names {
-        let [tables, sequences, functions] = privileges::default_relations(n);
-        let filter = format!(
-            "grantee = {q} OR relation = {member} OR relation = {tables} OR relation = {sequences} OR relation = {functions}",
-            q = quote(n),
-            member = quote(&format!("@role:{n}")),
-            tables = quote(&tables),
-            sequences = quote(&sequences),
-            functions = quote(&functions),
-        );
+        let defaults: String = privileges::default_relations(n).iter().map(|d| format!(" OR relation = {}", quote(d))).collect();
+        let filter = format!("grantee = {} OR relation = {}{defaults}", quote(n), quote(&format!("@role:{n}")));
         privileges::delete_where(database, &filter, tx).await?;
     }
     Ok(())
@@ -2054,7 +2256,9 @@ async fn drop_role_privileges(
 /// for a verifier that asks for too much work, 42710 otherwise (one that
 /// exists already).
 pub fn role_statement_sqlstate(message: &str) -> &'static str {
-    if message.contains("does not exist") {
+    if message.starts_with("ALTER DATABASE … SET ") {
+        "0A000"
+    } else if message.contains("does not exist") {
         "42704"
     } else if message.contains("cannot be dropped because some objects depend on it") {
         "2BP01"
@@ -2126,7 +2330,7 @@ pub async fn execute_role_statement_in(
             .relation_names()
             .iter()
             .any(|n| !n.starts_with("__") && !n.starts_with("rdb_") && !n.starts_with("pg_"));
-        run(database, ROLE_TABLE_DDL, None).await?;
+        crate::core::rql::user_types::there_now(database, ROLE_TABLE, run(database, ROLE_TABLE_DDL, None).await)?;
         if fresh
             && let Err(e) = crate::core::rql::privileges::start_public_schema_closed(database, &[], "").await
         {
@@ -2221,6 +2425,18 @@ pub async fn execute_role_statement_in(
             }
             Ok(())
         }
+        RoleStatement::DatabaseConfig { name, param, value } => {
+            if let Some(name) = name.filter(|n| *n != database.name) {
+                return Err(format!(
+                    "ALTER DATABASE … SET changes the database the session is in: connect to \"{name}\" and run it there"
+                ));
+            }
+            let params: Vec<&str> = if param == "all" { crate::pgwire::ROLE_SETTINGS.to_vec() } else { vec![param.as_str()] };
+            for p in params {
+                crate::core::rql::privileges::set_role_attr(database, DATABASE_SETTINGS, &format!("SET:{p}"), value.clone(), tx).await?;
+            }
+            Ok(())
+        }
         RoleStatement::Rename { name, to } => {
             let Some(role) = lookup_role_in(database, &name, tx).await else {
                 return Err(format!("role \"{}\" does not exist", name));
@@ -2246,6 +2462,8 @@ pub async fn execute_role_statement_in(
             crate::core::rql::privileges::rename_role(database, &name, &to, tx).await?;
             // The row-level security policies that name it, too.
             crate::core::rql::policies::rename_role(database, &name, &to, tx).await?;
+            // And the columns of `regrole` that hold it.
+            crate::core::rql::reg_columns::renamed(database, &format!("@role:{name}"), &format!("@role:{to}"), tx).await?;
             if tx.is_none() {
                 prepared_role_changed(database, &name, Some(&to));
             }
@@ -2271,34 +2489,40 @@ pub async fn execute_role_statement_in(
             )
             .await
         }
-        RoleStatement::Drop { name, if_exists } => {
-            if lookup_role_in(database, &name, tx).await.is_none() {
-                return if if_exists {
-                    Ok(())
-                } else {
-                    Err(format!("role \"{}\" does not exist", name))
-                };
+        RoleStatement::Drop { names, if_exists } => {
+            // Every one is asked before the first goes: a list drops all or
+            // none.
+            let mut found: Vec<String> = Vec::new();
+            for name in names {
+                if lookup_role_in(database, &name, tx).await.is_none() {
+                    if !if_exists {
+                        return Err(format!("role \"{name}\" does not exist"));
+                    }
+                    crate::core::notice::push("NOTICE", "00000", format!("role \"{name}\" does not exist, skipping"));
+                    continue;
+                }
+                // A policy that names it holds it back, as in PostgreSQL: left
+                // naming nobody, it would hold whoever is given the name next.
+                if let Some(policy) = crate::core::rql::policies::naming_role(database, &name, tx).await? {
+                    return Err(format!(
+                        "role \"{name}\" cannot be dropped because some objects depend on it: target of {policy}; \
+                         DROP OWNED BY it, or DROP POLICY, first"
+                    ));
+                }
+                drop_role_privileges(database, &name, true, tx).await?;
+                if !found.contains(&name) {
+                    found.push(name);
+                }
             }
-            // A policy that names it holds it back, as in PostgreSQL: left
-            // naming nobody, it would hold whoever is given the name next.
-            if let Some(policy) = crate::core::rql::policies::naming_role(database, &name, tx).await? {
-                return Err(format!(
-                    "role \"{name}\" cannot be dropped because some objects depend on it: target of {policy}; \
-                     DROP OWNED BY it, or DROP POLICY, first"
-                ));
-            }
-            // Its rows in the ACL go with it, in the same transaction: kept,
-            // a role created later under the name was given every grant,
-            // membership and default the dropped one had.
-            drop_role_privileges(database, &name, tx).await?;
-            run(
-                database,
-                &format!("DELETE FROM {} WHERE name = {}", ROLE_TABLE, quote(&name)),
-                tx,
-            )
-            .await?;
-            if tx.is_none() {
-                prepared_role_changed(database, &name, None);
+            for name in found {
+                // Its rows in the ACL go with it, in the same transaction: kept,
+                // a role created later under the name was given every grant,
+                // membership and default the dropped one had.
+                drop_role_privileges(database, &name, false, tx).await?;
+                run(database, &format!("DELETE FROM {} WHERE name = {}", ROLE_TABLE, quote(&name)), tx).await?;
+                if tx.is_none() {
+                    prepared_role_changed(database, &name, None);
+                }
             }
             Ok(())
         }
@@ -2414,7 +2638,11 @@ mod tests {
         let parsed = parse_role_statement("CREATE ROLE esc2 PASSWORD 'a LOGIN'").unwrap().unwrap();
         assert!(matches!(parsed, RoleStatement::Create { can_login: false, is_superuser: false, .. }));
         let parsed = parse_role_statement("DROP ROLE x").unwrap().unwrap();
-        assert_eq!(parsed, RoleStatement::Drop { name: "x".to_string(), if_exists: false });
+        assert_eq!(parsed, RoleStatement::Drop { names: vec!["x".to_string()], if_exists: false });
+        let parsed = parse_role_statement("DROP ROLE x, \"Y y\", z").unwrap().unwrap();
+        assert_eq!(parsed, RoleStatement::Drop { names: vec!["x".to_string(), "Y y".to_string(), "z".to_string()], if_exists: false });
+        assert!(parse_role_statement("DROP ROLE x y").unwrap().is_err());
+        assert!(parse_role_statement("DROP ROLE x,").unwrap().is_err());
     }
 
     #[test]
@@ -2466,7 +2694,7 @@ mod tests {
                 .unwrap()
                 .unwrap(),
             RoleStatement::Drop {
-                name: "alice".to_string(),
+                names: vec!["alice".to_string()],
                 if_exists: true
             }
         );
@@ -2493,6 +2721,28 @@ mod tests {
             RoleStatement::SetConfig { name: "w".into(), param: "rdb.shape_change".into(), value: None }
         );
         assert!(parse_role_statement("ALTER ROLE w SET search_path = x").unwrap().is_err(), "only the applied settings");
+        let zone = |sql: &str| parse_role_statement(sql).unwrap();
+        let athens = Some("Europe/Athens".to_string());
+        assert_eq!(
+            zone("ALTER ROLE w SET TIME ZONE 'Europe/Athens'"),
+            Ok(RoleStatement::SetConfig { name: "w".into(), param: "timezone".into(), value: athens.clone() })
+        );
+        assert_eq!(zone("ALTER ROLE w SET TimeZone TO 'Nowhere/X'"), Err("invalid value for parameter \"TimeZone\": \"Nowhere/X\"".into()));
+        assert_eq!(
+            zone("ALTER DATABASE Shop SET timezone = 'Europe/Athens'"),
+            Ok(RoleStatement::DatabaseConfig { name: Some("shop".into()), param: "timezone".into(), value: athens.clone() })
+        );
+        assert_eq!(
+            zone("ALTER ROLE ALL SET timezone TO 'Europe/Athens'"),
+            Ok(RoleStatement::DatabaseConfig { name: None, param: "timezone".into(), value: athens })
+        );
+        assert_eq!(
+            zone("ALTER DATABASE shop RESET ALL"),
+            Ok(RoleStatement::DatabaseConfig { name: Some("shop".into()), param: "all".into(), value: None })
+        );
+        for other in ["ALTER DATABASE shop SET TABLESPACE fast", "ALTER DATABASE shop ENCRYPTION KEY 'file:/set'", "ALTER DATABASE set OWNER TO x"] {
+            assert!(parse_role_statement(other).is_none(), "{other}");
+        }
         assert!(parse_role_statement("ALTER ROLE w SET statement_timeout = 'soon'").unwrap().is_err());
         assert_eq!(
             parse_role_statement("ALTER USER a RENAME TO b").unwrap().unwrap(),

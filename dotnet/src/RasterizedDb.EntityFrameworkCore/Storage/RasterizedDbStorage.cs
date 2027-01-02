@@ -234,8 +234,10 @@ public class RasterizedDbDatabaseCreator(RelationalDatabaseCreatorDependencies d
 }
 
 /// <summary>
-/// Retries a unit of work after a serialization failure (40001) or a deadlock (40P01). Nothing else is
-/// retried: a statement whose connection failed may have run.
+/// Retries a unit of work after a failure that certainly left nothing of it
+/// (<see cref="RasterizedDbException.IsSafeToRetry"/>): a serialization failure (40001), a deadlock
+/// (40P01), a connection that could not be opened or was lost before the COMMIT was sent. Nothing else
+/// is retried: a statement whose connection failed after it was sent may have run.
 /// </summary>
 public class RasterizedDbRetryingExecutionStrategy : ExecutionStrategy
 {
@@ -249,5 +251,5 @@ public class RasterizedDbRetryingExecutionStrategy : ExecutionStrategy
     {
     }
 
-    protected override bool ShouldRetryOn(Exception exception) => exception is RasterizedDbException { IsTransient: true };
+    protected override bool ShouldRetryOn(Exception exception) => exception is RasterizedDbException { IsSafeToRetry: true };
 }

@@ -15,6 +15,7 @@
 
 use crate::core::database::Database;
 use crate::core::rql::catalog_model::{format_type, table_parts};
+use crate::core::rql::collation;
 use crate::core::rql::lexer_ct::split_definitions;
 use crate::core::rql::views::quote_ident;
 
@@ -35,6 +36,33 @@ pub(crate) fn sources(sql: &str) -> Vec<String> {
     split_definitions(&sql[open + 1..close]).iter().filter_map(|e| like_element(e)?.ok()).map(|(name, _)| name).collect()
 }
 
+/// What is kept of the tables a `LIKE` reads beside their schemas.
+#[derive(Default)]
+pub(crate) struct Beside {
+    unenforced: Vec<(String, crate::core::rql::unenforced::Kept)>,
+    forms: Vec<crate::core::rql::index_forms::Kept>,
+    declared: Vec<crate::core::rql::declared_indexes::Declared>,
+}
+
+/// [`Beside`] for the `LIKE`s of `sql`: nothing for one that has none, or
+/// that copies neither constraints nor indexes.
+pub(crate) async fn beside(database: &rclite::Arc<Database>, sql: &str, tx: Option<crate::core::mvcc::transaction::TxId>) -> Beside {
+    let Some((_, open, close)) = element_list(sql) else { return Beside::default() };
+    let copies = |of: &dyn Fn(&Copied) -> bool| {
+        split_definitions(&sql[open + 1..close]).iter().any(|e| matches!(like_element(e), Some(Ok((_, copied))) if of(&copied)))
+    };
+    let (constraints, indexes) = (copies(&|c| c.constraints), copies(&|c| c.indexes));
+    let mut out = Beside::default();
+    if constraints {
+        out.unenforced = Box::pin(crate::core::rql::unenforced::load(database, tx)).await;
+    }
+    if indexes {
+        out.forms = Box::pin(crate::core::rql::index_forms::load(database, tx)).await;
+        out.declared = Box::pin(crate::core::rql::declared_indexes::load(database, tx)).await;
+    }
+    out
+}
+
 /// The `CREATE TABLE` that `sql` stands for once each `LIKE` is written out,
 /// with the statements to run after it; `None` for a statement with no
 /// `LIKE` element. `source` names the table a `LIKE` reads (a session's
@@ -43,6 +71,7 @@ pub(crate) fn expand(
     database: &Database,
     sql: &str,
     source: &dyn Fn(&str) -> String,
+    beside: &Beside,
 ) -> Option<Result<(String, Vec<String>), (&'static str, String)>> {
     let (head, open, close) = element_list(sql)?;
     let elements = split_definitions(&sql[open + 1..close]);
@@ -65,11 +94,36 @@ pub(crate) fn expand(
         let Some((columns, indexes, constraints)) = table_parts(database, &stored) else {
             return Some(Err(("42P01", format!("relation \"{name}\" does not exist"))));
         };
+        // An enum's or a domain's column by its type's name, which the
+        // statement written out here is read again for: by its stored type
+        // it was a plain text, open to every value and in the order of its
+        // letters.
+        let named: Vec<(String, String)> = crate::core::rql::user_types::enum_columns(database)
+            .into_iter()
+            .chain(crate::core::rql::domains::domain_columns(database))
+            .filter(|(table, _, _)| *table == stored)
+            .map(|(_, column, ty)| (column, crate::core::rql::user_types::display_name(&ty)))
+            .collect();
+        let fields = database.schema_view(&stored).map(|view| view.schema().fields.clone()).unwrap_or_default();
         for column in &columns {
-            let Some(written) = format_type(column.type_oid, Some(column.typmod)) else {
+            let stored_type = format_type(column.type_oid, Some(column.typmod));
+            let own = named.iter().find(|(c, _)| c.eq_ignore_ascii_case(&column.name)).map(|(_, ty)| {
+                let array = stored_type.as_deref().is_some_and(|t| t.ends_with("[]"));
+                if array { format!("{ty}[]") } else { ty.clone() }
+            });
+            // A type of a client's own says how it compares.
+            let strength = match own {
+                None => collation::order_of(&column.name, &fields),
+                Some(_) => collation::Strength::Binary,
+            };
+            let Some(written) = own.or(stored_type) else {
                 return Some(Err(("0A000", format!("the type of column \"{}\" of \"{name}\" cannot be copied", column.name))));
             };
             let mut definition = format!("{} {written}", quote_ident(&column.name));
+            // How it compares goes with the type, as in PostgreSQL.
+            if strength != collation::Strength::Binary {
+                definition.push_str(&format!(" COLLATE {}", strength.name()));
+            }
             if !column.identity.is_empty() && copied.identity {
                 definition.push_str(if column.identity == "a" {
                     " GENERATED ALWAYS AS IDENTITY"
@@ -88,28 +142,49 @@ pub(crate) fn expand(
                 definition.push_str(&format!(" DEFAULT {expression}"));
             }
             if column.not_null {
+                if let Some(own) = constraints.iter().find(|c| c.contype == "n" && c.keys.contains(&column.attnum)) {
+                    definition.push_str(&format!(" CONSTRAINT {}", quote_ident(&own.name)));
+                }
                 definition.push_str(" NOT NULL");
             }
             out.push(definition);
         }
+        // (A temporary table's constraints are named after its real name.)
+        let shown = |own: &str| match name == stored {
+            true => own.to_string(),
+            false => crate::core::rql::own_temporaries::as_written(own, &name, &stored),
+        };
         if copied.constraints {
-            for check in constraints.iter().filter(|c| c.contype == "c") {
-                out.push(format!("CONSTRAINT {} {}", quote_ident(&check.name), check.definition));
+            for check in constraints.iter().filter(|c| c.contype == "c" && !crate::core::rql::catalog_model::is_type_check(&c.name)) {
+                out.push(format!("CONSTRAINT {} {}", quote_ident(&shown(&check.name)), check.definition));
+            }
+            for (_, kept) in beside.unenforced.iter().filter(|(of, kept)| *of == stored && kept.is_check()) {
+                after.push(format!("ALTER TABLE {table} ADD CONSTRAINT {} {}", quote_ident(&shown(&kept.name)), kept.definition));
             }
         }
         if copied.indexes {
-            for constraint in constraints.iter().filter(|c| c.contype == "p" || c.contype == "u") {
+            // With the columns each includes, and its predicate as written.
+            let has = |column: &str| columns.iter().any(|c| c.name == column);
+            let whole = |name: &str, definition: &str| match beside.forms.iter().find(|f| f.table == stored && f.name == name) {
+                Some(form) => form.applied(definition, &has),
+                None => definition.to_string(),
+            };
+            for constraint in constraints.iter().filter(|c| matches!(c.contype, "p" | "u" | "x")) {
                 // Named as the new table's own, as PostgreSQL names them.
-                out.push(constraint.definition.clone());
+                out.push(whole(&constraint.name, &constraint.definition));
             }
-            let constrained = |index: i64| constraints.iter().any(|c| c.index == index && (c.contype == "p" || c.contype == "u"));
+            let constrained = |index: i64| constraints.iter().any(|c| c.index == index && matches!(c.contype, "p" | "u" | "x"));
             for index in indexes.iter().filter(|i| !constrained(i.oid)) {
                 let Some(on) = index.definition.find(" ON public.") else { continue };
                 let Some(using) = index.definition[on..].find(" USING ") else { continue };
                 // `CREATE [UNIQUE] INDEX name ON public.s USING …`, unnamed
                 // and on the new table.
                 let unique = if index.unique { "UNIQUE " } else { "" };
-                after.push(format!("CREATE {unique}INDEX ON {table}{}", &index.definition[on + using..]));
+                after.push(format!("CREATE {unique}INDEX ON {table}{}", whole(&index.name, &index.definition[on + using..])));
+            }
+            for index in beside.declared.iter().filter(|d| d.table == stored) {
+                let when = index.predicate.as_ref().map(|p| format!(" WHERE {p}")).unwrap_or_default();
+                after.push(format!("CREATE INDEX ON {table}{}", whole(&index.name, &format!(" USING btree ({}){when}", index.items))));
             }
         }
     }

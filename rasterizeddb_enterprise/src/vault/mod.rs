@@ -30,7 +30,9 @@
 //!   stay, so the ledger still verifies.
 //! - **Audit.** Every `GET`, served or refused, and every change is written
 //!   to the vault's audit log and chained, *before* a value is returned. If
-//!   the audit cannot be written, nothing is returned.
+//!   the audit cannot be written, nothing is returned. A change whose
+//!   transaction did not commit after all reads `undone` in the audit, and
+//!   `open` while it is prepared.
 //! - **Exposure.** The value is never in the WAL, a replication stream or a
 //!   backup in plaintext: only ciphertext is inserted. A statement carrying
 //!   it is cut at `SECRET` wherever statement text is kept
@@ -63,6 +65,7 @@ struct VRow {
     expires_at: i64,
     created_by: String,
     created_at: i64,
+    tags: String,
     ts: i64,
 }
 
@@ -99,6 +102,7 @@ fn decode(table: &TableSchema, rows: &[(i64, Vec<(u32, Vec<u8>)>)]) -> Vec<VRow>
                 expires_at: int(get("expires_at")),
                 created_by: text(get("created_by")),
                 created_at: int(get("created_at")),
+                tags: text(get("tags")),
                 ts: *ts,
             }
         })
@@ -301,6 +305,124 @@ impl Keyring {
         }
         Ok(())
     }
+}
+
+// ---- purged keys ----------------------------------------------------------
+
+/// The tags of a purge's row: the newest version it is of, for a replica,
+/// which has the row alone. A `SET` after it takes a later one.
+const PURGED_THROUGH: &str = "versions to ";
+
+/// If a row written into the vault `table` is a purge's: the secret, and its
+/// newest version then. An older build's row does not say it; the rows
+/// before it do ([`purged`]).
+pub(crate) fn purge_in(table: &TableSchema, cells: &[(u32, &[u8])]) -> Option<(String, i64)> {
+    let cell = |col: &str| {
+        let order = table.fields.iter().find(|f| !f.is_deleted && f.name == col)?.write_order as u32;
+        cells.iter().find(|(o, _)| *o == order).map(|(_, b)| text(b))
+    };
+    if cell("state")? != "purged" {
+        return None;
+    }
+    Some((cell("name")?, cell("tags")?.strip_prefix(PURGED_THROUGH)?.parse().ok()?))
+}
+
+/// The secrets `rows` say were purged, each with the newest version it had.
+fn purged(rows: &[VRow]) -> HashMap<String, i64> {
+    let mut newest: HashMap<&str, i64> = HashMap::new();
+    let mut out: HashMap<String, i64> = HashMap::new();
+    for r in rows {
+        if r.version > 0 {
+            let v = newest.entry(&r.name).or_default();
+            *v = (*v).max(r.version);
+        } else if r.state == "purged" {
+            let said = r.tags.strip_prefix(PURGED_THROUGH).and_then(|v| v.parse().ok());
+            let through = said.unwrap_or_else(|| newest.get(r.name.as_str()).copied().unwrap_or(0));
+            let v = out.entry(r.name.clone()).or_default();
+            *v = (*v).max(through);
+        }
+    }
+    out
+}
+
+/// Destroys what this node has of the keys of `purged` in `vault`: in the
+/// keyring, and in those a snapshot's install kept aside
+/// (`ledger::member`). Returns how many the keyring had.
+pub(crate) fn destroy(store_key: &str, vault: u128, purged: &HashMap<String, i64>) -> Result<usize, String> {
+    if purged.is_empty() {
+        return Ok(0);
+    }
+    let ring = keyring(store_key, vault)?;
+    let gone = destroy_in(&mut ring.lock(), purged)?;
+    destroy_aside(store_key, vault, purged)?;
+    if gone > 0 {
+        log::info!("vault {vault:032x}: {gone} key(s) of purged secrets destroyed");
+    }
+    Ok(gone)
+}
+
+fn destroy_in(ring: &mut Keyring, purged: &HashMap<String, i64>) -> Result<usize, String> {
+    let doomed = |name: &str, v: i64| purged.get(name).is_some_and(|through| v <= *through);
+    if !ring.keys.keys().any(|(n, v)| doomed(n, *v)) {
+        return Ok(0);
+    }
+    let left: BTreeMap<_, _> = ring.keys.iter().filter(|((n, v), _)| !doomed(n, *v)).map(|(k, w)| (k.clone(), w.clone())).collect();
+    let before = std::mem::replace(&mut ring.keys, left);
+    if let Err(e) = ring.rewrite() {
+        // Still in the file: tried again.
+        ring.keys = before;
+        return Err(e);
+    }
+    Ok(before.len() - ring.keys.len())
+}
+
+/// The keyrings of `vault` that were kept aside.
+fn destroy_aside(store_key: &str, vault: u128, purged: &HashMap<String, i64>) -> Result<(), String> {
+    if store_key.starts_with("memory:") {
+        return Ok(());
+    }
+    let dir = store::chain_dir(store_key);
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("{}: {e}", dir.display())),
+    };
+    let of = format!("vault-{vault:032x}.keys.before-");
+    for path in entries.flatten().map(|e| e.path()) {
+        if !path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(&of) && !n.ends_with(".tmp")) {
+            continue;
+        }
+        let at = |e: std::io::Error| format!("{}: {e}", path.display());
+        let whole = std::fs::read_to_string(&path).map_err(at)?;
+        let doomed = |line: &str| {
+            let mut f = line.split_whitespace();
+            let name = f.next().and_then(unhex).and_then(|b| String::from_utf8(b).ok());
+            let version = f.next().and_then(|v| v.parse::<i64>().ok());
+            name.zip(version).is_some_and(|(n, v)| purged.get(&n).is_some_and(|through| v <= *through))
+        };
+        let left: String = whole.split_inclusive('\n').filter(|line| !doomed(line)).collect();
+        if left.len() == whole.len() {
+            continue;
+        }
+        use std::io::Write;
+        let mut name = path.clone().into_os_string();
+        name.push(".tmp");
+        let tmp = std::path::PathBuf::from(name);
+        std::fs::File::create(&tmp).and_then(|mut f| f.write_all(left.as_bytes()).and_then(|()| f.sync_all())).map_err(at)?;
+        std::fs::rename(&tmp, &path).map_err(at)?;
+        if let Ok(d) = std::fs::File::open(&dir) {
+            let _ = d.sync_all();
+        }
+    }
+    Ok(())
+}
+
+/// Once after this node's data was replaced by another member's: of the keys
+/// that came with it or were its own, those go whose secret the rows of the
+/// vault `table` say was purged.
+pub(crate) fn settle(g: &LedgerGuard, store_key: &str, table: &TableSchema, rows: &[(i64, Vec<(u32, Vec<u8>)>)]) -> Result<(), String> {
+    let vault = g.policy(table)?.id;
+    destroy(store_key, vault, &purged(&decode(table, rows))).map(drop)
 }
 
 // ---- providers ------------------------------------------------------------
@@ -581,8 +703,8 @@ fn audit_path(store_key: &str) -> Option<std::path::PathBuf> {
 pub(crate) fn audit_now(store_key: &str, vault: u128, line: &str) -> Result<(), String> {
     let item = audit_line(store_key, vault, line)?;
     let chain = store::chain(store_key)?;
-    let hash = chain.lock().append(0, &[item]).map_err(|e| format!("55000: the vault audit could not be chained ({e})"))?;
-    crate::ledger::anchor::note_append(store_key, &chain, hash);
+    chain.lock().append(0, &[item]).map_err(|e| format!("55000: the vault audit could not be chained ({e})"))?;
+    crate::ledger::anchor::note_append(store_key, &chain);
     Ok(())
 }
 
@@ -702,6 +824,12 @@ fn run_here(g: &LedgerGuard, store_key: &str, req: &LedgerRequest<'_>) -> Result
         )
     };
     let secrets = current(&rows);
+    // A key the rows say was purged is not used, however it came here: a
+    // purge on an older build's member does not reach this one's keyring.
+    let gone = purged(&rows);
+    if !gone.is_empty() && destroy_in(&mut keyring(store_key, vault)?.lock(), &gone)? > 0 {
+        destroy_aside(store_key, vault, &gone)?;
+    }
     match at(2) {
         "SET" => {
             if at(3) != "SECRET" || w.get(5).map(String::as_str) != Some("=") {
@@ -932,13 +1060,15 @@ fn run_here(g: &LedgerGuard, store_key: &str, req: &LedgerRequest<'_>) -> Result
             ring.keys.retain(|(n, _), _| n != &name);
             let gone = before - ring.keys.len();
             ring.rewrite()?;
+            let through = rows.iter().filter(|r| r.name == name).map(|r| r.version).max().unwrap_or(0);
+            destroy_aside(store_key, vault, &HashMap::from([(name.clone(), through)]))?;
             audit(store_key, vault, &format!("PURGE {} '{name}' by {role}: {gone} key(s) destroyed", table.name))?;
             // Its state is `purged` from now: it stayed `deleted`, which SET
             // refused for good ("RECOVER it or PURGE it first") and a second
             // PURGE took as one more to do.
             Ok(reply(
                 vec![format!("{name} purged: {gone} version(s) can never be decrypted again")],
-                vec![insert(&name, 0, "", "purged", "", 0, 0, "")],
+                vec![insert(&name, 0, "", "purged", "", 0, 0, &format!("{PURGED_THROUGH}{through}"))],
             ))
         }
         "ROTATE" => {
@@ -1019,12 +1149,12 @@ fn run_here(g: &LedgerGuard, store_key: &str, req: &LedgerRequest<'_>) -> Result
         }
         "AUDIT" => {
             let only: Option<String> = if at(3) == "SECRET" { Some(quoted(w.get(4), "the secret's name")?) } else { None };
-            let chain = store::chain(store_key)?;
-            let read = chain.lock().reread()?;
-            let chained: std::collections::HashSet<store::Hash> =
-                read.entries.iter().flat_map(|e| e.items.iter()).filter(|i| i.op == OP_EVENT && i.ledger == vault).map(|i| i.leaf).collect();
+            // The lines before the chain, where each comes after its line.
+            let audit = audit_lines(store_key)?;
+            let read = store::chain(store_key)?.lock().reread()?;
+            let chained = crate::ledger::audited(&read, vault, req);
             let mut lines = Vec::new();
-            for l in audit_lines(store_key)? {
+            for l in audit {
                 if !l.contains(&format!(" {} ", table.name)) {
                     continue;
                 }
@@ -1033,8 +1163,7 @@ fn run_here(g: &LedgerGuard, store_key: &str, req: &LedgerRequest<'_>) -> Result
                         continue;
                     }
                 }
-                let ok = chained.contains(&store::event_leaf(&l));
-                lines.push(format!("{} {l}", if ok { "chained  " } else { "UNCHAINED" }));
+                lines.push(format!("{} {l}", chained.get(&store::event_leaf(&l)).unwrap_or(&"UNCHAINED")));
             }
             Ok(reply(lines, Vec::new()))
         }
@@ -1207,6 +1336,152 @@ mod tests {
             words("VAULT v SET SECRET 'db' = 'p''w=1' EXPIRES '2027-01-01'"),
             vec!["VAULT", "v", "SET", "SECRET", "'db", "=", "'p'w=1", "EXPIRES", "'2027-01-01"]
         );
+    }
+
+    /// A change is written and chained at its PREPARE. Rolled back, it read
+    /// as done.
+    #[test]
+    fn the_audit_says_how_a_prepared_change_ended() {
+        use crate::ledger::policy::{self, LedgerPolicy};
+        use rasterizeddb_core::core::ledger_hooks::{Chained, LedgerHooks};
+        use rasterizeddb_core::core::row::schema::SpecialTable;
+        const STORE: &str = "memory:audit-prepared";
+        let g = LedgerGuard::new();
+        let mut t = TableSchema::new("hv".into(), false);
+        t.special = SpecialTable::Vault;
+        t.ledger_policy = policy::record(&LedgerPolicy::new(SpecialTable::Vault, 0, 0).creation_payload());
+        let vault = g.policy(&t).unwrap().id;
+        g.audit_at_commit(STORE, vault, 10, "SET hv 'one' v1 by a".to_string()).unwrap();
+        let audit = |stands: Chained| {
+            let request = LedgerRequest {
+                sql: "VAULT hv AUDIT",
+                tables: vec![(&t, Vec::new())],
+                retired: Vec::new(),
+                others: Vec::new(),
+                versions: Vec::new(),
+                role: "auditor",
+                superuser: true,
+                tx: 0,
+                chained: Some(&move |_| Ok(stands)),
+            };
+            let lines = run(&g, STORE, &request).unwrap().lines;
+            lines.iter().map(|l| l.split_whitespace().next().unwrap().to_string()).collect::<Vec<_>>()
+        };
+        assert!(audit(Chained::Committed).is_empty(), "before its PREPARE");
+        g.prepare_commit(STORE, &[(10, true)]).unwrap();
+        assert_eq!(audit(Chained::Later), ["open"]);
+        assert_eq!(audit(Chained::NotCommitted), ["undone"]);
+        assert_eq!(audit(Chained::Committed), ["chained"]);
+    }
+
+    /// A vault, and rows of it as its table has them.
+    fn vault_and_rows(rows: &[(&str, i64, &str, &str)]) -> (TableSchema, Vec<(i64, Vec<(u32, Vec<u8>)>)>) {
+        use crate::ledger::policy::{self, LedgerPolicy};
+        use rasterizeddb_core::core::db_type::DbType;
+        use rasterizeddb_core::core::row::schema::{SchemaField, SpecialTable};
+        let mut t = TableSchema::new("pv".into(), false);
+        t.special = SpecialTable::Vault;
+        t.ledger_policy = policy::record(&LedgerPolicy::new(SpecialTable::Vault, 0, 0).creation_payload());
+        for (n, name) in ["name", "version", "state", "tags"].into_iter().enumerate() {
+            let kind = if name == "version" { DbType::I64 } else { DbType::STRING };
+            t.fields.push(SchemaField::new(name.into(), kind, 8, 0, n as u64, false));
+        }
+        let cells = |r: &(&str, i64, &str, &str)| {
+            let all = [r.0.as_bytes().to_vec(), r.1.to_le_bytes().to_vec(), r.2.as_bytes().to_vec(), r.3.as_bytes().to_vec()];
+            (0u32..).zip(all).collect::<Vec<_>>()
+        };
+        (t, (1i64..).zip(rows.iter().map(cells)).collect())
+    }
+
+    /// The keyring of `vault` in a store of its own, and one kept aside.
+    fn keyring_files(vault: u128, ring: &str, aside: &str) -> (tempfile::TempDir, String, [std::path::PathBuf; 2]) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("shop").to_str().unwrap().to_string();
+        let files = [".keys", ".keys.before-9"].map(|end| store::chain_dir(&store).join(format!("vault-{vault:032x}{end}")));
+        std::fs::create_dir_all(store::chain_dir(&store)).unwrap();
+        for (file, text) in files.iter().zip([ring, aside]) {
+            std::fs::write(file, text).unwrap();
+        }
+        (dir, store, files)
+    }
+
+    fn vault_statement(g: &LedgerGuard, store: &str, t: &TableSchema, rows: &[(i64, Vec<(u32, Vec<u8>)>)], sql: &str) -> Result<LedgerReply, String> {
+        let request = LedgerRequest {
+            sql,
+            tables: vec![(t, rows.to_vec())],
+            retired: Vec::new(),
+            others: Vec::new(),
+            versions: Vec::new(),
+            role: "admin",
+            superuser: true,
+            tx: 0,
+            chained: None,
+        };
+        run(g, store, &request)
+    }
+
+    /// What a purge promises holds on every member: its row, applied, takes
+    /// the keys with it that a snapshot had brought. A key of a later version
+    /// stays, and so does another secret's.
+    #[test]
+    fn an_applied_purge_destroys_the_keys_of_that_member() {
+        use rasterizeddb_core::core::ledger_hooks::LedgerHooks;
+        let (t, rows) = vault_and_rows(&[("s", 1, "active", ""), ("s", 0, "deleted", "")]);
+        let g = LedgerGuard::new();
+        let vault = g.policy(&t).unwrap().id;
+        let line = |name: &str, v: i64| Keyring::line(name, v, b"k");
+        let ring = [line("other", 1), line("s", 1)].concat();
+        let (_leader, on_leader, files) = keyring_files(vault, &ring, &ring);
+        let reply = vault_statement(&g, &on_leader, &t, &rows, "VAULT pv PURGE SECRET 's'").unwrap();
+        assert!(reply.inserts[0].contains("'purged'") && reply.inserts[0].contains("'versions to 1'"), "{}", reply.inserts[0]);
+        assert!(files.iter().all(|f| std::fs::read_to_string(f).unwrap() == line("other", 1)));
+
+        // Its row on a member that already has the key of the next version.
+        let ring = format!("{ring}{}", line("s", 2));
+        let (_member, member, files) = keyring_files(vault, &ring, &ring);
+        let row = [(0, &b"s"[..]), (1, &[0u8; 8]), (2, b"purged"), (3, b"versions to 1")];
+        let read = |f: &std::path::PathBuf| std::fs::read_to_string(f).unwrap();
+        g.on_insert(&t, 7, 3, &row);
+        g.discard(7);
+        g.on_insert(&t, 8, 3, &row);
+        g.prepare_commit(&member, &[(8, false)]).unwrap();
+        assert_eq!(read(&files[0]), ring, "not one that did not commit");
+        g.on_insert(&t, 9, 3, &row);
+        g.prepare_commit(&member, &[(9, true)]).unwrap();
+        for f in &files {
+            assert_eq!(read(f), [line("other", 1), line("s", 2)].concat(), "{}", f.display());
+        }
+    }
+
+    /// A purged key that is back in a keyring, from a member the purge did not
+    /// reach or this node's own old files, goes by what the rows say, also
+    /// those of a purge by an older build, and is never used.
+    #[test]
+    fn a_purged_key_that_came_back_is_destroyed_and_not_used() {
+        let line = |name: &str, v: i64| Keyring::line(name, v, b"k");
+        for said in ["", "versions to 2"] {
+            let (t, rows) = vault_and_rows(&[
+                ("s", 1, "active", ""),
+                ("s", 2, "active", ""),
+                ("s", 0, "deleted", ""),
+                ("s", 0, "purged", said),
+                ("s", 3, "active", ""),
+                ("kept", 1, "active", ""),
+                ("kept", 0, "deleted", ""),
+            ]);
+            let g = LedgerGuard::new();
+            let vault = g.policy(&t).unwrap().id;
+            let ring: String = [("kept", 1), ("s", 1), ("s", 2), ("s", 3)].iter().map(|(n, v)| line(n, *v)).collect();
+            let left = [line("kept", 1), line("s", 3)].concat();
+            let (_a, settled, files) = keyring_files(vault, &ring, &ring);
+            settle(&g, &settled, &t, &rows).unwrap();
+            assert!(files.iter().all(|f| std::fs::read_to_string(f).unwrap() == left), "{said:?}");
+            // Without that, at the first statement.
+            let (_b, store, files) = keyring_files(vault, &ring, &ring);
+            let e = vault_statement(&g, &store, &t, &rows, "VAULT pv GET SECRET 's' VERSION 1").map(drop).unwrap_err();
+            assert!(e.contains("its key was purged"), "{e}");
+            assert!(files.iter().all(|f| std::fs::read_to_string(f).unwrap() == left), "{said:?}");
+        }
     }
 
     #[test]

@@ -20,15 +20,17 @@ use rclite::Arc;
 
 use super::{Table, TableData};
 use crate::core::filter::TableFilters;
-use crate::core::index::TableIndexes;
-use crate::core::index_store::file_gate::FileGate;
+use crate::core::index::{Method, TableIndexes};
+use crate::core::index_store::file_gate::{FileGate, blocking};
 use crate::core::index_store::gate::{Proof, WriteTicket};
 use crate::core::index_store::gate_word::{GateState, SealKind, Word};
 use crate::core::index_store::identity::{Identity, VersionTuple};
 use crate::core::index_store::load;
-use crate::core::index_store::seal::{self, Capture, SealOutcome, SealTarget};
+use crate::core::index_store::seal::{self, SealOutcome, SealTarget};
+use crate::core::index_store::seal_queue::SealCost;
 use crate::core::index_store::kv_snapshot::{self, KvIdentity};
 use crate::core::index_store::snapshot::SectionKind;
+use crate::core::index_store::snapshot_file::{Kept, PIECE, SectionSink};
 use crate::core::mvcc::TransactionManager;
 use crate::core::row::row_pointer::ROW_POINTER_RECORD_LEN;
 use crate::core::storage_providers::traits::StorageIO;
@@ -67,6 +69,10 @@ pub(crate) struct SealParts<S: StorageIO> {
     /// sections: set by a load of them, and by a capture that wrote them
     /// (B17). A seal asks it before "already clean" (§3 rule 2).
     pub(super) index_sections: StdArc<AtomicBool>,
+    /// Whether the snapshot the marker log's last `CLEAN` names is one this
+    /// instance loaded (its proof passed at open) or published: what a stop
+    /// may keep instead of writing a new one (`seal::kept_base`).
+    pub(super) stands_on_snapshot: AtomicBool,
     /// How the indexes came to be at open (`index_store::load::Origin`).
     pub(super) index_origin: StdArc<AtomicU8>,
     /// Whether the rows and pointers are key/value files, sealed by
@@ -198,7 +204,9 @@ impl<S: StorageIO> SealParts<S> {
         if *self.kv_sealed.lock() == Some(before) && self.snapshot_current() {
             return SealOutcome::AlreadyClean;
         }
-        let mut capture = match self.capture().await {
+        // Kept in memory: the store takes the snapshot as one value.
+        let mut kept = Kept::default();
+        let mut identity = match self.capture(&mut kept).await {
             Ok(c) => c,
             Err(e) => return SealOutcome::Failed(e),
         };
@@ -210,19 +218,32 @@ impl<S: StorageIO> SealParts<S> {
             Ok(_) => return SealOutcome::Skipped(Skip::Busy),
             Err(e) => return SealOutcome::Failed(e),
         }
-        if capture.identity.pointers_len != before.pointers.len || capture.identity.rows_len != before.rows.len {
+        if identity.pointers_len != before.pointers.len || identity.rows_len != before.rows.len {
             return SealOutcome::Skipped(Skip::Busy);
         }
-        capture.identity.slot_epoch = 0;
-        let sections: Vec<(SectionKind, u16, &[u8])> =
-            capture.sections.iter().map(|(k, o, b)| (*k, *o, b.as_slice())).collect();
-        let bytes = kv_snapshot::encode(&before, &crate::core::index_store::snapshot::encode(capture.identity, &sections));
+        identity.slot_epoch = 0;
+        let bytes = kv_snapshot::encode(&before, &crate::core::index_store::snapshot::encode(identity, &kept.slices()));
+        drop(kept);
         if let Err(e) = self.io_rows.kv_write_sidecar(bytes).await {
             log::warn!("index snapshot of {} on its key/value store failed: {e}", self.name);
             return SealOutcome::Failed(e);
         }
         *self.kv_sealed.lock() = Some(before);
         SealOutcome::Published
+    }
+
+    /// The identity of files of these lengths (§4).
+    fn identity(&self, pointers_len: u64, rows_len: u64) -> Identity {
+        Identity {
+            incarnation: self.incarnation,
+            slot_epoch: self.gate.slot_epoch(),
+            n_slots: pointers_len / ROW_POINTER_RECORD_LEN as u64,
+            pointers_len,
+            rows_len,
+            versions: VersionTuple::current(crate::core::filter::persist::FORMAT_VER),
+            shape_hash: self.shape_hash,
+            filter_config_hash: self.filters.as_ref().map_or(0, |f| f.config_hash()),
+        }
     }
 
     /// Whether a seal of this instance writes INDEX sections now (B17).
@@ -252,6 +273,25 @@ impl<S: StorageIO> SealTarget for SealParts<S> {
 
     fn snapshot_current(&self) -> bool {
         !self.captures_indexes() || self.index_sections.load(Ordering::Acquire)
+    }
+
+    fn stands_on_snapshot(&self) -> bool {
+        self.stands_on_snapshot.load(Ordering::Acquire)
+    }
+
+    fn note_published(&self) {
+        self.stands_on_snapshot.store(true, Ordering::Release);
+    }
+
+    async fn identity_now(&self) -> Identity {
+        self.identity(self.io_pointers.get_len().await, self.io_rows.get_len().await)
+    }
+
+    fn index_sections_now(&self) -> usize {
+        match &self.indexes {
+            Some(ix) if self.captures_indexes() => load::section_count(ix),
+            _ => 0,
+        }
     }
 
     async fn before_seal(&self, ticket: &WriteTicket) {
@@ -333,47 +373,30 @@ impl<S: StorageIO> SealTarget for SealParts<S> {
         wal.path().parent().map(|p| p.to_path_buf())
     }
 
-    async fn capture(&self) -> io::Result<Capture> {
+    async fn capture(&self, sink: &mut dyn SectionSink) -> io::Result<Identity> {
         let pointers_len = self.io_pointers.get_len().await;
         let rows_len = self.io_rows.get_len().await;
-        let n_slots = pointers_len / ROW_POINTER_RECORD_LEN as u64;
-        let mut sections = Vec::new();
-        let mut filter_config_hash = 0;
-        if let Some(f) = &self.filters {
-            sections.push((
-                SectionKind::Filter,
-                0u16,
-                f.sealed_image(n_slots, self.cleared_below.load(Ordering::Acquire)),
-            ));
-            filter_config_hash = f.config_hash();
-        }
+        let identity = self.identity(pointers_len, rows_len);
         // The INDEX sections (B17), one per B-tree, hash and path index, in
-        // `for_schema` order; none for a table with a gin index.
-        let mut with_indexes = false;
-        if let Some(ix) = self.indexes.as_ref().filter(|_| self.captures_indexes()) {
-            match load::capture_sections(ix, &self.gate)? {
-                Some(s) => sections.extend(s),
-                None => return Err(io::Error::other("the capture was cancelled")),
-            }
-            with_indexes = true;
+        // `for_schema` order; none for a table with a gin index. Decided
+        // once: the setting may change meanwhile.
+        let indexes = self.indexes.as_ref().filter(|_| self.captures_indexes());
+        let filters = self.filters.as_ref();
+        sink.expect(filters.is_some() as usize + indexes.map_or(0, |ix| load::section_count(ix)))?;
+        if let Some(f) = filters {
+            let image = f.sealed_image(identity.n_slots, self.cleared_below.load(Ordering::Acquire));
+            blocking(|| sink.whole(SectionKind::Filter, 0, &image))?;
+        }
+        if let Some(ix) = indexes
+            && !load::capture_sections(ix, &self.gate, sink)?
+        {
+            return Err(io::Error::other("the capture was cancelled"));
         }
         // Read by the next "already clean" only after this seal published;
         // a seal that fails after it leaves the word unvouched, which asks
         // nothing of this.
-        self.index_sections.store(with_indexes, Ordering::Release);
-        Ok(Capture {
-            identity: Identity {
-                incarnation: self.incarnation,
-                slot_epoch: self.gate.slot_epoch(),
-                n_slots,
-                pointers_len,
-                rows_len,
-                versions: VersionTuple::current(crate::core::filter::persist::FORMAT_VER),
-                shape_hash: self.shape_hash,
-                filter_config_hash,
-            },
-            sections,
-        })
+        self.index_sections.store(indexes.is_some(), Ordering::Release);
+        Ok(identity)
     }
 }
 
@@ -428,6 +451,62 @@ impl<S: StorageIO> Table<S> {
         }
     }
 
+    /// A stop's first question of each file set: `Some` when its last
+    /// snapshot stands, with a tail short enough for the next open to index
+    /// (`seal::kept_base`). Never for a key/value table, whose snapshot
+    /// names the exact states of its files.
+    pub(crate) async fn keep_snapshot_at_stop(&self) -> Option<SealOutcome> {
+        let parts = self.data().ok()?.seal_parts();
+        if parts.on_store {
+            return None;
+        }
+        seal::kept_base(&**parts).await.map(|tail| SealOutcome::BaseKept { tail })
+    }
+
+    /// Whether a stop now would find nothing to write for this file set, as
+    /// far as can be told without holding up its writers: its snapshot is
+    /// current, or its tail is short (`seal::base_tail`).
+    pub(crate) async fn snapshot_stands(&self) -> bool {
+        let Ok(d) = self.data() else { return true };
+        let parts = d.seal_parts();
+        if parts.on_store {
+            return match parts.settled_on_store().await {
+                Ok(Some(states)) => *parts.kv_sealed.lock() == Some(states) && parts.snapshot_current(),
+                _ => false,
+            };
+        }
+        // Nothing is ever written for it (P33).
+        if !parts.gate.has_files() {
+            return true;
+        }
+        if parts.gate.state() == GateState::Clean && parts.gate.vouched() && parts.snapshot_current() {
+            return true;
+        }
+        match seal::base_tail(&**parts).await {
+            Some(tail) => seal::settings::delta_stop() && seal::short_tail(tail, parts.identity_now().await.n_slots),
+            None => false,
+        }
+    }
+
+    /// One try at a snapshot while the table is in use: a mandatory one
+    /// holds up its writers, and waits for those under way at most
+    /// `patience`. For the prepare before a restart (`crate::prepare`).
+    pub(crate) async fn seal_in_use(&self, kind: SealKind, patience: Duration) -> SealOutcome {
+        match self.data() {
+            Ok(d) if d.seal_parts().on_store => {
+                let _tick = self.maintenance_tick.lock().await;
+                d.seal_parts().seal_on_store(SealKind::Optional).await
+            }
+            Ok(d) => seal::seal_within(&**d.seal_parts(), kind, patience).await,
+            Err(_) => SealOutcome::Excluded,
+        }
+    }
+
+    /// Whether an index is still being built, or the filter filled.
+    pub(crate) fn is_settling(&self) -> bool {
+        self.data().is_ok_and(|d| d.seal_parts().structures_settling())
+    }
+
     /// Waits, until `until`, for this instance's indexes and filter to
     /// settle (`SealParts::structures_settling`), while its maintenance
     /// runs: a filter backfill and an index build finish there. Returns at
@@ -463,19 +542,57 @@ impl<S: StorageIO> Table<S> {
         let _joined = self.maintenance_tick.lock().await;
     }
 
-    /// Rows times one plus the index count: a seal's rebuild cost saved,
-    /// which shutdown divides by the snapshot's size to order its seals
-    /// (§3 Shutdown).
-    pub async fn rebuild_weight(&self) -> (u64, u64) {
+    /// What a seal of this instance saves and costs, estimated from the slot
+    /// count and the last snapshot's size, without walking an index: a stop
+    /// orders its seals by it and holds their memory under a budget (§3
+    /// "Several at once").
+    pub async fn seal_cost(&self) -> SealCost {
         let Ok(d) = self.data() else {
-            return (0, 1);
+            return SealCost::default();
         };
         let slots = d.io_pointers.get_len().await / ROW_POINTER_RECORD_LEN as u64;
-        let indexes = d.indexes.as_ref().map_or(0, |ix| ix.len() as u64);
-        let bytes = d.filters.as_ref().map_or(0, |f| f.bytes() as u64);
-        (slots.saturating_mul(1 + indexes), bytes.max(1))
+        let filter = d.filters.as_ref().map_or(0, |f| f.bytes() as u64);
+        let (mut indexes, mut in_memory, mut read_out) = (0u64, 0u64, 0u64);
+        if let Some(ix) = &d.indexes {
+            indexes = ix.len() as u64;
+            in_memory = (ix.list.iter().filter(|i| !i.is_paged()).count() + ix.gin.len()) as u64;
+            // Read out one index at a time: a hash index's keys, to sort
+            // them; a B-tree's block, whose slots are most of the table's
+            // when a value repeats that often.
+            let hashed = ix.list.iter().any(|i| !i.is_paged() && i.method() == Method::Hash);
+            read_out = match (in_memory, hashed) {
+                (0, _) => 0,
+                (_, true) => slots.saturating_mul(HASH_KEY_BYTES),
+                (_, false) => slots.saturating_mul(8),
+            };
+        }
+        let entries = slots.saturating_mul(in_memory).saturating_mul(INDEX_ENTRY_BYTES);
+        let snapshot = filter.saturating_add(entries).max(self.index_store_bytes().unwrap_or(0));
+        let memory = if d.seal_parts().on_store {
+            // The store takes the snapshot as one value: the sections, and
+            // the bytes made of them.
+            snapshot.saturating_mul(2)
+        } else {
+            // Written as it is produced: the filter's image, what an index
+            // is read out through, and the pieces.
+            filter.saturating_add(read_out).saturating_add(slots / 8 + 4 * PIECE as u64)
+        };
+        SealCost {
+            saved: slots.saturating_mul(1 + indexes),
+            snapshot,
+            memory,
+        }
     }
 }
+
+/// What a hash index's key takes while a snapshot sorts them, for
+/// [`Table::seal_cost`].
+const HASH_KEY_BYTES: u64 = 40;
+
+/// What one row takes in one index's section, for [`Table::seal_cost`]: the
+/// key's own bytes past those it shares with the key before, its lengths and
+/// its slot.
+const INDEX_ENTRY_BYTES: u64 = 24;
 
 /// The idle checkpoint's decision for one file set (§3, Q6): a seal is due
 /// once the word has been `Dirty`, unsealed and with no ticket counted at

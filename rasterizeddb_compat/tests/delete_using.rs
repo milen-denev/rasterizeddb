@@ -61,10 +61,13 @@ async fn delete_using_removes_only_the_joined_rows() {
     assert_eq!(count(&pool, "SELECT COUNT(*) FROM snap WHERE snapshot_id = 4").await, 0);
     assert_eq!(count(&pool, "SELECT COUNT(*) FROM snap WHERE snapshot_id = 1").await, 1);
 
-    // Without a WHERE it must refuse, never degrade into DELETE FROM snap.
-    let bare = run(&pool, "DELETE FROM snap s USING victims v").await;
-    assert!(bare.is_err(), "a USING without WHERE is refused");
-    assert_eq!(count(&pool, "SELECT COUNT(*) FROM snap").await, 3, "and deleted nothing");
+    // Without a WHERE every row joins, as in PostgreSQL, if there is one to
+    // join with.
+    run(&pool, "CREATE TABLE no_victims (snapshot_id BIGINT)").await.unwrap();
+    run(&pool, "DELETE FROM snap s USING no_victims v").await.unwrap();
+    assert_eq!(count(&pool, "SELECT COUNT(*) FROM snap").await, 3, "there was nothing to join with");
+    run(&pool, "DELETE FROM snap s USING victims v").await.unwrap();
+    assert_eq!(count(&pool, "SELECT COUNT(*) FROM snap").await, 0);
 }
 
 /// The production statement, near verbatim: ranked CTE with row_number(),

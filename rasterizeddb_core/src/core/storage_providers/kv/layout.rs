@@ -282,6 +282,16 @@ impl DeltaBatch {
     }
 }
 
+/// A delta batch every build refuses, naming its version: what stands where a
+/// build that knows no writer lease would otherwise find an empty store. See
+/// [`super::leased`].
+pub fn unreadable_delta() -> Vec<u8> {
+    let mut out = vec![0u8; DELTA_HEADER_LEN];
+    out[0..4].copy_from_slice(&MAGIC_DELTA.to_le_bytes());
+    out[4..6].copy_from_slice(&u16::MAX.to_le_bytes());
+    out
+}
+
 /// What is true of a file's base chunks, independent of any delta.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Meta {

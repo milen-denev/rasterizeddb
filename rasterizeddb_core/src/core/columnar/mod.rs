@@ -17,8 +17,11 @@
 
 pub mod bits;
 pub mod chunk;
+#[cfg(feature = "sharding_raft")]
+pub mod digest;
 pub mod exec;
 pub mod group;
+pub mod marks;
 pub mod sql;
 pub mod store;
 pub mod crdb;
@@ -37,24 +40,18 @@ use crate::core::ledger_hooks::WriteKind;
 /// Partitioning a columnar table, and moving versions between file sets, are
 /// refused until the groups can follow them.
 ///
-/// A column-only table (`only`) takes new rows and gives all of them up at
-/// once; the rest is refused: no row of it is in a place an UPDATE, or an
-/// ALTER that rewrites rows, would find it.
+/// A column-only table (`only`) takes new rows and lets rows be changed and
+/// deleted (`store::mark_out`, `store::delete_where`); the rest is refused:
+/// no row of it is in a place an ALTER that rewrites rows would
+/// find it.
 pub fn admit(table: &str, only: bool, write: &WriteKind<'_>) -> Result<(), String> {
     if only {
-        let what = match write {
-            WriteKind::Update => "UPDATE".to_string(),
-            WriteKind::InsertOnConflict => "INSERT … ON CONFLICT".to_string(),
-            // A column added with no value for the rows there are changes
-            // the schema alone: a row group without it reads NULL.
-            WriteKind::Alter(clause) if !(clause.starts_with("RENAME") || matches!(*clause, "NO-OP" | "ADD COLUMN NULL" | "SET ACCESS METHOD")) => {
-                format!("ALTER TABLE … {clause}")
-            }
-            _ => String::new(),
-        };
-        if !what.is_empty() {
+        if let WriteKind::Alter(clause) = write
+            && !takes_alter(clause)
+        {
             return Err(format!(
-                "0A000: {what} is not supported on column-only table \"{table}\": its rows are loaded, read by queries, and deleted all at once"
+                "0A000: ALTER TABLE … {clause} is not supported on column-only table \"{table}\": it would rewrite rows, or need them \
+                 where a row table has them; ALTER TABLE {table} SET ACCESS METHOD heap makes it one"
             ));
         }
     }
@@ -73,6 +70,49 @@ pub fn admit(table: &str, only: bool, write: &WriteKind<'_>) -> Result<(), Strin
         WriteKind::RawVersion | WriteKind::Move => "moving row versions".to_string(),
     };
     Err(format!("0A000: {what} is not supported on columnar table \"{table}\" yet"))
+}
+
+/// The refusal of a `CREATE UNIQUE INDEX` over an expression on column-only
+/// `table`: a row group holds no column the engine keeps for itself.
+pub fn refuse_unique_index(table: &str) -> String {
+    format!(
+        "0A000: a unique index over an expression is not supported on column-only table \"{table}\": add a generated column and make that \
+         unique, or ALTER TABLE {table} SET ACCESS METHOD heap"
+    )
+}
+
+/// Whether an `ALTER TABLE` clause (`AlterAction::column_only_label`) is one
+/// a column-only table takes. Most leave every row group as it is: a column
+/// added with no value for the rows there are reads NULL in a group without
+/// it, one value for all of them is noted (`store::fills`), a column dropped
+/// is not asked for, and what is promised of every row is judged over them
+/// first (`store::stored`). One that computes a value for each row writes the
+/// groups again (`rql::column_only_rewrite`).
+fn takes_alter(clause: &str) -> bool {
+    clause.starts_with("RENAME")
+        || matches!(
+            clause,
+            "NO-OP"
+                | "ADD COLUMN NULL"
+                | "ADD COLUMN"
+                | "DROP COLUMN"
+                | "SET DEFAULT"
+                | "ALTER COLUMN TYPE"
+                | "ALTER COLUMN IDENTITY"
+                | "ALTER COLUMN SETTING"
+                | "DROP CONSTRAINT"
+                | "ADD KEY"
+                | "UNIQUE INDEX"
+                | "ADD CHECK"
+                | "ADD FOREIGN KEY"
+                | "VALIDATE CONSTRAINT"
+                | "SET NOT NULL"
+                | "DROP NOT NULL"
+                | "DROP EXPRESSION"
+                | "SET EXPRESSION"
+                | "SET ACCESS METHOD"
+                | "REPLICA IDENTITY"
+        )
 }
 
 /// Freezes the settled rows of `name` after a load committed, when it is a

@@ -81,7 +81,7 @@ function scan(sql: string): ScannedSql {
         break;
       case 0x2d: // --
         if (b[i + 1] === 0x2d) {
-          while (i < n && b[i] !== 0x0a) i++;
+          while (i < n && b[i] !== 0x0a && b[i] !== 0x0d) i++;
         } else i++;
         break;
       case 0x2f: // /* */, nested as PostgreSQL nests them

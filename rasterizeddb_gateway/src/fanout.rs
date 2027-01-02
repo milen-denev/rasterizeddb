@@ -17,9 +17,10 @@
 use std::io;
 use std::rc::Rc;
 
-use rasterizeddb_router::rshard::{Merge, PartReply, Request, Response};
+use rasterizeddb_router::rshard::{Merge, PartReply, Request, Response, SCHEMA_MOVED};
 use tokio::io::AsyncWrite;
 
+use crate::config::Consistent;
 use crate::core::{CallError, Core};
 use crate::pg;
 use crate::session::{Outcome, Session};
@@ -41,6 +42,9 @@ impl Session {
         let in_txn = self.txn.status != b'I';
         if let Merge::Coordinator = merge {
             let home = self.core.shared.home(&map);
+            if !in_txn && !writes && self.consistent_fanout == Consistent::Hlc {
+                return self.coordinate_at_clock(msg, home).await;
+            }
             if in_txn {
                 // The home shard coordinates with the others outside this
                 // transaction: right only while it has run nowhere else, so
@@ -79,14 +83,19 @@ impl Session {
                     return Ok(Outcome::Done { error: true });
                 }
             }
-            return self.run_on(conn, home, msg, Vec::new(), None).await;
+            // Not `routed`: the shard is to coordinate it.
+            let by = self.decisions.last().cloned();
+            return self.run_on_as(conn, home, msg, Vec::new(), by.as_ref().map(|d| (d.source, &*d.text)), false).await;
         }
         let shards: Vec<u32> = map.shards().iter().map(|s| s.id).collect();
+        if !self.schema_ready(&shards).await {
+            return Ok(Outcome::Retry);
+        }
         if writes {
             if self.core.shared.cfg.two_phase {
                 return self.fan_write(conn, msg, merge, &shards).await;
             }
-            return self.each_shard(conn, msg, &shards).await;
+            return self.each_shard(conn, msg, merge, &shards).await;
         }
         if in_txn {
             if let Err((code, m)) = self.join_txn(&shards).await {
@@ -109,8 +118,13 @@ impl Session {
         committing::settle(std::time::Duration::from_secs(5)).await;
         // One snapshot across the shards (B6.1): every multi-shard commit
         // wholly in or wholly out.
-        let consistent = self.consistent_fanout;
-        if consistent && let Err((code, m)) = self.consistent_snapshots(&shards).await {
+        let consistent = self.consistent_fanout != Consistent::Off;
+        let snapped = match self.consistent_fanout {
+            Consistent::Off => Ok(()),
+            Consistent::Barrier => self.consistent_snapshots(&shards).await,
+            Consistent::Hlc => self.clock_snapshots(&shards, None).await,
+        };
+        if let Err((code, m)) = snapped {
             for &s in &shards {
                 let _ = self.quiet_query(s, "ROLLBACK").await;
             }
@@ -141,11 +155,14 @@ impl Session {
         // Parts refused before they ran because the map moved under them
         // (a shard one epoch apart): the shard, and whether it is behind.
         let mut moving: Vec<(u32, bool)> = Vec::new();
+        // ...or because the schema had.
+        let mut schema = false;
         for (s, h) in handles {
             match h.await {
                 Ok(Ok(p)) => parts.push((s, p)),
                 Ok(Err((code, _))) if code.as_bytes() == rasterizeddb_router::rshard::MOVED => moving.push((s, false)),
                 Ok(Err((code, _))) if code.as_bytes() == rasterizeddb_router::rshard::FENCED => moving.push((s, true)),
+                Ok(Err((code, _))) if code.as_bytes() == SCHEMA_MOVED => schema = true,
                 Ok(Err(e)) => {
                     failure.get_or_insert(e);
                 }
@@ -154,7 +171,8 @@ impl Session {
                 }
             }
         }
-        if failure.is_none() && !moving.is_empty() {
+        if failure.is_none() && (schema || !moving.is_empty()) {
+            self.schema_moved = schema;
             // Nothing ran on the refusing shards and the others only read:
             // the statement goes again once the map settles, so every part
             // answers at one epoch. A map one epoch ahead is fetched; a
@@ -174,6 +192,12 @@ impl Session {
             return Ok(Outcome::Retry);
         }
         if let Some((code, m)) = failure {
+            // The parts that did answer still hold their blocks.
+            if consistent {
+                for &s in &shards {
+                    let _ = self.quiet_query(s, "ROLLBACK").await;
+                }
+            }
             self.error_ready(&code, &m);
             return Ok(Outcome::Done { error: true });
         }
@@ -251,6 +275,122 @@ impl Session {
         result
     }
 
+    /// Opens a REPEATABLE READ, READ ONLY block on every shard at one commit
+    /// timestamp (B6.1, `rasterizeddb_core::core::shard::clock`): every
+    /// shard begins and answers its clock, and each then takes the snapshot
+    /// of the highest. Nothing is held up; a transaction prepared on a shard
+    /// at that moment is waited for there. `opening`: the client's own BEGIN
+    /// and what followed it, instead of the gateway's. On an error every
+    /// block is rolled back.
+    async fn clock_snapshots(&mut self, shards: &[u32], opening: Option<&[u8]>) -> Result<(), (String, String)> {
+        const TRIES: usize = 4;
+        let mut asks = opening.map_or_else(|| query_message("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY"), <[u8]>::to_vec);
+        push_query(&mut asks, "SHOW TRANSACTION CLOCK");
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            let failed = match self.clock_snapshots_once(shards, &asks).await {
+                Ok(()) => return Ok(()),
+                Err(e) => e,
+            };
+            let undo: Vec<(u32, String)> = shards.iter().map(|s| (*s, "ROLLBACK".to_string())).collect();
+            let _ = self.quiet_each(&undo).await;
+            if failed.0 != "40001" || attempt >= TRIES {
+                return Err(failed);
+            }
+        }
+    }
+
+    async fn clock_snapshots_once(&mut self, shards: &[u32], asks: &[u8]) -> Result<(), (String, String)> {
+        let work: Vec<(u32, Vec<u8>)> = shards.iter().map(|s| (*s, asks.to_vec())).collect();
+        let mut at = 0u64;
+        for (s, r) in self.send_each_replies(&work).await {
+            let reply = r.map_err(|e| ("08006".to_string(), format!("shard {s}: {e}")))?;
+            if let Some((_, m)) = pg::messages(&reply).find(|(t, _)| *t == b'E') {
+                let code = pg::error_sqlstate(m).unwrap_or("XX000");
+                let message = pg::error_message(m).unwrap_or_default();
+                // 42704: an older shard reads the SHOW as a parameter's.
+                return Err(if matches!(code, "0A000" | "42704") {
+                    ("0A000".to_string(), format!("rdb.consistent_fanout = hlc needs --commit-timestamps on every shard; shard {s}: {message}"))
+                } else {
+                    (code.to_string(), format!("shard {s}: {message}"))
+                });
+            }
+            let clock = pg::messages(&reply)
+                .find(|(t, _)| *t == b'D')
+                .and_then(|(_, m)| pg::data_row_first(m).flatten())
+                .and_then(|v| std::str::from_utf8(v).ok()?.parse::<u64>().ok())
+                .ok_or_else(|| ("XX000".to_string(), format!("shard {s} answered no clock")))?;
+            at = at.max(clock);
+        }
+        let work: Vec<(u32, String)> = shards.iter().map(|s| (*s, format!("SET TRANSACTION SNAPSHOT 'hlc:{at}'"))).collect();
+        let mut failed = None;
+        for (s, r) in self.quiet_each(&work).await {
+            match r {
+                Ok(None) => {}
+                Ok(Some((code, m))) => {
+                    failed.get_or_insert((code, format!("shard {s}: {m}")));
+                }
+                Err(e) => {
+                    failed.get_or_insert(("08006".to_string(), format!("shard {s}: {e}")));
+                }
+            }
+        }
+        failed.map_or(Ok(()), Err)
+    }
+
+    /// Under `rdb.consistent_fanout = hlc` and two-phase commit, a client's
+    /// `BEGIN … REPEATABLE READ … READ ONLY` block opens on every shard at
+    /// one timestamp before its first statement runs, so everything it
+    /// reads, wherever it lives, is of one moment. Any other block is left
+    /// as it is.
+    pub(crate) async fn open_clock_block(&mut self) -> Result<(), (String, String)> {
+        if self.consistent_fanout != Consistent::Hlc
+            || self.txn.status != b'T'
+            || self.txn.shard.is_some()
+            || self.txn.pending.is_empty()
+            || !self.core.shared.cfg.two_phase
+            || self.login.pinned.is_some()
+            || !begins_a_snapshot(&self.txn.opening)
+        {
+            return Ok(());
+        }
+        let shards: Vec<u32> = self.core.map().shards().iter().map(|s| s.id).collect();
+        let opening = self.txn.opening.clone();
+        self.clock_snapshots(&shards, Some(&opening)).await?;
+        self.txn.shard = shards.first().copied();
+        self.txn.shards = shards;
+        self.txn.pending.clear();
+        self.txn.pending_queries = 0;
+        Ok(())
+    }
+
+    /// An autocommit aggregate at one commit timestamp: its partials read in
+    /// blocks opened on every shard at that timestamp, and merged on the
+    /// home shard in its own.
+    async fn coordinate_at_clock(&mut self, msg: &[u8], home: u32) -> io::Result<Outcome> {
+        let shards: Vec<u32> = self.core.map().shards().iter().map(|s| s.id).collect();
+        if let Err((code, m)) = self.clock_snapshots(&shards, None).await {
+            self.error_ready(&code, &m);
+            return Ok(Outcome::Done { error: true });
+        }
+        let outcome = self.coordinate_here(msg, home, false).await;
+        let end = if matches!(outcome, Ok(Outcome::Done { error: false })) { "COMMIT" } else { "ROLLBACK" };
+        let work: Vec<(u32, String)> = shards.iter().map(|s| (*s, end.to_string())).collect();
+        for (s, r) in self.quiet_each(&work).await {
+            if !matches!(r, Ok(None)) {
+                log::warn!("shard {s} did not end a read's block: {r:?}");
+            }
+        }
+        // The block was the gateway's own: the client is in none.
+        self.txn.status = b'I';
+        let at = self.out.len();
+        if at >= 6 && self.out[at - 6..at - 1] == [b'Z', 0, 0, 0, 5] {
+            self.out[at - 1] = b'I';
+        }
+        outcome
+    }
+
     /// A read no one shard can answer (B4.5): each sharded table in
     /// `tables` read from every shard as fan-out parts, loaded into a
     /// temporary table on the home shard (which holds the unsharded ones),
@@ -285,6 +425,9 @@ impl Session {
         let map = self.core.map();
         let shards: Vec<u32> = map.shards().iter().map(|s| s.id).collect();
         let in_txn = self.txn.status != b'I';
+        if !self.schema_ready(&shards).await {
+            return Ok(Outcome::Retry);
+        }
         // The statement's other tables (not gathered) live on the home
         // shard: it runs there. Under two-phase commit every shard joins the
         // block first; without it the block's own shard reads its part inside
@@ -397,6 +540,9 @@ impl Session {
         let map = self.core.map();
         let shards: Vec<u32> = map.shards().iter().map(|s| s.id).collect();
         let home = self.core.shared.home(&map);
+        if !self.schema_ready(&shards).await {
+            return Ok(Outcome::Retry);
+        }
         let cap = self.core.shared.cfg.broadcast_max_bytes;
         // Each table's columns and rows, from the home shard.
         let mut copies: Vec<(String, Vec<String>, Vec<Vec<u8>>)> = Vec::new();
@@ -660,7 +806,7 @@ impl Session {
 
     /// `unrouted_writes = each_shard`: the write on every shard in turn,
     /// each in its own transaction; counts summed.
-    async fn each_shard<S: AsyncWrite + Unpin>(&mut self, conn: &mut S, msg: &[u8], shards: &[u32]) -> io::Result<Outcome> {
+    async fn each_shard<S: AsyncWrite + Unpin>(&mut self, conn: &mut S, msg: &[u8], merge: Merge, shards: &[u32]) -> io::Result<Outcome> {
         let _ = conn;
         let mut applied: Vec<u32> = Vec::new();
         let mut total = 0u64;
@@ -681,7 +827,10 @@ impl Session {
             };
             // A part, so the shard writes the rows it owns and skips the
             // ranges it does not.
-            let req = Request::ExecPart { session: id, map_epoch: self.core.map().epoch(), merge: Merge::Concat, bytes: msg.to_vec() }.encode();
+            let req = Request::ExecPart { session: id, map_epoch: self.core.map().epoch(), merge: merge.clone(), bytes: msg.to_vec() }.encode();
+            // Every shard's copy of a reference table has the same rows: one
+            // shard's answer is the statement's.
+            let counted = merge != Merge::Any || applied.is_empty();
             let mut bytes = Vec::new();
             let mut resp = link.call(&self.core, &req).await;
             loop {
@@ -690,7 +839,7 @@ impl Session {
                         if first_head.is_none() && !p.head.is_empty() {
                             first_head = Some(p.head.clone());
                         }
-                        for (_, r) in &p.rows {
+                        for (_, r) in p.rows.iter().filter(|_| counted) {
                             rows.extend_from_slice(r);
                         }
                         bytes.extend_from_slice(&p.tail);
@@ -716,7 +865,7 @@ impl Session {
                 && let Some((head, n)) = pg::tag_count(m)
             {
                 tag_head = head;
-                total += n;
+                total += if counted { n } else { 0 };
             }
             applied.push(s);
         }
@@ -858,6 +1007,9 @@ impl Session {
             }
             self.end_txn();
         }
+        // In the client's own block other shards' parts may have run: only
+        // the client can start it over.
+        let code = if !implicit && code.as_bytes() == SCHEMA_MOVED { "40001" } else { code };
         self.error_ready(code, m);
         Outcome::Done { error: true }
     }
@@ -899,9 +1051,13 @@ impl Session {
                 _ => return Ok(None),
             }
         }
+        let shards: Vec<u32> = groups.keys().copied().collect();
         if groups.len() == 1 {
-            let s = *groups.keys().next().expect("one group");
-            return self.run_on(conn, s, msg, Vec::new(), None).await.map(Some);
+            let by = self.decisions.last().cloned();
+            return self.run_on(conn, shards[0], msg, Vec::new(), by.as_ref().map(|d| (d.source, &*d.text))).await.map(Some);
+        }
+        if !self.schema_ready(&shards).await {
+            return Ok(Some(Outcome::Retry));
         }
         if !self.core.shared.cfg.two_phase {
             self.error_ready(
@@ -915,7 +1071,6 @@ impl Session {
             return Ok(Some(Outcome::Done { error: true }));
         }
         self.core.counters.borrow_mut().fan_outs += 1;
-        let shards: Vec<u32> = groups.keys().copied().collect();
         let implicit = self.begin_implicit();
         if let Err((code, m)) = self.join_txn(&shards).await {
             return Ok(Some(self.write_failed(implicit, &code, &m).await));
@@ -930,7 +1085,7 @@ impl Session {
                 Err((code, m)) => return Ok(Some(self.write_failed(implicit, &code, &format!("shard {s}: {m}")).await)),
             };
             let mut req = Vec::new();
-            Request::encode_pg(&mut req, id, epoch, &query_message(&rows.statement(idx)));
+            self.encode_checked(&mut req, *s, id, epoch, &query_message(&rows.statement(idx)));
             handles.push((*s, tokio::task::spawn_local(crate::meter::carry(collect_pg(self.core.clone(), *s, id, req)))));
         }
         let mut replies = Vec::with_capacity(handles.len());
@@ -1084,7 +1239,7 @@ impl Session {
     /// One extended-protocol statement (`[Parse] Bind [Describe] Execute
     /// Sync`), as any shard can run it: the client's statement under the
     /// unnamed name, parsed in the batch itself. `None` for any other batch.
-    fn one_statement(&self, batch: &[u8]) -> Option<OneStatement> {
+    pub(crate) fn one_statement(&self, batch: &[u8]) -> Option<OneStatement> {
         // One more than the longest that fits: a batch may hold millions.
         let msgs: Vec<(u8, &[u8])> = pg::messages(batch).take(6).collect();
         let tags: Vec<u8> = msgs.iter().map(|(t, _)| *t).collect();
@@ -1115,13 +1270,24 @@ impl Session {
             || self.out.get(start..).is_some_and(|answer| pg::messages(answer).any(|(t, _)| t == b'1'))
     }
 
+    /// The one shard of the block that `batch` ends, under two-phase commit:
+    /// it goes there, with nothing to prepare, as a simple query's does.
+    pub(crate) fn ends_on(&self, batch: &[u8]) -> Option<u32> {
+        if self.txn.shards.len() != 1 || self.txn.status == b'I' || !self.core.shared.cfg.two_phase || batch.len() > 4096 {
+            return None;
+        }
+        let one = self.one_statement(batch)?;
+        matches!(crate::session::local_of(&one.text), crate::session::Local::End { .. }).then(|| self.txn.shards[0])
+    }
+
     /// COMMIT or ROLLBACK sent with the extended protocol, under two-phase
     /// commit: the block ends on every shard it reached, as it does for a
     /// simple query. Sent to a shard like any statement, it would end there
-    /// alone. `None` for any other batch, and while no shard is reached.
+    /// alone. `None` for any other batch, and for a block on one shard or none
+    /// ([`Self::ends_on`]).
     pub(crate) async fn end_prepared(&mut self, batch: &[u8]) -> Option<Outcome> {
         // Nothing longer is one of them: not worth taking apart.
-        if self.txn.shards.is_empty() || batch.len() > 4096 {
+        if self.txn.shards.len() < 2 || batch.len() > 4096 {
             return None;
         }
         // COMMIT AND CHAIN opens another block: the shard's to do.
@@ -1239,8 +1405,12 @@ impl Session {
             let Some((one, orig)) = crate::split::renumber(&rows.statement(&[i])) else {
                 return Ok(None);
             };
-            let template = match crate::route::template(&self.core, &self.login.database, rasterizeddb_router::rshard::Source::Parse, &one, home).await {
-                Ok(t) => t,
+            let source = rasterizeddb_router::rshard::Source::Parse;
+            let template = match crate::route::template(&self.core, &self.login.database, &self.schema, source, &one, home).await {
+                Ok(r) => {
+                    self.decided_by(source, one.as_str().into(), r.clone());
+                    r.template.clone()
+                }
                 Err(_) => return Ok(None),
             };
             let shard = match template {
@@ -1267,8 +1437,11 @@ impl Session {
             return Ok(Some(Outcome::Done { error: true }));
         }
         let _ = conn;
-        self.core.counters.borrow_mut().fan_outs += 1;
         let shards: Vec<u32> = groups.keys().copied().collect();
+        if !self.schema_ready(&shards).await {
+            return Ok(Some(Outcome::Retry));
+        }
+        self.core.counters.borrow_mut().fan_outs += 1;
         // One shard outside a block: one INSERT is atomic there by itself.
         let implicit = if shards.len() > 1 { self.begin_implicit() } else { false };
         if (implicit || self.txn.status != b'I')
@@ -1294,7 +1467,7 @@ impl Session {
             pg::encode_describe(&mut d, kind);
             pg::encode_sync(&mut d);
             let mut req = Vec::new();
-            Request::encode_pg(&mut req, id, map.epoch(), &d);
+            self.encode_checked(&mut req, first, id, map.epoch(), &d);
             match collect_pg(self.core.clone(), first, id, req).await {
                 Ok(bytes) => {
                     if let Some((_, m)) = pg::messages(&bytes).find(|(t, _)| *t == b'E') {
@@ -1338,7 +1511,7 @@ impl Session {
                 vs.parsed.remove("");
             }
             let mut req = Vec::new();
-            Request::encode_pg(&mut req, id, map.epoch(), &b);
+            self.encode_checked(&mut req, *s, id, map.epoch(), &b);
             handles.push((*s, tokio::task::spawn_local(crate::meter::carry(collect_pg(self.core.clone(), *s, id, req)))));
         }
         let mut replies = Vec::with_capacity(handles.len());
@@ -1407,6 +1580,8 @@ impl Session {
     /// home, a COPY TO), for the caller to answer as before.
     pub(crate) async fn copy_split_start<S: AsyncWrite + Unpin>(&mut self, conn: &mut S, text: &str) -> io::Result<Option<Outcome>> {
         let _ = conn;
+        // (Else a comment before it had the rows loaded into one shard alone.)
+        let text = crate::session::past_comments(text);
         let copy = match crate::copysplit::parse(text) {
             None => return Ok(None),
             Some(Ok(c)) => c,
@@ -1423,8 +1598,8 @@ impl Session {
             Some(c) => c.clone(),
             None => {
                 let sql = format!(
-                    "SELECT column_name FROM information_schema.columns WHERE table_name = '{}' ORDER BY ordinal_position",
-                    copy.table.replace('\'', "''")
+                    "SELECT column_name FROM information_schema.columns WHERE table_name = {} ORDER BY ordinal_position",
+                    crate::split::literal(&copy.table)
                 );
                 match self.first_column(home, &sql).await {
                     Ok(names) => names.into_iter().flatten().collect(),
@@ -1447,13 +1622,31 @@ impl Session {
         );
         // A keyed INSERT: rows split by key. A write that fans out with no
         // key: a reference table, every row to every shard.
-        let (key, family, broadcast) = match crate::route::template(&self.core, &self.login.database, rasterizeddb_router::rshard::Source::Parse, &probe, home).await {
-            Ok(rasterizeddb_router::rshard::RouteTemplate::Param { index, family }) => (index as usize, family, false),
-            Ok(rasterizeddb_router::rshard::RouteTemplate::FanOut { writes: true, .. }) => (0, rasterizeddb_router::KeyFamily::Integer, true),
+        self.decisions.clear();
+        let source = rasterizeddb_router::rshard::Source::Parse;
+        let Ok(r) = crate::route::template(&self.core, &self.login.database, &self.schema, source, &probe, home).await else {
+            return Ok(None);
+        };
+        self.decided_by(source, probe.as_str().into(), r.clone());
+        // Its rows go out later, shard by shard, and none is taken back: every
+        // shard is asked now.
+        let every: Vec<u32> = map.shards().iter().map(|s| s.id).collect();
+        if !self.schema_ready(&every).await {
+            return Ok(Some(Outcome::Retry));
+        }
+        let (key, family, broadcast) = match r.template {
+            rasterizeddb_router::rshard::RouteTemplate::Param { index, family } => (index as usize, family, false),
+            rasterizeddb_router::rshard::RouteTemplate::FanOut { writes: true, .. } => (0, rasterizeddb_router::KeyFamily::Integer, true),
             _ => return Ok(None),
         };
         if self.txn.status == b'E' {
             self.error_ready("25P02", "current transaction is aborted, commands ignored until end of transaction block");
+            return Ok(Some(Outcome::Done { error: true }));
+        }
+        // (Of no matter to a table with one home, whose shard reads them.)
+        if let Some(e) = &copy.refused {
+            let (code, msg) = e.split_once(": ").unwrap_or(("0A000", e));
+            self.error_ready(code, msg);
             return Ok(Some(Outcome::Done { error: true }));
         }
         let atomic = self.core.shared.cfg.two_phase;
@@ -1475,12 +1668,13 @@ impl Session {
         self.core.counters.borrow_mut().fan_outs += 1;
         let ncols = columns.len();
         let header = copy.header;
+        let held = pg::Held::new(&self.core.shared.large).sharing(self.login.slot.limit().kept()).lasting();
         self.copy_split = Some(crate::copysplit::Split {
             copy,
             statement: text.trim().trim_end_matches(';').to_string(),
             key,
             family,
-            rows: crate::copysplit::Rows::new(),
+            rows: crate::copysplit::Rows::new().counted_in(held),
             header_line: None,
             header_pending: header,
             buffers: std::collections::BTreeMap::new(),
@@ -1571,10 +1765,18 @@ impl Session {
         if let Err(e) = result {
             let (code, msg) = e.split_once(": ").map(|(c, m)| (c.to_string(), m.to_string())).unwrap_or(("22P04".into(), e));
             split.failure = Some((code, msg));
+            // Nothing of it is loaded any more: the client may go on
+            // sending for long.
+            split.rows = crate::copysplit::Rows::new();
+            split.buffers.clear();
             return;
         }
         for (s, rows) in routed {
             split.buffers.entry(s).or_default().extend_from_slice(&rows);
+        }
+        // A header with no row after it is compared all the same.
+        if end && copy.header_match && split.header_line.is_some() && split.opened.is_empty() && split.buffers.is_empty() {
+            split.buffers.extend(every.first().map(|s| (*s, Vec::new())));
         }
         let full: Vec<u32> = split.buffers.iter().filter(|(_, b)| end || b.len() >= crate::copysplit::FLUSH_BYTES).map(|(s, _)| *s).collect();
         for s in full {
@@ -1594,6 +1796,11 @@ impl Session {
             let split = self.copy_split.as_ref().expect("a split COPY");
             (split.opened.contains(&s), split.atomic, split.statement.clone())
         };
+        // Its COPY went with its session. Another one is in none, and takes
+        // rows without a word.
+        if opened && !self.lives_on(s) {
+            return Err(copy_gone(s));
+        }
         let id = self.ensure_vs(s).await.map_err(|(c, m)| (c, format!("shard {s}: {m}")))?;
         let epoch = self.core.map().epoch();
         if !opened {
@@ -1605,8 +1812,11 @@ impl Session {
             q.extend_from_slice(statement.as_bytes());
             q.push(0);
             let mut req = Vec::new();
-            Request::encode_pg(&mut req, id, epoch, &q);
-            let reply = collect_pg(self.core.clone(), s, id, req).await?;
+            self.encode_checked(&mut req, s, id, epoch, &q);
+            let reply = collect_pg(self.core.clone(), s, id, req).await.map_err(|(code, m)| {
+                // The client's rows are gone by now: it starts the COPY over.
+                (if code.as_bytes() == SCHEMA_MOVED { "40001".to_string() } else { code }, m)
+            })?;
             if let Some((_, m)) = pg::messages(&reply).find(|(t, _)| *t == b'E') {
                 return Err((pg::error_sqlstate(m).unwrap_or("XX000").to_string(), format!("shard {s}: {}", pg::error_message(m).unwrap_or_default())));
             }
@@ -1639,20 +1849,32 @@ impl Session {
             return self.copy_split_abort(&code, &msg).await;
         }
         let opened = split.opened.clone();
+        // One shard's COPY is gone: the others are ended too, before any of
+        // them stores its part.
+        if let Some(s) = opened.iter().copied().find(|s| !self.lives_on(*s)) {
+            let (code, msg) = copy_gone(s);
+            return self.copy_split_abort(&code, &msg).await;
+        }
         let mut done = Vec::new();
         pg::put(&mut done, b'c', &[]);
         let work: Vec<(u32, Vec<u8>)> = opened.iter().map(|s| (*s, done.clone())).collect();
         // Each shard's CopyDone at once; its reply carries its count.
         let mut handles = Vec::new();
+        let mut failure = None;
         let epoch = self.core.map().epoch();
         for (s, msgs) in &work {
-            let Ok(id) = self.ensure_vs(*s).await else { continue };
+            let id = match self.ensure_vs(*s).await {
+                Ok(id) => id,
+                Err((code, m)) => {
+                    failure.get_or_insert((code, format!("shard {s}: {m}")));
+                    continue;
+                }
+            };
             let mut req = Vec::new();
             Request::encode_pg(&mut req, id, epoch, msgs);
             handles.push((*s, tokio::task::spawn_local(crate::meter::carry(collect_pg(self.core.clone(), *s, id, req)))));
         }
         let mut total = 0u64;
-        let mut failure = None;
         let mut applied = Vec::new();
         for (s, h) in handles {
             match h.await {
@@ -1729,11 +1951,15 @@ impl Session {
     ///   on one filesystem report the same).
     pub(crate) async fn cluster_show<S: AsyncWrite + Unpin>(&mut self, conn: &mut S, text: &str) -> io::Result<Option<Outcome>> {
         let _ = conn;
-        if !crate::session::begins_with_word(text, &["show"]) {
+        if !crate::session::begins_with_word(crate::session::past_comments(text), &["show"]) {
             return Ok(None);
         }
+        let Some(one) = crate::split::one(text) else {
+            return Ok(None);
+        };
+        let text = &*one;
         // None of them has more than four words.
-        let up = crate::session::first_words(text.trim().trim_end_matches(';'), 5).join(" ").to_ascii_uppercase();
+        let up = crate::session::first_words(text, 5).join(" ").to_ascii_uppercase();
         let kind = match up.as_str() {
             "SHOW TABLES" => 0,
             "SHOW STORAGE LOCATIONS" | "SHOW STORAGE PLACEMENTS" | "SHOW SHARD LOAD" => 1,
@@ -1750,7 +1976,7 @@ impl Session {
         // A plain table's statistics are the home shard's (or, for a
         // reference table, any shard's): passed through as they are.
         if kind == 4 {
-            let name = text.trim().trim_end_matches(';').split_whitespace().nth(3).unwrap_or_default();
+            let name = text.split_whitespace().nth(3).unwrap_or_default();
             let name = name.strip_prefix('"').and_then(|n| n.strip_suffix('"')).unwrap_or(name);
             if !self.partitioned(name, home).await {
                 return Ok(None);
@@ -1820,6 +2046,10 @@ impl Session {
                             Some((*s, r.get(1)?.clone().unwrap_or_default()))
                         })
                         .collect();
+                    if LARGEST.contains(&metric.as_str()) {
+                        out.push(largest(&metric, &answers).unwrap_or_else(|| row.clone()));
+                        continue;
+                    }
                     let value = if counts.contains(&metric.as_str()) {
                         values.iter().filter_map(|(_, v)| v.parse::<i128>().ok()).sum::<i128>().to_string()
                     } else if metric == "free_bytes" {
@@ -1936,10 +2166,13 @@ impl Session {
     /// else. Only roles named in `rebalance_roles` may run them.
     pub(crate) async fn rebalance_stmt<S: AsyncWrite + Unpin>(&mut self, conn: &mut S, text: &str) -> io::Result<Option<Outcome>> {
         let _ = conn;
-        if !crate::session::begins_with_word(text, &["show", "rebalance"]) {
+        if !crate::session::begins_with_word(crate::session::past_comments(text), &["show", "rebalance"]) {
             return Ok(None);
         }
-        let up = crate::session::first_words(text.trim().trim_end_matches(';'), 6).join(" ").to_ascii_uppercase();
+        let Some(one) = crate::split::one(text) else {
+            return Ok(None);
+        };
+        let up = crate::session::first_words(&one, 6).join(" ").to_ascii_uppercase();
         let words: Vec<&str> = up.split(' ').collect();
         let max_moves = match words.as_slice() {
             ["SHOW", "REBALANCE", "PLAN"] | ["SHOW", "REBALANCE", "STATUS"] | ["REBALANCE", "CLUSTER"] => None,
@@ -2029,8 +2262,14 @@ impl Session {
     /// `REVOKE` on a table only the home shard holds is skipped where the
     /// table does not exist. Outside a transaction block only. The gateway's
     /// cached login keys are dropped, so a new password counts at once.
+    ///
+    /// `None` too for a privilege in a database that no other shard has
+    /// (`alone`): it goes to the home shard as any schema change of it does.
+    /// The others refused the database after the home shard had taken it.
     pub(crate) async fn role_stmt<S: AsyncWrite + Unpin>(&mut self, conn: &mut S, text: &str) -> io::Result<Option<Outcome>> {
         let _ = conn;
+        // (One shard takes the statement as it takes any.)
+        let text = if self.core.map().shards().len() > 1 { crate::session::past_comments(text) } else { text };
         if !crate::session::begins_with_word(text, &["create", "alter", "drop", "comment", "grant", "revoke"]) {
             return Ok(None);
         }
@@ -2038,6 +2277,9 @@ impl Session {
             return Ok(None);
         };
         if self.login.pinned.is_some() {
+            return Ok(None);
+        }
+        if kind == RoleKind::Privilege && crate::alone::changes(text) && (self.goes_alone() || Box::pin(self.ask_alone()).await) {
             return Ok(None);
         }
         if self.txn.status != b'I' {
@@ -2051,7 +2293,8 @@ impl Session {
         let home = self.core.shared.home(&map);
         let mut order: Vec<u32> = map.shards().iter().map(|s| s.id).filter(|&s| s != home).collect();
         order.insert(0, home);
-        let statement = text.trim().trim_end_matches(';');
+        let one = crate::split::one(text);
+        let statement = one.as_deref().unwrap_or(text);
         let mut applied: Vec<u32> = Vec::new();
         let mut tag = String::new();
         for s in order {
@@ -2098,9 +2341,17 @@ impl Session {
     async fn partitioned(&mut self, table: &str, home: u32) -> bool {
         let probe = format!("SELECT count(*) FROM {}", quote_ident(table));
         matches!(
-            crate::route::template(&self.core, &self.login.database, rasterizeddb_router::rshard::Source::Shape, &probe, home).await,
+            crate::route::template(&self.core, &self.login.database, &self.schema, rasterizeddb_router::rshard::Source::Shape, &probe, home).await.map(|r| r.template.clone()),
             Ok(rasterizeddb_router::rshard::RouteTemplate::FanOut { .. })
         )
+    }
+
+    /// One batch for `shard`'s session, which the shard refuses when its
+    /// schema is not the one the batch was routed by.
+    fn encode_checked(&self, req: &mut Vec<u8>, shard: u32, id: u64, epoch: u64, msgs: &[u8]) {
+        Request::begin_pg(req, true, self.checked(shard), id, epoch);
+        req.extend_from_slice(msgs);
+        Request::finish_pg(req);
     }
 
     fn partial(&mut self, code: &str, message: &str, applied: &[u32]) -> Outcome {
@@ -2109,6 +2360,7 @@ impl Session {
         } else {
             format!("{message}; the write already applied on shards {applied:?} and is not undone there")
         };
+        let code = if !applied.is_empty() && code.as_bytes() == SCHEMA_MOVED { "40001" } else { code };
         self.error_ready(code, &msg);
         Outcome::Done { error: true }
     }
@@ -2145,7 +2397,8 @@ fn extended_statement(msg: &[u8]) -> Option<(String, pg::BindAll)> {
 /// values, for [`gateway_top_n`]; `None` for a bound value that is not a
 /// whole number.
 fn bind_tail(text: &str, bind: &pg::BindAll) -> Option<String> {
-    let t = text.trim().trim_end_matches(';').trim_end();
+    let one = crate::split::one(text)?;
+    let t = &*one;
     let (_, words) = tail_words(t)?;
     let mut out = t.to_string();
     for w in words.windows(2).rev() {
@@ -2168,7 +2421,22 @@ fn bind_tail(text: &str, bind: &pg::BindAll) -> Option<String> {
 }
 
 /// A simple Query message for `sql`.
-fn query_message(sql: &str) -> Vec<u8> {
+/// Whether a block's opening messages begin it REPEATABLE READ and READ ONLY.
+fn begins_a_snapshot(opening: &[u8]) -> bool {
+    let Some(text) = pg::messages(opening).next().and_then(|(_, m)| pg::query_text(m)) else {
+        return false;
+    };
+    let words: Vec<String> = crate::split::words(&text).map(|(_, w)| w.to_ascii_uppercase()).collect();
+    let has = |pair: [&str; 2]| words.windows(2).any(|w| w[0] == pair[0] && w[1] == pair[1]);
+    has(["REPEATABLE", "READ"]) && has(["READ", "ONLY"])
+}
+
+/// The refusal of a COPY whose shard session is gone before its end.
+fn copy_gone(shard: u32) -> (String, String) {
+    ("08006".to_string(), format!("the connection to shard {shard} was lost during the COPY"))
+}
+
+pub(crate) fn query_message(sql: &str) -> Vec<u8> {
     let mut m = Vec::with_capacity(sql.len() + 6);
     push_query(&mut m, sql);
     m
@@ -2200,13 +2468,19 @@ fn tail_words(t: &str) -> Option<(usize, Vec<(String, usize)>)> {
 /// none: every row, in order). The shards check the keys are output
 /// columns.
 fn gateway_top_n(sql: &str) -> Option<(String, u64, u64)> {
-    let t = sql.trim().trim_end_matches(';').trim_end();
-    if !t.to_ascii_uppercase().contains("ORDER BY") {
-        return None;
+    let one = crate::split::one(sql)?;
+    let t = &*one;
+    let mut order = None;
+    let mut order_at = None;
+    for (at, w) in crate::split::words(t) {
+        if w.eq_ignore_ascii_case("by") && order.is_some() {
+            order_at = order;
+        }
+        order = w.eq_ignore_ascii_case("order").then_some(at);
     }
+    let order_at = order_at?;
     // This statement's ORDER BY, not a subquery's: after the last ')'.
-    let upper = t.to_ascii_uppercase();
-    if upper.rfind("ORDER BY")? < t.rfind(')').unwrap_or(0) {
+    if order_at < t.rfind(')').unwrap_or(0) {
         return None;
     }
     let (_, words) = tail_words(t)?;
@@ -2231,8 +2505,8 @@ fn gateway_top_n(sql: &str) -> Option<(String, u64, u64)> {
     }
     // Nothing else after the ORDER BY: no parameter LIMIT, no FETCH, no
     // locking clause, no second LIMIT.
-    let order_at = upper.rfind("ORDER BY")?;
-    if upper[order_at..cut].split(|c: char| !c.is_ascii_alphanumeric() && c != '_').any(|w| matches!(w, "LIMIT" | "OFFSET" | "FETCH" | "FOR")) {
+    let rest = t.get(order_at..cut)?;
+    if crate::split::words(rest).any(|(_, w)| ["LIMIT", "OFFSET", "FETCH", "FOR"].iter().any(|k| w.eq_ignore_ascii_case(k))) {
         return None;
     }
     let head = t[..cut].trim_end();
@@ -2242,10 +2516,17 @@ fn gateway_top_n(sql: &str) -> Option<(String, u64, u64)> {
 
 /// `SELECT DISTINCT …` (not DISTINCT ON) with no ORDER BY, LIMIT or OFFSET.
 fn is_plain_distinct(sql: &str) -> bool {
-    let up = sql.trim_start().to_ascii_uppercase();
-    let Some(rest) = up.strip_prefix("SELECT") else { return false };
-    let rest = rest.trim_start();
-    rest.starts_with("DISTINCT") && !rest.starts_with("DISTINCT ON") && !up.contains(" ORDER BY ") && !up.contains(" LIMIT ") && !up.contains(" OFFSET ")
+    let mut words = crate::split::words(crate::split::past(sql)).map(|(_, w)| w).peekable();
+    let is = |w: Option<&str>, k: &str| w.is_some_and(|w| w.eq_ignore_ascii_case(k));
+    if !is(words.next(), "SELECT") || !is(words.next(), "DISTINCT") || is(words.peek().copied(), "ON") {
+        return false;
+    }
+    while let Some(w) = words.next() {
+        if is(Some(w), "LIMIT") || is(Some(w), "OFFSET") || (is(Some(w), "ORDER") && is(words.peek().copied(), "BY")) {
+            return false;
+        }
+    }
+    true
 }
 
 /// Appends a simple Query message for `sql`.
@@ -2259,18 +2540,19 @@ fn push_query(out: &mut Vec<u8>, sql: &str) {
 /// One extended-protocol statement of a client's batch.
 pub(crate) struct OneStatement {
     /// The batch's own Parse message, if it had one.
-    parse: Option<Vec<u8>>,
-    bind: pg::BindAll,
+    pub(crate) parse: Option<Vec<u8>>,
+    pub(crate) bind: pg::BindAll,
     /// `b'S'` or `b'P'`.
-    describe: Option<u8>,
-    text: String,
+    pub(crate) describe: Option<u8>,
+    pub(crate) text: String,
     types: Vec<u32>,
 }
 
 /// Which of the statements `role_stmt` applies on every shard.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RoleKind {
-    /// CREATE / ALTER / DROP ROLE, USER, GROUP; COMMENT ON ROLE.
+    /// CREATE / ALTER / DROP ROLE, USER, GROUP; COMMENT ON ROLE; ALTER
+    /// DATABASE … SET and RESET.
     Role,
     /// GRANT, REVOKE, ALTER DEFAULT PRIVILEGES.
     Privilege,
@@ -2279,10 +2561,8 @@ pub(crate) enum RoleKind {
 /// Whether `text` is one role or privilege statement the gateway applies on
 /// every shard (`role_stmt`).
 pub(crate) fn role_statement_kind(text: &str) -> Option<RoleKind> {
-    let t = text.trim().trim_end_matches(';').trim();
-    if t.contains(';') {
-        return None;
-    }
+    let one = crate::split::one(text)?;
+    let t = &*one;
     let up: Vec<String> = crate::session::first_words(t, 4).iter().map(|w| w.to_ascii_uppercase()).collect();
     let w = |i: usize| up.get(i).map(String::as_str).unwrap_or("");
     match (w(0), w(1)) {
@@ -2290,7 +2570,39 @@ pub(crate) fn role_statement_kind(text: &str) -> Option<RoleKind> {
         ("COMMENT", "ON") if w(2) == "ROLE" => Some(RoleKind::Role),
         ("GRANT" | "REVOKE", _) => Some(RoleKind::Privilege),
         ("ALTER", "DEFAULT") if w(2) == "PRIVILEGES" => Some(RoleKind::Privilege),
+        ("ALTER", "DATABASE") if sets_database(t) => Some(RoleKind::Role),
         _ => None,
+    }
+}
+
+/// Whether `t`, an ALTER DATABASE, is `ALTER DATABASE name SET …` or `RESET
+/// …`: a setting its sessions start with, which every shard keeps for
+/// itself (a shard's database has the name the client connects to). `SET
+/// TABLESPACE` is about files.
+fn sets_database(t: &str) -> bool {
+    let Some(at) = t.to_ascii_uppercase().find("DATABASE") else { return false };
+    let rest = t[at + "DATABASE".len()..].trim_start();
+    let rest = match rest.strip_prefix('"') {
+        // A quoted name may have spaces, and quotes written twice.
+        Some(quoted) => {
+            let b = quoted.as_bytes();
+            let mut i = 0;
+            loop {
+                match b.get(i) {
+                    Some(b'"') if b.get(i + 1) == Some(&b'"') => i += 2,
+                    Some(b'"') => break &quoted[i + 1..],
+                    Some(_) => i += 1,
+                    None => return false,
+                }
+            }
+        }
+        None => rest.trim_start_matches(|c: char| !c.is_whitespace()),
+    };
+    let words = crate::session::first_words(rest, 2);
+    match words.first().map(String::as_str) {
+        Some("set") => words.get(1).is_some_and(|w| w != "tablespace"),
+        Some("reset") => words.len() == 2,
+        _ => false,
     }
 }
 
@@ -2304,6 +2616,28 @@ const NOT_SUMMED: &[&str] = &[
     "last_row_id", "next_transaction_id", "oldest_active_transaction", "forgotten_below", "check_constraints", "generated_columns",
     "default_expressions", "path_indexes", "foreign_keys", "unique_constraints", "unique_indexes", "json_columns", "avg_row_bytes",
 ];
+
+/// Metrics that say how long or how old something is: the cluster's is the
+/// largest of its shards'.
+const LARGEST: &[&str] = &["oldest_transaction_seconds"];
+
+/// The row of `metric` with the largest value, and in its last column
+/// (`detail`) the shard it is from: what it names is on that shard.
+fn largest(metric: &str, answers: &[ShardAnswer]) -> Option<Vec<Option<String>>> {
+    let (_, shard, row) = answers
+        .iter()
+        .filter_map(|(s, _, rows)| {
+            let r = rows.iter().find(|r| r.first().and_then(|c| c.as_deref()) == Some(metric))?;
+            Some((r.get(1)?.as_deref()?.parse::<i128>().ok()?, *s, r))
+        })
+        // The first shard of those with the same value.
+        .max_by_key(|&(v, s, _)| (v, std::cmp::Reverse(s)))?;
+    let mut row = row.clone();
+    if let Some(Some(detail)) = row.get_mut(2) {
+        *detail = format!("shard {shard}: {detail}");
+    }
+    Some(row)
+}
 
 /// One plain batch's whole reply on `shard`, every chunk fetched.
 pub(crate) async fn collect_pg(core: Rc<Core>, shard: u32, id: u64, req: Vec<u8>) -> Result<Vec<u8>, (String, String)> {
@@ -2488,6 +2822,17 @@ mod tests {
         assert_eq!(g("SELECT id FROM t"), None);
         assert_eq!(g("SELECT id FROM t ORDER BY id FOR UPDATE"), None);
         assert_eq!(g("SELECT id FROM t ORDER BY id LIMIT 2 LIMIT 3"), None);
+        // What a comment or a string says is no clause.
+        assert_eq!(g("SELECT id FROM t ORDER/**/BY id -- LIMIT 5"), Some(("SELECT id FROM t ORDER BY id".into(), u64::MAX, 0)));
+        assert_eq!(g("SELECT id FROM t ORDER BY id -- a\rLIMIT 3 /* OFFSET 2 */;"), Some(("SELECT id FROM t ORDER BY id LIMIT 3".into(), 3, 0)));
+        assert_eq!(g("SELECT 'ORDER BY' FROM t LIMIT 3"), None);
+        let distinct = super::is_plain_distinct;
+        assert!(distinct("SELECT DISTINCT a FROM t") && distinct("-- a\rselect/* b */distinct ' LIMIT ' FROM t -- ORDER BY a"));
+        for not in ["SELECT DISTINCT ON (a) a FROM t", "SELECT DISTINCT/**/ON (a) a FROM t", "SELECT DISTINCT a FROM t ORDER\nBY a", "SELECT DISTINCT a FROM t\nLIMIT 2", "SELECT a FROM t"] {
+            assert!(!distinct(not), "{not}");
+        }
+        assert!(begins_a_snapshot(&query_message("BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY")));
+        assert!(!begins_a_snapshot(&query_message("BEGIN /* REPEATABLE READ */ READ ONLY")));
     }
 
     use super::*;
@@ -2621,77 +2966,90 @@ fn type_name(oid: u32) -> &'static str {
         1082 => "date",
         1114 => "timestamp",
         1184 => "timestamptz",
+        1083 => "time",
+        1266 => "timetz",
+        1186 => "interval",
         2950 => "uuid",
         3802 => "jsonb",
         114 => "json",
+        // The catalogue's own: an oid is ordered as a number. The engine has
+        // no column of type "char" (18).
+        26 => "oid",
+        19 => "name",
+        869 => "inet",
+        650 => "cidr",
         _ => "text",
     }
 }
 
 /// `text` with every table in `renames` written as its temporary, outside
-/// string literals. A dotted name is read part by part:
+/// strings and comments. A dotted name is read part by part:
 /// - `t` is a relation;
 /// - `public.t` is a relation (the schema dropped: temporaries are not in it);
 /// - `t.c` is a column of `t` (the qualifier renamed);
 /// - `s.t.c` likewise.
 fn rename_tables(text: &str, renames: &[(String, String)]) -> String {
+    use crate::split::{gap, ident, skip};
     let b = text.as_bytes();
     let mut out = String::with_capacity(text.len() + 64);
-    let mut i = 0;
+    let (mut i, mut copied) = (0usize, 0usize);
     let temp_of = |part: &str| {
-        let name = if part.starts_with('"') { part.trim_matches('"').to_string() } else { part.to_ascii_lowercase() };
+        let name = match part.strip_prefix('"') {
+            Some(quoted) => quoted.strip_suffix('"').unwrap_or(quoted).replace("\"\"", "\""),
+            None => part.to_ascii_lowercase(),
+        };
         renames.iter().find(|(t, _)| *t == name).map(|(_, temp)| quote_ident(temp))
     };
+    let begins = |c: u8| c == b'"' || (ident(c) && !c.is_ascii_digit());
     while i < b.len() {
         let c = b[i];
-        if c == b'\'' {
-            let end = b[i + 1..].iter().position(|&x| x == b'\'').map_or(b.len(), |p| i + 2 + p);
-            out.push_str(&text[i..end.min(b.len())]);
-            i = end;
-            continue;
-        }
-        let ident_start = (c.is_ascii_alphabetic() || c == b'_' || c == b'"') && (i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_' || b[i - 1] == b'$'));
-        if !ident_start {
-            out.push(c as char);
-            i += 1;
-            continue;
+        if c != b'"' {
+            if let Some(end) = skip(b, i) {
+                i = end.max(i + 1);
+                continue;
+            }
+            if !begins(c) || (i > 0 && (ident(b[i - 1]) || b[i - 1] == b'$')) {
+                i += 1;
+                continue;
+            }
         }
         // The dotted chain's parts.
         let mut parts: Vec<&str> = Vec::new();
-        let mut j = i;
-        loop {
-            let s = j;
-            if j < b.len() && b[j] == b'"' {
-                j += 1 + b[j + 1..].iter().position(|&x| x == b'"').map_or(b.len() - j - 1, |p| p + 1);
-            } else {
-                while j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'_') {
-                    j += 1;
-                }
+        let mut from = i;
+        let end = loop {
+            let to = match b[from] {
+                b'"' => skip(b, from).unwrap_or(b.len()),
+                _ => from + b[from..].iter().take_while(|c| ident(**c)).count(),
+            };
+            parts.push(&text[from..to]);
+            let dot = gap(b, to);
+            let next = gap(b, dot + 1);
+            if b.get(dot) != Some(&b'.') || !b.get(next).is_some_and(|c| begins(*c)) {
+                break to;
             }
-            parts.push(&text[s..j.min(text.len())]);
-            if j < b.len() && b[j] == b'.' && b.get(j + 1).is_some_and(|n| n.is_ascii_alphabetic() || *n == b'_' || *n == b'"') {
-                j += 1;
-                continue;
-            }
-            break;
-        }
-        let is_public = |p: &str| p.eq_ignore_ascii_case("public") || p == "\"public\"";
-        let rendered: Vec<String> = match parts.len() {
-            1 => vec![temp_of(parts[0]).unwrap_or_else(|| parts[0].to_string())],
-            2 if is_public(parts[0]) => match temp_of(parts[1]) {
-                Some(t) => vec![t],
-                None => parts.iter().map(|p| p.to_string()).collect(),
-            },
-            2 => vec![temp_of(parts[0]).unwrap_or_else(|| parts[0].to_string()), parts[1].to_string()],
-            _ if is_public(parts[0]) => match temp_of(parts[1]) {
-                Some(t) => std::iter::once(t).chain(parts[2..].iter().map(|p| p.to_string())).collect(),
-                None => parts.iter().map(|p| p.to_string()).collect(),
-            },
-            _ => parts.iter().map(|p| p.to_string()).collect(),
+            from = next;
         };
-        out.push_str(&rendered.join("."));
-        i = j;
+        let is_public = |p: &str| p.eq_ignore_ascii_case("public") || p == "\"public\"";
+        // What the temporary stands for: the schema and the table, or the
+        // table alone.
+        let (table, stands_for) = match parts.len() {
+            1 => (Some(parts[0]), 1),
+            _ if is_public(parts[0]) => (Some(parts[1]), 2),
+            2 => (Some(parts[0]), 1),
+            _ => (None, 0),
+        };
+        if let Some(temp) = table.and_then(temp_of) {
+            out.push_str(&text[copied..i]);
+            out.push_str(&temp);
+            for part in &parts[stands_for..] {
+                out.push('.');
+                out.push_str(part);
+            }
+            copied = end;
+        }
+        i = end;
     }
+    out.push_str(&text[copied..]);
     out
 }
 
@@ -2712,6 +3070,26 @@ mod gather_tests {
             "SELECT \"rdb_gather_1_orders\".id, \"rdb_gather_1_orders\".v FROM \"rdb_gather_1_orders\""
         );
         assert_eq!(rename_tables("SELECT x.orders FROM t x", &r), "SELECT x.orders FROM t x", "a column named like the table");
+    }
+
+    /// Strings, comments and names end where the shards end them, and all that
+    /// is no table's name stays as it was written.
+    #[test]
+    fn gather_reads_strings_and_comments_as_the_shards_do() {
+        let r = vec![("orders".to_string(), "tmp_o".to_string()), ("items".to_string(), "tmp_i".to_string()), ("a\"b".to_string(), "tmp_q".to_string())];
+        for (sql, is) in [
+            ("SELECT 1 FROM orders WHERE note = E'it\\'s orders now'", "SELECT 1 FROM \"tmp_o\" WHERE note = E'it\\'s orders now'"),
+            ("SELECT 1 FROM orders WHERE note = 'a\\' AND orders.id = 1", "SELECT 1 FROM \"tmp_o\" WHERE note = 'a\\' AND \"tmp_o\".id = 1"),
+            ("SELECT 1 FROM orders WHERE note = $$my orders$$ OR note = $x$ $$orders $x$", "SELECT 1 FROM \"tmp_o\" WHERE note = $$my orders$$ OR note = $x$ $$orders $x$"),
+            ("SELECT 1 FROM orders o -- it's all\n JOIN items i ON true", "SELECT 1 FROM \"tmp_o\" o -- it's all\n JOIN \"tmp_i\" i ON true"),
+            ("SELECT 1 FROM orders -- it's\r, items /* 'items /* */ orders */", "SELECT 1 FROM \"tmp_o\" -- it's\r, \"tmp_i\" /* 'items /* */ orders */"),
+            ("SELECT café, 'é', caféorders FROM\"orders\"", "SELECT café, 'é', caféorders FROM\"tmp_o\""),
+            ("SELECT x . orders, public /* a */ . orders.v FROM \"a\"\"b\", orders", "SELECT x . orders, \"tmp_o\".v FROM \"tmp_q\", \"tmp_o\""),
+            ("SELECT orders.*, $1 FROM public.orders WHERE s.orders.id = 1.5", "SELECT \"tmp_o\".*, $1 FROM \"tmp_o\" WHERE s.orders.id = 1.5"),
+            ("SELECT 'orders", "SELECT 'orders"),
+        ] {
+            assert_eq!(rename_tables(sql, &r), is, "{sql}");
+        }
     }
 }
 
@@ -2789,12 +3167,39 @@ mod role_statement_tests {
             ("REVOKE ALL ON orders FROM app", Some(RoleKind::Privilege)),
             ("GRANT admin TO app", Some(RoleKind::Privilege)),
             ("ALTER DEFAULT PRIVILEGES GRANT SELECT ON TABLES TO app", Some(RoleKind::Privilege)),
+            ("ALTER DATABASE shop SET statement_timeout = '5s'", Some(RoleKind::Role)),
+            ("alter database shop reset all;", Some(RoleKind::Role)),
+            ("ALTER DATABASE \"my \"\"shop\"\" set\" SET lock_timeout TO 100", Some(RoleKind::Role)),
+            ("ALTER DATABASE \"a set\" RENAME TO b", None),
+            ("ALTER DATABASE \"open SET x = 1", None),
+            ("ALTER DATABASE shop SET TABLESPACE fast", None),
+            ("ALTER DATABASE shop OWNER TO app", None),
+            ("ALTER DATABASE shop CHARACTER SET utf8mb4", None),
+            ("ALTER DATABASE", None),
             ("ALTER TABLE orders ADD COLUMN x INT", None),
             ("CREATE TABLE roles (id INT)", None),
             ("SELECT 'GRANT'", None),
             ("GRANT SELECT ON a TO b; DROP TABLE a", None),
         ] {
             assert_eq!(role_statement_kind(sql), kind, "{sql}");
+        }
+    }
+
+    /// The oldest transaction of the cluster is one shard's, not the sum.
+    #[test]
+    fn an_age_is_the_largest_of_the_shards() {
+        let row = |v: &str, d: &str| vec![Some("oldest_transaction_seconds".to_string()), Some(v.to_string()), Some(d.to_string())];
+        let answers: Vec<ShardAnswer> = vec![(0, vec![], vec![row("9", "pid 7")]), (1, vec![], vec![row("40", "pid 3")]), (2, vec![], vec![row("40", "pid 4")])];
+        assert_eq!(largest("oldest_transaction_seconds", &answers), Some(row("40", "shard 1: pid 3")));
+        assert_eq!(largest("open_transactions", &answers), None);
+    }
+
+    /// A gathered copy keeps the types it can: a number is not ordered as
+    /// text.
+    #[test]
+    fn a_gathered_column_keeps_its_type() {
+        for (oid, name) in [(26, "oid"), (19, "name"), (18, "text"), (25, "text"), (1186, "interval"), (20, "bigint")] {
+            assert_eq!(type_name(oid), name, "{oid}");
         }
     }
 }

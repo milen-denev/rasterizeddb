@@ -34,6 +34,23 @@
 # for BOLT, llvm-bolt on PATH or in $LLVM_BOLT.
 set -euo pipefail
 
+# On a GitHub Linux runner the build gets a memory group of its own, 2.5 GB
+# short of the machine. The 1.3.0 server's compile jumps to all 16 GB of a
+# runner within a minute, and BOLT's pass over it peaks at 36 GB. Without a
+# limit that pushes the runner's own agent out of memory too, and GitHub ends
+# a job whose agent is silent ("the hosted runner lost communication").
+# Inside the group only the build swaps.
+if [ "${GITHUB_ACTIONS:-}" = true ] && [ "$(uname -s)" = Linux ]; then
+  group=/sys/fs/cgroup/release-build
+  limit_mb=$(( $(awk '/^MemTotal/ {print $2}' /proc/meminfo) / 1024 - 2560 ))
+  if sudo mkdir -p "$group" && echo "${limit_mb}M" | sudo tee "$group/memory.max" >/dev/null \
+    && echo $$ | sudo tee "$group/cgroup.procs" >/dev/null; then
+    echo "the build may use ${limit_mb} MB of memory, and swap beyond that"
+  else
+    echo "::warning::no memory group: the build may starve the runner"
+  fi
+fi
+
 TARGET="${1:?usage: pgo-build.sh <target triple> [--no-bolt]}"
 BOLT=1
 if [ "${2:-}" = "--no-bolt" ]; then BOLT=0; fi
@@ -86,10 +103,19 @@ if [ ! -f "$PROFDATA" ]; then
   exit 1
 fi
 
+# A call on ARM64 reaches 128 MB. The instrumented server has more code than
+# that since 1.3.0, and GNU ld, which puts its bridges after every 127 MB by
+# itself, then misses by a little ("relocation truncated to fit:
+# R_AARCH64_CALL26"). Closer ones; a smaller program gets none either way.
+BRIDGES=""
+case "$TARGET" in
+  aarch64-*linux*) BRIDGES=',"-Clink-arg=-Wl,--stub-group-size=50000000"' ;;
+esac
+
 build_bin() {
   cargo build --locked --release --target "$TARGET" -p "$PGO_PACKAGE" --bin "$PGO_BIN" \
     ${FEATURE_ARGS[@]+"${FEATURE_ARGS[@]}"} \
-    --config "target.$TARGET.rustflags=[$1]"
+    --config "target.$TARGET.rustflags=[$1$BRIDGES]"
 }
 
 # One training run against the binary $1 (instrumented one way or another).

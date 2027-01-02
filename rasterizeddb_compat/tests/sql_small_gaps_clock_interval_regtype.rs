@@ -185,7 +185,7 @@ async fn add_if_not_exists_constraint_in_either_word_order() {
     }
     assert_eq!(
         rows(&pool, "SELECT conname, contype FROM pg_constraint WHERE conrelid = 'g3'::regclass ORDER BY conname").await,
-        ["g3_n_pos|c", "g3_n_u|u", "g3_pkey|p"]
+        ["g3_id_not_null|n", "g3_n_pos|c", "g3_n_u|u", "g3_pkey|p"]
     );
     assert_eq!(code(&pool, "INSERT INTO g3 (id, n) VALUES (9, -1)").await, "23514");
     assert_eq!(code(&pool, "INSERT INTO g3 (id, n) VALUES (9, 5)").await, "23505");

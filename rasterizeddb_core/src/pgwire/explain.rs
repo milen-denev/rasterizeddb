@@ -9,6 +9,11 @@
 //! naming one it might not use. `ANALYZE` runs the statement (a write too, as
 //! PostgreSQL's does) and adds its rows and time. It was "syntax error or
 //! unsupported query"; tools ask it before running a slow query.
+//!
+//! `FORMAT JSON` and `FORMAT XML` give the same plan as one value, in
+//! PostgreSQL's shape and under its names, for the tools that draw it. A
+//! node says only what is known: there are no costs, and `Plan Rows` is on a
+//! scan alone, the rows of its table before its filter.
 
 use std::io;
 
@@ -17,16 +22,39 @@ use tokio::io::{AsyncRead, AsyncWrite};
 
 use super::policy_paths::run_client_statement;
 use super::trigger_exec::query_as_caller;
-use super::{SessionState, fail_statement, send_command_complete, send_message, sqlstate_for};
+use super::{SessionState, TxId, fail_statement, send_command_complete, send_message, sqlstate_for};
 use crate::core::database::Database;
+use crate::core::db_type::DbType;
 use crate::core::rql::join::find_keyword;
 
 /// `EXPLAIN`'s options and the statement it explains.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Explain {
+    pub format: Format,
     pub analyze: bool,
     pub verbose: bool,
     pub statement: String,
+}
+
+/// What `EXPLAIN` answers in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Format {
+    /// A row per line.
+    Text,
+    /// One `json` value.
+    Json,
+    /// One value of text, where PostgreSQL's is of its type `xml`.
+    Xml,
+}
+
+impl Format {
+    /// The type of the `QUERY PLAN` column.
+    pub(crate) fn column_type(self) -> DbType {
+        match self {
+            Format::Json => DbType::JSONTEXT,
+            Format::Text | Format::Xml => DbType::STRING,
+        }
+    }
 }
 
 /// `EXPLAIN …`, or `None` for a statement that is not one.
@@ -40,6 +68,7 @@ pub(crate) fn parse_explain(sql: &str) -> Option<Result<Explain, (&'static str, 
     }
     let mut rest = t[7..].trim_start();
     let mut explain = Explain {
+        format: Format::Text,
         analyze: false,
         verbose: false,
         statement: String::new(),
@@ -61,13 +90,21 @@ pub(crate) fn parse_explain(sql: &str) -> Option<Result<Explain, (&'static str, 
             match name.as_str() {
                 "ANALYZE" | "ANALYSE" => explain.analyze = on,
                 "VERBOSE" => explain.verbose = on,
-                "FORMAT" if value.as_deref() != Some("TEXT") => {
-                    return Some(Err((
-                        "0A000",
-                        "EXPLAIN formats other than TEXT are not supported here".to_string(),
-                    )));
+                "FORMAT" => {
+                    explain.format = match value.as_deref() {
+                        Some("TEXT") => Format::Text,
+                        Some("JSON") => Format::Json,
+                        Some("XML") => Format::Xml,
+                        Some("YAML") => {
+                            return Some(Err(("0A000", "EXPLAIN (FORMAT YAML) is not supported".to_string())));
+                        }
+                        other => {
+                            let other = other.unwrap_or("").to_ascii_lowercase();
+                            return Some(Err(("22023", format!("unrecognized value for EXPLAIN option \"format\": \"{other}\""))));
+                        }
+                    };
                 }
-                "FORMAT" | "COSTS" | "BUFFERS" | "TIMING" | "SUMMARY" | "SETTINGS" | "WAL"
+                "COSTS" | "BUFFERS" | "TIMING" | "SUMMARY" | "SETTINGS" | "WAL"
                 | "SERIALIZE" | "MEMORY" | "GENERIC_PLAN" => {}
                 "" => {}
                 other => {
@@ -100,7 +137,8 @@ pub(crate) fn parse_explain(sql: &str) -> Option<Result<Explain, (&'static str, 
     if rest.is_empty() {
         return Some(Err(("42601", "EXPLAIN needs a statement".to_string())));
     }
-    explain.statement = rest.to_string();
+    // A `SELECT … INTO t` makes a table, and is run as what does.
+    explain.statement = crate::core::sql_scan::select_into(rest).unwrap_or_else(|| rest.to_string());
     Some(Ok(explain))
 }
 
@@ -167,7 +205,7 @@ fn plan_lines_with(statement: &str, planned: Option<&crate::core::rql::join::Joi
             order.starts_with("__rdb_search_score(") && order.to_ascii_uppercase().contains(") DESC")
         })
         && clause(sql, "WHERE", &["GROUP", "HAVING", "ORDER", "LIMIT", "OFFSET", "FOR", "WINDOW"])
-            .is_some_and(|filter| !crate::core::search::sql::has_or_or_not(&filter));
+            .is_some_and(|filter| crate::core::search::sql::search_condition(&filter).is_some());
     #[cfg(not(feature = "search"))]
     let ranked = false;
     let mut depth = 0usize;
@@ -304,7 +342,7 @@ fn plan_lines_with(statement: &str, planned: Option<&crate::core::rql::join::Joi
             "Materialize each derived table first, as a relation".to_string(),
         );
     }
-    match crate::core::rql::join::parse_from_clause(from) {
+    match crate::core::rql::join::planning_order(from) {
         Ok(relations) if relations.len() > 1 => {
             push(depth, "Hash Join".to_string());
             let planned = planned.filter(|p| p.relations.len() == relations.len());
@@ -401,11 +439,338 @@ fn plan_lines_with(statement: &str, planned: Option<&crate::core::rql::join::Joi
     lines
 }
 
+/// What a line of a plan that reads a view begins with. Under it stands what
+/// the view reads.
+const VIEW_SCAN: &str = "Subquery Scan on ";
+
+/// How deep the views under a view are shown.
+const VIEWS_SHOWN: usize = 16;
+
+/// `lines`, the plan of `statement`, with the plan of each view's query under
+/// the scan of the view, and a write of a view as one of the table it goes to.
+/// `hidden` are names that are no view's here (a temporary table's).
+///
+/// Boxed: a view may read another.
+fn with_views<'a>(
+    database: &'a Arc<Database>,
+    statement: &'a str,
+    lines: Vec<String>,
+    hidden: &'a [String],
+    tx: Option<TxId>,
+    depth: usize,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Vec<String>> + Send + 'a>> {
+    use crate::core::rql::views::{self, ViewKind};
+    Box::pin(async move {
+        let named = |line: &str, start: &str| line.trim_start().strip_prefix(start).map(|r| r.split(' ').next().unwrap_or(r).to_string());
+        if depth >= VIEWS_SHOWN || !lines.iter().any(|l| named(l, "Scan on ").is_some_and(|name| database.names_a_view(&name))) {
+            return lines;
+        }
+        let items = views::cte_names(statement);
+        let mut out = Vec::with_capacity(lines.len());
+        let mut at = 0;
+        while at < lines.len() {
+            let line = &lines[at];
+            at += 1;
+            let view = match named(line, "Scan on ").filter(|name| !items.contains(name) && !hidden.contains(name)) {
+                Some(name) if database.names_a_view(&name) => views::lookup(database, &name, tx).await.ok().flatten(),
+                _ => None,
+            };
+            let Some(view) = view.filter(|v| v.kind == ViewKind::View) else {
+                out.push(line.clone());
+                continue;
+            };
+            let indent = line.len() - line.trim_start().len();
+            out.push(format!("{}{VIEW_SCAN}{}", &line[..indent], &line[indent + "Scan on ".len()..]));
+            // What is said of the scan, before what it reads.
+            while at < lines.len() && lines[at].len() - lines[at].trim_start().len() > indent {
+                out.push(lines[at].clone());
+                at += 1;
+            }
+            let query = views::as_read(database, &view.definition, tx).await.unwrap_or_else(|_| view.definition.clone());
+            let under = with_views(database, &query, plan_lines_with(&query, None), &[], tx, depth + 1).await;
+            out.extend(under.into_iter().map(|line| format!("{}  {line}", " ".repeat(indent))));
+        }
+        out
+    })
+}
+
+/// The table a write of the view `name` goes to; `None` for no view, or for a
+/// write that triggers of a view do.
+async fn table_written(database: &Arc<Database>, name: &str, event: crate::core::rql::triggers::Event, tx: Option<TxId>) -> Option<String> {
+    use super::view_writes;
+    let mut name = name.to_string();
+    for _ in 0..VIEWS_SHOWN {
+        let view = match database.names_a_view(&name) {
+            true => crate::core::rql::views::lookup(database, &name, tx).await.ok()?,
+            false => None,
+        };
+        let Some(view) = view else { return Some(name) };
+        if view_writes::done_instead(database, &name, tx).await.ok()?.contains(&event) {
+            return None;
+        }
+        name = Box::pin(view_writes::target(database, &view, None, tx)).await.ok()?.ok()?.0.relation;
+    }
+    None
+}
+
+/// A plan's step, for the formats a program reads.
+#[derive(Debug, Default, PartialEq)]
+struct Node {
+    /// Its properties, in PostgreSQL's names, `Node Type` first.
+    about: Vec<(&'static str, Value)>,
+    inputs: Vec<Node>,
+}
+
+#[derive(Debug, PartialEq)]
+enum Value {
+    Text(String),
+    Number(u64),
+    /// A list of texts.
+    List(Vec<String>),
+}
+
+impl Node {
+    fn new(kind: &str) -> Node {
+        Node { about: vec![("Node Type", Value::Text(kind.to_string()))], inputs: Vec::new() }
+    }
+
+    fn with(mut self, name: &'static str, value: &str) -> Node {
+        self.about.push((name, Value::Text(value.to_string())));
+        self
+    }
+
+    /// Adds `text` to the list `name`.
+    fn list(&mut self, name: &'static str, text: &str) {
+        match self.about.iter_mut().find(|(n, _)| *n == name) {
+            Some((_, Value::List(items))) => items.push(text.to_string()),
+            _ => self.about.push((name, Value::List(vec![text.to_string()]))),
+        }
+    }
+
+    /// A relation as a plan's line writes it, `table[ label]`.
+    fn relation(self, text: &str) -> Node {
+        let (table, label) = text.rsplit_once(' ').unwrap_or((text, text));
+        self.with("Relation Name", table).with("Alias", label)
+    }
+}
+
+/// What a line of the plan's text is.
+enum Line {
+    Node(Node),
+    /// Said of the step it stands under.
+    About(&'static str, String),
+    /// Said of the step after it.
+    Note,
+}
+
+fn read_line(line: &str) -> Line {
+    for (start, kind) in [("Insert on ", "Insert"), ("Update on ", "Update"), ("Delete on ", "Delete"), ("Merge on ", "Merge")] {
+        if let Some(target) = line.strip_prefix(start) {
+            return Line::Node(Node::new("ModifyTable").with("Operation", kind).relation(target));
+        }
+    }
+    for (start, name) in [
+        ("Sort Key: ", "Sort Key"),
+        ("Group Key: ", "Group Key"),
+        ("Join Filter: ", "Join Filter"),
+        ("Scan Filter: ", "Filter"),
+        ("Filter: ", "Filter"),
+        ("Index use: ", "Index Use"),
+        ("Search: ", "Search"),
+    ] {
+        if let Some(value) = line.strip_prefix(start) {
+            return Line::About(name, value.to_string());
+        }
+    }
+    if let Some(count) = line.strip_prefix("Limit: ") {
+        return Line::Node(Node::new("Limit").with("Limit", count));
+    }
+    if let Some(view) = line.strip_prefix(VIEW_SCAN) {
+        return Line::Node(Node::new("Subquery Scan").with("Alias", view.rsplit_once(' ').map_or(view, |(_, label)| label)));
+    }
+    if let Some(relation) = line.strip_prefix("Scan on ") {
+        return Line::Node(Node::new("Scan").relation(relation));
+    }
+    if let Some(from) = line.strip_prefix("Scan: ") {
+        return Line::Node(Node::new("Scan").with("From", from));
+    }
+    if let Some(verb) = line.strip_prefix("Utility statement: ") {
+        return Line::Node(Node::new("Utility Statement").with("Statement", verb));
+    }
+    match line {
+        "HashAggregate" => Line::Node(Node::new("Aggregate").with("Strategy", "Hashed")),
+        "Aggregate" => Line::Node(Node::new("Aggregate").with("Strategy", "Plain")),
+        "Sort" | "Hash Join" | "Result" | "Values" => Line::Node(Node::new(line)),
+        _ if line.contains(" join ") => Line::About("Joins", line.to_string()),
+        _ => Line::Note,
+    }
+}
+
+/// The steps the plan's `lines` tell, as the tree their indents make.
+fn plan_tree(lines: &[String]) -> Node {
+    /// Puts every open step deeper than `depth` under the one above it.
+    fn close(open: &mut Vec<(usize, Node)>, depth: usize) {
+        while open.len() > 1 && open.last().is_some_and(|(d, _)| *d >= depth) {
+            if let Some((_, done)) = open.pop()
+                && let Some((_, above)) = open.last_mut()
+            {
+                above.inputs.push(done);
+            }
+        }
+    }
+    let mut open: Vec<(usize, Node)> = Vec::new();
+    let mut notes: Vec<String> = Vec::new();
+    for line in lines {
+        let text = line.trim_start();
+        let depth = (line.len() - text.len()) / 2;
+        match read_line(text) {
+            Line::Node(mut node) => {
+                for note in notes.drain(..) {
+                    node.list("Notes", &note);
+                }
+                close(&mut open, depth);
+                open.push((depth, node));
+            }
+            Line::About(name, value) => {
+                close(&mut open, depth);
+                if let Some((_, node)) = open.last_mut() {
+                    node.list(name, &value);
+                }
+            }
+            Line::Note => notes.push(text.to_string()),
+        }
+    }
+    close(&mut open, 0);
+    let mut root = open.into_iter().next().map_or_else(|| Node::new("Result"), |(_, node)| node);
+    settle(&mut root);
+    root
+}
+
+/// A list PostgreSQL gives as one text, as one.
+fn settle(node: &mut Node) {
+    crate::core::stack_limit::must();
+    for (name, value) in &mut node.about {
+        if matches!(*name, "Sort Key" | "Group Key" | "Joins" | "Notes") {
+            continue;
+        }
+        if let Value::List(items) = value {
+            *value = Value::Text(items.join(" AND "));
+        }
+    }
+    node.inputs.iter_mut().for_each(settle);
+}
+
+/// Puts the rows of each scan's table on it; of one that a view reads only
+/// with `views`.
+async fn count_rows(database: &Arc<Database>, root: &mut Node, views: bool) {
+    let mut left = vec![root];
+    while let Some(node) = left.pop() {
+        let table = node.about.iter().find_map(|(name, value)| match value {
+            Value::Text(table) if *name == "Relation Name" => Some(table.clone()),
+            _ => None,
+        });
+        if node.about.first().is_some_and(|(_, kind)| *kind == Value::Text("Scan".to_string()))
+            && let Some(table) = table
+            && let Some(view) = database.schema_view(&table)
+            && let Ok(totals) = view.stats().totals().await
+        {
+            // As `pg_class.reltuples` counts them.
+            let rows = totals
+                .swept_live
+                .unwrap_or_else(|| totals.ids_handed_out.saturating_sub(totals.deleted_since_open).min(totals.slots));
+            let grouped = crate::core::rql::catalog_views::grouped_rows(database, &table).await.max(0) as u64;
+            node.about.push(("Plan Rows", Value::Number(rows.saturating_add(grouped))));
+        }
+        if views || node.about.first().is_none_or(|(_, kind)| *kind != Value::Text("Subquery Scan".to_string())) {
+            left.extend(node.inputs.iter_mut());
+        }
+    }
+}
+
+fn json_text(text: &str) -> String {
+    serde_json::Value::from(text).to_string()
+}
+
+/// `node` as a JSON object, its lines after the first indented by `at`.
+fn json_node(node: &Node, at: usize) -> String {
+    crate::core::stack_limit::must();
+    let pad = " ".repeat(at + 2);
+    let mut parts: Vec<String> = node
+        .about
+        .iter()
+        .map(|(name, value)| {
+            let value = match value {
+                Value::Text(text) => json_text(text),
+                Value::Number(n) => n.to_string(),
+                Value::List(items) => format!("[{}]", items.iter().map(|i| json_text(i)).collect::<Vec<_>>().join(", ")),
+            };
+            format!("{pad}{}: {value}", json_text(name))
+        })
+        .collect();
+    if !node.inputs.is_empty() {
+        let inputs: Vec<String> = node.inputs.iter().map(|n| format!("{pad}  {}", json_node(n, at + 4))).collect();
+        parts.push(format!("{pad}\"Plans\": [\n{}\n{pad}]", inputs.join(",\n")));
+    }
+    format!("{{\n{}\n{}}}", parts.join(",\n"), " ".repeat(at))
+}
+
+fn xml_text(text: &str) -> String {
+    text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+}
+
+fn xml_node(node: &Node, at: usize, out: &mut String) {
+    crate::core::stack_limit::must();
+    let pad = " ".repeat(at);
+    out.push_str(&format!("{pad}<Plan>\n"));
+    for (name, value) in &node.about {
+        let tag = name.replace(' ', "-");
+        match value {
+            Value::Text(text) => out.push_str(&format!("{pad}  <{tag}>{}</{tag}>\n", xml_text(text))),
+            Value::Number(n) => out.push_str(&format!("{pad}  <{tag}>{n}</{tag}>\n")),
+            Value::List(items) => {
+                out.push_str(&format!("{pad}  <{tag}>\n"));
+                for item in items {
+                    out.push_str(&format!("{pad}    <Item>{}</Item>\n", xml_text(item)));
+                }
+                out.push_str(&format!("{pad}  </{tag}>\n"));
+            }
+        }
+    }
+    if !node.inputs.is_empty() {
+        out.push_str(&format!("{pad}  <Plans>\n"));
+        for input in &node.inputs {
+            xml_node(input, at + 4, out);
+        }
+        out.push_str(&format!("{pad}  </Plans>\n"));
+    }
+    out.push_str(&format!("{pad}</Plan>\n"));
+}
+
+/// The plan as one value in `format`; `took` is how long it ran, in
+/// milliseconds, when it was run.
+fn plan_value(format: Format, plan: &Node, took: Option<f64>) -> String {
+    match format {
+        Format::Xml => {
+            let mut out = "<explain xmlns=\"http://www.postgresql.org/2009/explain\">\n  <Query>\n".to_string();
+            xml_node(plan, 4, &mut out);
+            if let Some(ms) = took {
+                out.push_str(&format!("    <Execution-Time>{ms:.3}</Execution-Time>\n"));
+            }
+            out.push_str("  </Query>\n</explain>");
+            out
+        }
+        _ => {
+            let took = took.map(|ms| format!(",\n    \"Execution Time\": {ms:.3}")).unwrap_or_default();
+            format!("[\n  {{\n    \"Plan\": {}{took}\n  }}\n]", json_node(plan, 4))
+        }
+    }
+}
+
 /// Why the session's role may not run `statement`, which EXPLAIN is asked
 /// about; `None` when it may, or when the session administers.
 async fn rights_refusal(database: &Arc<Database>, state: &SessionState, statement: &str) -> Option<(&'static str, String)> {
     use super::privilege_statements;
-    use crate::core::rql::{functions, privileges};
+    use crate::core::rql::{functions, privileges, views};
 
     if state.principal.may_administer() || !state.role_rights() {
         return None;
@@ -435,27 +800,30 @@ async fn rights_refusal(database: &Arc<Database>, state: &SessionState, statemen
         }
     }
     let reader = state.principal.name.as_str();
-    // The functions it calls.
+    // The functions it calls, and those its views call, which PostgreSQL
+    // asks of the role that reads the view.
     if functions::may_call_a_routine(database, text).await {
         let rows = match privileges::load_shared(database, state.current_tx()).await {
             Ok(rows) => rows,
-            Err(e) => return Some(("42501", format!("permission denied: the privilege catalogue could not be read ({e})"))),
+            Err(e) => return Some(privileges::unreadable("privilege", &e.to_string())),
         };
         let marked = match functions::marked_for(database, text, &state.writers(), state.current_tx()).await {
             Ok(marked) => marked,
             Err(e) => return Some(("42501", format!("permission denied: the routine catalogue could not be read ({e})"))),
         };
-        for called in functions::called_with(database, marked.as_deref().unwrap_or(text)) {
-            let name = &called.name;
-            let routines = match functions::load(database, Some(name), state.current_tx()).await {
-                Ok(routines) => routines,
-                Err(e) => return Some(("42501", format!("permission denied: the routine catalogue could not be read ({e})"))),
-            };
-            let Some(routine) = functions::called_function(database, &routines, &called, &rows, state.current_tx()).await else { continue };
-            if !privileges::may_execute(&rows, reader, &crate::core::rql::routine_rights::key_for(&rows, routine)) {
-                return Some(("42501", format!("permission denied for function {name}")));
+        let called = match functions::functions_called(database, marked.as_deref().unwrap_or(text), state.current_tx()).await {
+            Ok(called) => called,
+            Err(e) => return Some(privileges::unreadable("routine", &e)),
+        };
+        for routine in called {
+            if !privileges::may_execute(&rows, reader, &crate::core::rql::routine_rights::key(&routine)) {
+                return Some(("42501", format!("permission denied for function {}", routine.name)));
             }
         }
+    }
+    if views::has_any(database) {
+        // Another error of theirs is told when the statement runs.
+        return super::view_calls_refusal(database, state, text, Some(reader)).await.filter(|(code, _)| *code == "42501");
     }
     None
 }
@@ -551,6 +919,39 @@ where
         None
     };
     let mut lines = plan_lines_with(&explain.statement, planned.as_ref());
+    if crate::core::rql::views::has_any(database) {
+        use crate::core::rql::triggers::Event;
+        let hidden: Vec<String> = state.temp_tables.iter().filter(|t| !t.view).map(|t| t.name.clone()).collect();
+        let tx = state.current_tx();
+        for (start, event) in [("Insert on ", Event::Insert), ("Update on ", Event::Update), ("Delete on ", Event::Delete)] {
+            if let Some(name) = lines.first().and_then(|l| l.strip_prefix(start)).filter(|name| !hidden.iter().any(|h| h == name))
+                && database.names_a_view(name)
+                && let Some(table) = table_written(database, name, event, tx).await
+            {
+                lines[0] = format!("{start}{table}");
+            }
+        }
+        lines = with_views(database, &explain.statement, lines, &hidden, tx, 0).await;
+    }
+    let mut plan = None;
+    if explain.format != Format::Text {
+        let mut root = plan_tree(&lines);
+        // How many rows a table has is for whoever may read it.
+        if state.principal.may_administer()
+            || super::privilege_statements::check(database, state, &explain.statement).await.is_none()
+        {
+            count_rows(database, &mut root, state.principal.may_administer()).await;
+        }
+        plan = Some(root);
+    }
+    let mut took = None;
+    // Run, it is held to what the statement alone is (`EXPLAIN ANALYZE EXECUTE q`).
+    #[cfg(feature = "sharding")]
+    if explain.analyze
+        && let Some((code, message)) = super::one_shard::refusal(database, state, &explain.statement).await
+    {
+        return fail_statement(state, stream, code, &message).await;
+    }
     if explain.analyze {
         let started = std::time::Instant::now();
         // The client's own statement: with its rights and row security.
@@ -558,13 +959,19 @@ where
         let outcome = if is_select && super::privilege_statements::select_into(&explain.statement).is_none() {
             query_as_caller(database, state, &explain.statement, &[])
                 .await?
-                .map(|rows| format!("{} rows", rows.rows.len()))
+                .map(|rows| {
+                    if let Some(root) = &mut plan {
+                        root.about.push(("Actual Rows", Value::Number(rows.rows.len() as u64)));
+                    }
+                    format!("{} rows", rows.rows.len())
+                })
         } else {
             Box::pin(run_client_statement(database, state, &explain.statement)).await?
         };
         let elapsed = started.elapsed();
         match outcome {
             Ok(result) => {
+                took = Some(elapsed.as_secs_f64() * 1000.0);
                 lines.push(format!("Actual: {result}"));
                 lines.push(format!(
                     "Execution Time: {:.3} ms",
@@ -574,12 +981,15 @@ where
             Err(e) => return fail_statement(state, stream, sqlstate_for(&e), &e).await,
         }
     }
+    if let Some(plan) = &plan {
+        lines = vec![plan_value(explain.format, plan, took)];
+    }
     let mut description = Vec::new();
     description.extend_from_slice(&1i16.to_be_bytes());
     description.extend_from_slice(b"QUERY PLAN\0");
     description.extend_from_slice(&0i32.to_be_bytes());
     description.extend_from_slice(&0i16.to_be_bytes());
-    description.extend_from_slice(&25i32.to_be_bytes());
+    description.extend_from_slice(&explain.format.column_type().pg_oid().to_be_bytes());
     description.extend_from_slice(&(-1i16).to_be_bytes());
     description.extend_from_slice(&(-1i32).to_be_bytes());
     description.extend_from_slice(&0i16.to_be_bytes());
@@ -612,14 +1022,91 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(!e.analyze);
-        assert_eq!(
-            parse_explain("EXPLAIN (FORMAT JSON) SELECT 1")
-                .unwrap()
-                .unwrap_err()
-                .0,
-            "0A000"
-        );
+        let format = |sql: &str| parse_explain(sql).unwrap().map(|e| e.format).map_err(|e| e.0);
+        assert_eq!(format("EXPLAIN SELECT 1"), Ok(Format::Text));
+        assert_eq!(format("EXPLAIN (ANALYZE, FORMAT JSON) SELECT 1"), Ok(Format::Json));
+        assert_eq!(format("explain (format 'xml') select 1"), Ok(Format::Xml));
+        assert_eq!(format("EXPLAIN (FORMAT YAML) SELECT 1"), Err("0A000"));
+        assert_eq!(format("EXPLAIN (FORMAT csv) SELECT 1"), Err("22023"));
         assert!(parse_explain("EXPLAINX").is_none());
+    }
+
+    /// Catches a step lost from the tree or put under the wrong one, and a
+    /// value written without its escapes.
+    #[test]
+    fn a_plan_in_json_is_the_text_as_a_tree() {
+        let lines = plan_lines(
+            "SELECT a.x, count(*) FROM a JOIN b c ON a.id = c.aid WHERE c.n > 1 AND a.x <> 'q\"&' GROUP BY a.x ORDER BY 2 LIMIT 5",
+        );
+        let tree = plan_tree(&lines);
+        let json: serde_json::Value = serde_json::from_str(&plan_value(Format::Json, &tree, Some(1.5))).unwrap();
+        assert_eq!(json.as_array().map(Vec::len), Some(1));
+        assert_eq!(json[0]["Execution Time"], 1.5);
+        let mut node = &json[0]["Plan"];
+        for kind in ["Limit", "Sort", "Aggregate", "Hash Join"] {
+            assert_eq!(node["Node Type"], kind);
+            if kind != "Hash Join" {
+                assert_eq!(node["Plans"].as_array().map(Vec::len), Some(1), "{kind}");
+                node = &node["Plans"][0];
+            }
+        }
+        assert_eq!(node["Filter"], "(c.n > 1 AND a.x <> 'q\"&')");
+        assert_eq!(node["Plans"][0]["Relation Name"], "a");
+        assert_eq!((&node["Plans"][1]["Relation Name"], &node["Plans"][1]["Alias"]), (&"b".into(), &"c".into()));
+        let xml = plan_value(Format::Xml, &tree, None);
+        assert!(xml.contains("<Relation-Name>b</Relation-Name>") && xml.contains("&lt;&gt; 'q\"&amp;'"), "{xml}");
+        assert_eq!(xml.matches("<Plan>").count(), xml.matches("</Plan>").count());
+        let update = plan_tree(&plan_lines("UPDATE t SET v = 1 WHERE id = 3"));
+        assert_eq!(update.about[1], ("Operation", Value::Text("Update".to_string())));
+        assert_eq!(update.inputs.len(), 1);
+    }
+
+    /// A plan many steps deep is written with a mark closed for each opened;
+    /// one deeper than the stack is the statement's error.
+    #[test]
+    fn a_deep_plan_is_written_or_refused() {
+        let chain = |levels: usize| {
+            let mut node = Node::new("Scan").relation("t");
+            for _ in 0..levels {
+                let mut above = Node::new("Hash Join");
+                above.inputs.push(node);
+                node = above;
+            }
+            node
+        };
+        let lines: Vec<String> = (0..30).map(|depth| format!("{}Hash Join", "  ".repeat(depth))).collect();
+        let mut tree = plan_tree(&lines);
+        assert_eq!(plan_value(Format::Json, &tree, None).matches("\"Node Type\"").count(), 30);
+        while let Some(input) = tree.inputs.pop() {
+            assert!(tree.inputs.is_empty());
+            tree = input;
+        }
+        let tree = chain(50);
+        let mut json: serde_json::Value = serde_json::from_str(&plan_value(Format::Json, &tree, None)).unwrap();
+        let mut plan = json[0]["Plan"].take();
+        for _ in 0..50 {
+            assert_eq!(plan["Node Type"], "Hash Join");
+            plan = plan["Plans"][0].take();
+        }
+        assert_eq!(plan["Relation Name"], "t");
+        let xml = plan_value(Format::Xml, &tree, None);
+        assert_eq!((xml.matches("<Plan>").count(), xml.matches("</Plan>").count()), (51, 51));
+
+        // (Kept: letting go of it goes as deep.)
+        let deep: &'static Node = Box::leak(Box::new(chain(20_000)));
+        for json in [true, false] {
+            let written = std::thread::Builder::new()
+                .stack_size(512 << 10)
+                .spawn(move || {
+                    let format = if json { Format::Json } else { Format::Xml };
+                    std::panic::catch_unwind(|| plan_value(format, deep, None).len())
+                        .map_err(|why| crate::core::stack_limit::said(&*why).map(str::to_string))
+                })
+                .unwrap()
+                .join()
+                .unwrap();
+            assert_eq!(written, Err(Some(crate::core::stack_limit::MESSAGE.to_string())), "json: {json}");
+        }
     }
 
     #[test]

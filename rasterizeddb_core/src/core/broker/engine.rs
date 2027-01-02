@@ -63,6 +63,16 @@ pub(crate) const BUILTIN_EXCHANGES: &[(&str, ExchangeKind)] = &[
     ("amq.mqtt", ExchangeKind::Mqtt),
 ];
 
+/// Refuses a client's batch that carries a SQL transaction's message id
+/// ([`batch::TRANSACTION_PRODUCER`]): with one it could pass for a message
+/// still waiting in the outbox, which would then never be sent.
+fn no_transaction_id(b: &[u8]) -> Result<(), BrokerError> {
+    if BatchView::trusted(b).producer_id() & batch::TRANSACTION_PRODUCER != 0 {
+        return Err(BrokerError::new(Code::BadBatch, "a producer id has its top bit clear"));
+    }
+    Ok(())
+}
+
 pub fn check_name(what: &str, name: &str) -> Result<(), BrokerError> {
     if name.is_empty() || name.len() > MAX_NAME {
         return Err(BrokerError::invalid(format!("{what} name must be 1 to {MAX_NAME} bytes")));
@@ -406,9 +416,13 @@ impl Broker {
             topics.by_name.insert(t.name.clone(), topic.clone());
             topics.by_id.insert(id, topic);
         }
+        // The broker's own from here on: when a subscription or anything after
+        // it cannot be opened, the broker's end parts the topics from the
+        // subscriptions opened so far, and their files close.
+        *broker.topics.write() = topics;
         // Subscriptions.
         for (&id, s) in &state.subs {
-            let Some(topic) = topics.by_id.get(&s.topic) else { continue };
+            let Some(topic) = broker.topic_by_id(s.topic) else { continue };
             let sub = Subscription::open(&broker, id, topic.clone(), &s.name, s.config.clone()).map_err(|e| {
                 BrokerError::new(Code::Storage, format!("subscription \"{}\" on \"{}\": {e}", s.name, topic.name))
             })?;
@@ -424,11 +438,10 @@ impl Broker {
             exchanges.insert(name.clone(), Exchange::new(name, x.kind, alt, true));
         }
         for b in &state.bindings {
-            if let (Some(x), Some(t)) = (exchanges.get_mut(&b.exchange), topics.by_name.get(&b.topic)) {
+            if let (Some(x), Some(t)) = (exchanges.get_mut(&b.exchange), broker.topic(&b.topic)) {
                 x.bind(b.clone(), t.id);
             }
         }
-        *broker.topics.write() = topics;
         *broker.exchanges.write() = exchanges;
         *broker.meta.lock() = Meta { log, state };
         start_housekeeping(&broker);
@@ -818,6 +831,7 @@ impl Broker {
             let limit = topic.config.read().max_batch_bytes as usize;
             batch::check(batch, limit, true)?;
             one_plain_batch(batch)?;
+            no_transaction_id(batch)?;
         } else if batch.len() < batch::HEADER {
             return Err(BrokerError::new(Code::BadBatch, "batch too short"));
         }
@@ -840,6 +854,7 @@ impl Broker {
         if verify {
             batch::check(batch, batch::MAX_BATCH, true)?;
             one_plain_batch(batch)?;
+            no_transaction_id(batch)?;
         }
         let topics = self.route(exchange, key, batch)?;
         if verify {
@@ -1080,6 +1095,19 @@ impl Broker {
             for s in t.subscriptions() {
                 s.tick();
             }
+        }
+    }
+}
+
+impl Drop for Broker {
+    /// A topic lists its subscriptions and each of them holds its topic, so
+    /// neither ended by itself: the files of a dropped database's
+    /// subscriptions stayed open until a restart, and its DROP waited its
+    /// full five seconds for them.
+    fn drop(&mut self) {
+        for topic in std::mem::take(self.topics.get_mut()).by_id.into_values() {
+            let subs = std::mem::take(&mut *topic.subs.write());
+            drop(subs);
         }
     }
 }

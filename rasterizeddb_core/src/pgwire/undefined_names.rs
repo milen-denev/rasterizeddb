@@ -25,10 +25,10 @@ use crate::core::sql_scan::{
     dollar_quote_end, is_escape_string_quote, is_identifier_byte, quoted_end, skip_comment, string_literal_end,
 };
 
-/// The names of PostgreSQL 17's `pg_catalog` functions, one per line, sorted
+/// The names of PostgreSQL 17's and 18's `pg_catalog` functions, one per line, sorted
 /// bytewise (`SELECT DISTINCT lower(proname) FROM pg_proc WHERE pronamespace
 /// = 'pg_catalog'::regnamespace`).
-const PG17_FUNCTION_NAMES: &str = include_str!("pg17_function_names.txt");
+const PG_FUNCTION_NAMES: &str = include_str!("pg_function_names.txt");
 
 /// The constructs PostgreSQL's grammar spells as calls that are no
 /// `pg_proc` function, and the grouping words written before a list.
@@ -45,7 +45,7 @@ pub(super) fn is_postgres_function(name: &str) -> bool {
     // Sorted, so a binary search over the lines, collected once.
     static NAMES: std::sync::OnceLock<Vec<&'static str>> = std::sync::OnceLock::new();
     CALL_CONSTRUCTS.contains(&name)
-        || NAMES.get_or_init(|| PG17_FUNCTION_NAMES.lines().collect()).binary_search(&name).is_ok()
+        || NAMES.get_or_init(|| PG_FUNCTION_NAMES.lines().collect()).binary_search(&name).is_ok()
 }
 
 /// The words that are never a column reference where an expression is read:
@@ -58,7 +58,7 @@ const KEYWORDS: &[&str] = &[
     "current_date", "current_role", "current_schema", "current_time", "current_timestamp", "current_user", "date",
     "day", "dec", "decimal", "default", "desc", "distinct", "do", "double", "else", "end", "escape", "except",
     "exclude", "exists", "false", "fetch", "filter", "first", "float", "following", "for", "from", "full", "group",
-    "groups", "having", "hour", "ilike", "in", "inner", "int", "integer", "intersect", "interval", "into", "is",
+    "grouping", "groups", "having", "hour", "ilike", "in", "inner", "int", "integer", "intersect", "interval", "into", "is",
     "isnull", "join", "key", "last", "lateral", "leading", "left", "like", "limit", "localtime", "localtimestamp",
     "minute", "month", "natural", "next", "no", "not", "notnull", "nowait", "null", "nulls", "numeric", "of",
     "offset", "on", "only", "or", "order", "ordinality", "others", "outer", "over", "overlaps", "partition",
@@ -249,6 +249,16 @@ pub(super) fn subject(message: &str) -> Option<Option<NamedFunction>> {
     if let Some(name) = message.strip_prefix("function '").and_then(|r| r.strip_suffix("' is not supported yet")) {
         return named(name, None).filter(|f| f.as_ref().is_some_and(|f| !f.builtin));
     }
+    // (After what its reader said: `ORDER BY term 'f(a)' … could not be read as
+    // an expression: function 'f' is not supported yet`, `trailing text after
+    // 'f(1)'`.)
+    let last = message.strip_suffix("' is not supported yet").and_then(|m| m.rsplit_once(": function '")).map(|(_, name)| name);
+    let before = message.strip_prefix("trailing text after '").and_then(|m| m.split_once('(')).map(|(name, _)| name);
+    if let Some(name) = last.or(before).filter(|name| !name.is_empty() && name.bytes().all(is_identifier_byte))
+        && !is_postgres_function(&name.to_ascii_lowercase())
+    {
+        return named(name, None);
+    }
     if let Some((name, rest)) = message.split_once(" takes exactly ") {
         let arity = match rest {
             "one argument" => 1,
@@ -295,6 +305,17 @@ pub(super) fn subject(message: &str) -> Option<Option<NamedFunction>> {
         "has no FROM clause",
         "unknown column or unsupported keyword",
     ];
+    // A system column is in no table's list of columns: read again it was one
+    // that does not exist.
+    if ["tableoid", "xmin", "ctid"].iter().any(|name| {
+        message == format!("column reference \"{name}\" is ambiguous")
+            || message
+                .strip_prefix("column \"")
+                .and_then(|rest| rest.split_once("\" must appear in the GROUP BY clause"))
+                .is_some_and(|(column, _)| column.rsplit('.').next() == Some(*name))
+    }) {
+        return None;
+    }
     if COLUMN_WORDINGS.iter().any(|w| message.contains(w)) {
         return Some(None);
     }
@@ -326,6 +347,11 @@ pub(super) fn diagnose(
             "update" => Some(reader.update()),
             "delete" => Some(reader.delete()),
             "insert" => Some(reader.insert()),
+            // `CREATE TABLE t AS SELECT …`, a view's too: its query.
+            "create" => {
+                let query = reader.top_level(0, toks.len(), |i, t| t.is_word("as") && toks.get(i + 1).is_some_and(|t| t.is_word("select")));
+                query.first().map(|at| reader.select(at + 1, toks.len(), &[]))
+            }
             _ => None,
         }
     };
@@ -336,6 +362,206 @@ pub(super) fn diagnose(
         Err(Stop::Undefined(code, message)) => Some((code, message)),
         _ => None,
     }
+}
+
+/// PostgreSQL's refusal of the first call of `name`, a function there is none
+/// of, in a statement [`diagnose`] does not read; `in_from`: of one that stands
+/// where a relation does. An argument that is a column has no type here, and
+/// the message names the function alone.
+pub(super) fn undefined_call(sql: &str, name: &str, in_from: bool) -> Option<(&'static str, String)> {
+    let toks = tokens(sql)?;
+    // Where its name begins, with the schema written before it.
+    let from = |open: usize| if open > 2 && toks[open - 2].kind == Kind::Dot { open - 3 } else { open - 1 };
+    let open = (1..toks.len()).find(|&i| {
+        toks[i].text == "("
+            && matches!(toks[i - 1].kind, Kind::Word | Kind::Quoted)
+            && toks[i - 1].text == name
+            && (!in_from || from(i).checked_sub(1).is_some_and(|k| ["from", "join", "lateral"].iter().any(|w| toks[k].is_word(w))))
+    })?;
+    let display = match from(open) {
+        at if at + 1 < open => format!("{}.{name}", toks[at].text),
+        _ => name.to_string(),
+    };
+    let reader = Reader { toks: &toks, report: true, function: None, columns_of: &|_: &str| None };
+    let close = reader.close_of(open)?;
+    match reader.undefined_function(&display, open, close, &[]) {
+        Stop::Undefined(code, message) => Some((code, message)),
+        Stop::Unsure => None,
+    }
+}
+
+/// What [`foresee`] asks of the database.
+pub(super) struct Known<'a> {
+    /// A table's columns, as [`diagnose`] takes them.
+    pub columns_of: &'a dyn Fn(&str) -> Option<Vec<(String, String)>>,
+    /// Whether a relation of any kind has the name.
+    pub relation: &'a dyn Fn(&str) -> bool,
+    /// Whether a function has the name; asked for a `SELECT` alone.
+    pub function: &'a dyn Fn(&str) -> bool,
+}
+
+/// The undefined name PostgreSQL would report for `sql` when it is prepared,
+/// before anything has run: a relation (42P01), a column (42703) or, in a
+/// `SELECT`, a function (42883). Only for a plain `SELECT`, `INSERT`,
+/// `UPDATE` or `DELETE`; a statement with a shape in which a word might be
+/// something else (`WITH`, `name => value`, `x IS JSON`) is left to run.
+pub(super) fn foresee(sql: &str, known: &Known<'_>) -> Option<(&'static str, String)> {
+    let toks = tokens(sql)?;
+    let verb = toks.first().filter(|t| t.kind == Kind::Word)?.text.as_str();
+    let writes = matches!(verb, "insert" | "update" | "delete");
+    if !writes && verb != "select" {
+        return None;
+    }
+    let word_at = |i: usize, words: &[&str]| toks.get(i).is_some_and(|t| words.iter().any(|w| t.is_word(w)));
+    for (i, t) in toks.iter().enumerate() {
+        let unsure = match t.kind {
+            Kind::Word => match t.text.as_str() {
+                "with" | "variadic" => true,
+                "into" => i != 1 || verb != "insert",
+                "json" | "document" | "normalized" => i > 0 && word_at(i - 1, &["is", "not"]),
+                "as" | "collate" => toks.get(i + 2).is_some_and(|t| t.kind == Kind::Dot),
+                _ => false,
+            },
+            Kind::Op => t.text == "=>" || t.text == ":=",
+            _ => false,
+        };
+        if unsure {
+            return None;
+        }
+    }
+    // The relations, as they are written.
+    for reference in crate::core::rql::lock_set::relations_meant(sql) {
+        if sql.get(reference.span.clone())?.contains('.') || reference.name.starts_with("__") {
+            return None;
+        }
+        if !(known.relation)(&reference.name) {
+            return Some(("42P01", format!("relation \"{}\" does not exist", reference.name)));
+        }
+    }
+    // A function in `FROM`, of no name there is.
+    if !writes {
+        let missing = toks.windows(3).find_map(|t| {
+            let called = t[1].is_name() && t[2].text == "(" && ["from", "join", "lateral"].iter().any(|w| t[0].is_word(w));
+            (called && !is_postgres_function(&t[1].text) && !(known.function)(&t[1].text)).then_some(t[1].text.as_str())
+        });
+        if let Some(name) = missing.filter(|name| !(known.relation)(name)) {
+            return undefined_call(sql, name, true);
+        }
+    }
+    if writes && let Some(missing) = unknown_target_column(&toks, verb, known.columns_of) {
+        return Some(missing);
+    }
+    let function = if writes {
+        None
+    } else {
+        toks.windows(2)
+            .enumerate()
+            .filter(|(_, pair)| pair[0].kind == Kind::Word && pair[0].is_name() && pair[1].text == "(")
+            // A type's modifier, an alias's column list.
+            .filter(|(i, _)| {
+                i.checked_sub(1).is_none_or(|p| toks[p].kind != Kind::Cast && !toks[p].is_word("as") && !ends_an_operand(&toks[p]))
+            })
+            .map(|(_, pair)| pair[0].text.as_str())
+            .find(|name| !is_postgres_function(name) && !(known.function)(name))
+            .map(|name| NamedFunction { name: name.to_string(), builtin: false, arity: None })
+    };
+    let (code, message) = diagnose(sql, function.as_ref(), known.columns_of)?;
+    if code != "42703" {
+        return Some((code, message));
+    }
+    let written = message.strip_prefix("column ")?.strip_suffix(" does not exist")?;
+    let name = match written.strip_prefix('"').and_then(|w| w.strip_suffix('"')) {
+        Some(bare) => bare,
+        None => written.rsplit('.').next()?,
+    };
+    // A system column, a whole row (`to_jsonb(t)`), or a column written in
+    // another case.
+    if matches!(name, "ctid" | "xmin" | "xmax" | "cmin" | "cmax" | "tableoid" | "oid") || name.starts_with("__") {
+        return None;
+    }
+    let names_a_relation = (known.columns_of)(name).is_some()
+        || toks.iter().enumerate().skip(1).any(|(i, t)| {
+            t.is_name() && t.text == name && (word_at(i - 1, &["from", "join", "update", "using", "only", "as"]) || ends_an_operand(&toks[i - 1]))
+        });
+    let in_another_case = || {
+        toks.iter()
+            .filter(|t| t.is_name())
+            .filter_map(|t| (known.columns_of)(&t.text))
+            .any(|columns| columns.iter().any(|(c, _)| c.eq_ignore_ascii_case(name)))
+    };
+    if names_a_relation || in_another_case() { None } else { Some((code, message)) }
+}
+
+/// A column an `INSERT`'s list or an `UPDATE`'s `SET` writes that its table
+/// does not have.
+fn unknown_target_column(
+    toks: &[Tok],
+    verb: &str,
+    columns_of: &dyn Fn(&str) -> Option<Vec<(String, String)>>,
+) -> Option<(&'static str, String)> {
+    let mut at = match verb {
+        "insert" => 2,
+        "update" if toks.get(1)?.is_word("only") => 2,
+        "update" => 1,
+        _ => return None,
+    };
+    let table = toks.get(at).filter(|t| t.is_name())?.text.as_str();
+    at += 1;
+    if toks.get(at)?.is_word("as") {
+        at += 1;
+    }
+    if toks.get(at)?.is_name() {
+        at += 1;
+    }
+    let first = toks.get(at)?;
+    let mut targets: Vec<&str> = Vec::new();
+    if verb == "insert" {
+        // `(a, b)`; a parenthesised query is no list.
+        if first.text != "(" || first.kind != Kind::Open {
+            return None;
+        }
+        loop {
+            let name = toks.get(at + 1).filter(|t| t.is_name() || t.kind == Kind::Word)?;
+            let after = toks.get(at + 2)?;
+            if name.is_word("select") || name.is_word("values") {
+                return None;
+            }
+            if matches!(after.kind, Kind::Comma) || after.text == ")" {
+                targets.push(&name.text);
+            } else {
+                return None;
+            }
+            if after.text == ")" {
+                break;
+            }
+            at += 2;
+        }
+    } else {
+        if !first.is_word("set") {
+            return None;
+        }
+        // Each `a =` at depth 0, up to the clause that ends the list.
+        let mut depth = 0usize;
+        for i in at..toks.len() {
+            let t = &toks[i];
+            match t.kind {
+                Kind::Open => depth += 1,
+                Kind::Close => depth = depth.saturating_sub(1),
+                Kind::Word if depth == 0 && ["from", "where", "returning"].iter().any(|w| t.is_word(w)) => break,
+                Kind::Word | Kind::Quoted
+                    if depth == 0
+                        && (i == at + 1 || toks[i - 1].kind == Kind::Comma)
+                        && toks.get(i + 1).is_some_and(|t| t.kind == Kind::Op && t.text == "=") =>
+                {
+                    targets.push(&t.text);
+                }
+                _ => {}
+            }
+        }
+    }
+    let columns = columns_of(table)?;
+    let missing = targets.into_iter().find(|name| !columns.iter().any(|(c, _)| c.eq_ignore_ascii_case(name)))?;
+    Some(("42703", format!("column \"{missing}\" of relation \"{table}\" does not exist")))
 }
 
 struct Reader<'a> {
@@ -564,10 +790,22 @@ impl Reader<'_> {
                     while b > a + 1 && ["asc", "desc", "nulls", "first", "last"].iter().any(|w| toks[b - 1].is_word(w)) {
                         b -= 1;
                     }
-                    if b - a == 1 && toks[a].is_name() && aliases.contains(&toks[a].text) {
-                        continue;
+                    // `(x)` names what `x` does, and `GROUP BY (x, y)` is both.
+                    let (mut a, mut b) = (a, b);
+                    while toks[a].kind == Kind::Open
+                        && toks[a].text == "("
+                        && self.close_of(a).is_some_and(|close| close + 1 == b && close > a + 1)
+                        && !["select", "with", "values"].iter().any(|w| toks[a + 1].is_word(w))
+                    {
+                        (a, b) = (a + 1, b - 1);
                     }
-                    self.expression(a, b, &scopes, false)?;
+                    let terms = if word == "group" { self.items(a, b) } else { vec![(a, b)] };
+                    for (a, b) in terms {
+                        if b - a == 1 && toks[a].is_name() && aliases.contains(&toks[a].text) {
+                            continue;
+                        }
+                        self.expression(a, b, &scopes, false)?;
+                    }
                 }
             }
         }
@@ -990,7 +1228,7 @@ fn lookup<'a>(scopes: &[&'a Scope], qualifier: Option<&str>, name: &str) -> Opti
 }
 
 /// A written type as PostgreSQL names it in a message.
-fn canonical_type(written: &str) -> String {
+pub(super) fn canonical_type(written: &str) -> String {
     match written {
         "int" | "integer" | "int4" => "integer",
         "bigint" | "int8" => "bigint",
@@ -1028,6 +1266,46 @@ mod tests {
         diagnose(sql, subject.as_ref(), &columns)
     }
 
+    fn seen(sql: &str) -> Option<String> {
+        let known = Known {
+            columns_of: &columns,
+            relation: &|name: &str| columns(name).is_some() || name == "someview",
+            function: &|name: &str| name == "myfn",
+        };
+        foresee(sql, &known).map(|(code, message)| format!("{code} {message}"))
+    }
+
+    #[test]
+    fn a_name_that_cannot_be_prepared_is_foreseen() {
+        for (sql, want) in [
+            ("SELECT 1 FROM nox", "42P01 relation \"nox\" does not exist"),
+            ("INSERT INTO nox (a) VALUES ($1)", "42P01 relation \"nox\" does not exist"),
+            ("SELECT nosuch FROM fx", "42703 column \"nosuch\" does not exist"),
+            ("INSERT INTO fx AS f (id, nosuch) VALUES (1, 2)", "42703 column \"nosuch\" of relation \"fx\" does not exist"),
+            ("UPDATE fx f SET a = 1, nosuch = 2 WHERE id = 1", "42703 column \"nosuch\" of relation \"fx\" does not exist"),
+            ("DELETE FROM fx WHERE fx.nosuch = 1", "42703 column fx.nosuch does not exist"),
+            ("SELECT nofn(id) FROM fx", "42883 function nofn(integer) does not exist"),
+            ("SELECT * FROM nofn(1, 'x')", "42883 function nofn(integer, unknown) does not exist"),
+        ] {
+            assert_eq!(seen(sql).as_deref(), Some(want), "{sql}");
+        }
+        for sql in [
+            "SELECT myfn(id), abs(a) FROM fx",
+            "SELECT nosuch FROM someview",
+            "WITH c AS (SELECT 1 AS x) DELETE FROM fx WHERE id IN (SELECT x FROM c)",
+            "INSERT INTO fx (id, s) SELECT f.id, to_jsonb(f) FROM fx f",
+            "INSERT INTO fx (id, s) SELECT id, to_jsonb(fx) FROM fx",
+            "UPDATE fx SET S = 'x' WHERE ctid = '(0,1)' AND xmin = 5",
+            "DELETE FROM fx WHERE s IS JSON AND a = CAST(s AS public.mood)",
+            "UPDATE fx SET a = date_part('day', make_interval(days => 1)) WHERE extract(year FROM now()) = 2024",
+            "INSERT INTO fx DEFAULT VALUES",
+            "INSERT INTO fx (SELECT id, a, s FROM fx)",
+            "CREATE TABLE nox (a int)",
+        ] {
+            assert_eq!(seen(sql), None, "{sql}");
+        }
+    }
+
     #[test]
     fn undefined_columns_are_found_where_postgresql_reads_them() {
         let col = |n: &str| Some(("42703", format!("column \"{n}\" does not exist")));
@@ -1042,6 +1320,9 @@ mod tests {
         // An output name is a name in ORDER BY alone, not in an expression.
         assert_eq!(diag("SELECT a + 1 AS b FROM fx ORDER BY b + nosuch", msg), col("b"));
         assert_eq!(diag("SELECT a + 1 AS b FROM fx ORDER BY b, nosuch", msg), col("nosuch"));
+        assert_eq!(diag("SELECT a + 1 AS b FROM fx ORDER BY (b) DESC, ((nosuch))", msg), col("nosuch"));
+        assert_eq!(diag("SELECT a + 1 AS b, a AS c FROM fx GROUP BY (b, c) ORDER BY (b)", msg), None);
+        assert_eq!(diag("SELECT a FROM fx ORDER BY (SELECT id), (SELECT nosuch)", msg), col("nosuch"));
         // ON is read before the select list.
         assert_eq!(
             diag("SELECT nosuch FROM fx f JOIN fx g ON f.id = g.nosuch", msg),
@@ -1055,6 +1336,8 @@ mod tests {
         assert_eq!(diag("SELECT a FROM fx WHERE EXISTS (SELECT 1 FROM fo WHERE fo.id = a + nosuch)", msg), col("nosuch"));
         assert_eq!(diag("UPDATE fx SET a = a + nosuch WHERE id = 1", msg), col("nosuch"));
         assert_eq!(diag("DELETE FROM fx WHERE a = nosuch + 1", msg), col("nosuch"));
+        assert_eq!(diag("CREATE TABLE c (x) AS SELECT a + nosuch b FROM fx", msg), col("nosuch"));
+        assert_eq!(diag("CREATE TABLE c (nosuch int)", msg), None);
     }
 
     #[test]
@@ -1131,6 +1414,11 @@ mod tests {
             f("SELECT public.nosuchfn(1)", "column \"public.nosuchfn(1)\" does not exist").as_deref(),
             Some("42883 function public.nosuchfn(integer) does not exist")
         );
+        for (sql, in_from) in [("SELECT * FROM pg_temp.nosuchfn(1)", true), ("SELECT 1 WHERE pg_temp.nosuchfn(1) = 1", false)] {
+            let told = undefined_call(sql, "nosuchfn", in_from);
+            assert_eq!(told, Some(("42883", "function pg_temp.nosuchfn(integer) does not exist".to_string())), "{sql}");
+        }
+        assert_eq!(undefined_call("SELECT pg_temp.nosuchfn(1)", "nosuchfn", true), None);
         // An argument's unknown column first, as PostgreSQL reads it.
         assert_eq!(
             f("SELECT nosuchfn(nosuch) FROM fx", "function 'nosuchfn' is not supported yet").as_deref(),
@@ -1138,6 +1426,14 @@ mod tests {
         );
         // A function PostgreSQL has that the engine does not: unchanged.
         assert_eq!(subject("function 'pg_backend_pid' is not supported yet").map(|s| s.is_some()), None);
+        // A system column is there, though no table lists it.
+        for told in [
+            "column reference \"tableoid\" is ambiguous",
+            "column \"x.tableoid\" must appear in the GROUP BY clause or be used in an aggregate function",
+        ] {
+            assert!(subject(told).is_none(), "{told}");
+        }
+        assert!(subject("column reference \"id\" is ambiguous").is_some());
         assert!(is_postgres_function("abs") && is_postgres_function("generate_series") && !is_postgres_function("nosuchfn"));
     }
 }

@@ -126,6 +126,41 @@ pub fn parse_inet(text: &str) -> Option<[u8; INET_LEN]> {
     Some(out)
 }
 
+/// An address `by` further on (or back), its netmask kept, as PostgreSQL's
+/// `inet + bigint`: `None` past the end of its family's addresses.
+pub fn inet_moved(raw: &[u8], by: i128) -> Option<[u8; INET_LEN]> {
+    let mut out: [u8; INET_LEN] = raw.try_into().ok()?;
+    if out[0] == 4 {
+        let at = i128::from(u32::from_be_bytes(out[1..5].try_into().ok()?));
+        let moved = u32::try_from(at.checked_add(by)?).ok()?;
+        out[1..5].copy_from_slice(&moved.to_be_bytes());
+    } else {
+        let at = u128::from_be_bytes(out[1..17].try_into().ok()?);
+        let moved = if by < 0 { at.checked_sub(by.unsigned_abs()) } else { at.checked_add(by.unsigned_abs()) }?;
+        out[1..17].copy_from_slice(&moved.to_be_bytes());
+    }
+    Some(out)
+}
+
+/// How many addresses `a` is past `b`, as PostgreSQL's `inet - inet`.
+pub fn inet_distance(a: &[u8], b: &[u8]) -> Result<i64, String> {
+    let read = |raw: &[u8]| -> Option<(u8, u128)> {
+        let raw: [u8; INET_LEN] = raw.try_into().ok()?;
+        Some(match raw[0] {
+            4 => (4, u128::from(u32::from_be_bytes(raw[1..5].try_into().ok()?))),
+            family => (family, u128::from_be_bytes(raw[1..17].try_into().ok()?)),
+        })
+    };
+    let ((f, a), (g, b)) = read(a).zip(read(b)).ok_or("an address could not be read")?;
+    if f != g {
+        return Err("cannot subtract inet values of different sizes".to_string());
+    }
+    // The difference in two's complement, right for a negative one too.
+    let apart = a.wrapping_sub(b) as i128;
+    let wrapped = (a >= b) != (apart >= 0);
+    i64::try_from(apart).ok().filter(|_| !wrapped).ok_or_else(|| "result is out of range".to_string())
+}
+
 /// An `inet` value as the `cidr` it casts to: the bits right of its netmask
 /// cleared, as PostgreSQL's `inet::cidr` clears them. A `cidr` is stored as
 /// the same eighteen bytes as an `inet`; what makes one a `cidr` is its type
@@ -259,6 +294,23 @@ pub fn abbrev_inet(raw: &[u8], cidr: bool) -> Option<String> {
 /// A `cidr`'s text: its address and netmask, the netmask always shown.
 pub fn format_cidr(raw: &[u8]) -> Option<String> {
     format_inet_as(raw, true)
+}
+
+/// The text a text column stores for the constant `'…'::inet` or `'…'::cidr`:
+/// the address with its netmask. `None` for anything else, and for an address
+/// that cannot be read.
+pub(crate) fn address_constant_text(value: &str) -> Option<String> {
+    let value = value.trim();
+    let at = value.len().checked_sub(4)?;
+    let (literal, name) = (value.get(..at)?, value.get(at..)?);
+    let cidr = name.eq_ignore_ascii_case("cidr");
+    if !cidr && !name.eq_ignore_ascii_case("inet") {
+        return None;
+    }
+    let literal = literal.trim_end().strip_suffix("::")?.trim_end();
+    let address = literal.strip_prefix('\'')?.strip_suffix('\'')?;
+    let raw = if cidr { parse_cidr(address).ok()? } else { parse_inet(address)? };
+    format_cidr(&raw)
 }
 
 /// Renders the 18-byte form back to text, omitting the prefix when it covers
@@ -414,13 +466,161 @@ pub fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
     era * 146_097 + doe as i64 - 719_468
 }
 
+/// A day (since 1970-01-01) as PostgreSQL writes it: `2024-02-29`, and with
+/// its era before Christ, `0044-03-15 BC`. The year before 1 AD is 1 BC, so
+/// the calendar's year 0 is `0001 BC`.
+pub fn format_day(days: i64) -> String {
+    let (y, m, d) = civil_from_days(days);
+    if y > 0 { format!("{y:04}-{m:02}-{d:02}") } else { format!("{:04}-{m:02}-{d:02} BC", 1 - y) }
+}
+
+/// A date's or timestamp's text without its era, and whether that is `BC`.
+/// The era ends the text or stands before the zone (`… 12:00:00+00 BC`,
+/// `… 12:00:00 BC+00`), so only the last bytes are read.
+pub(crate) fn split_era(text: &str) -> (std::borrow::Cow<'_, str>, bool) {
+    use std::borrow::Cow;
+    let bytes = text.as_bytes();
+    let from = bytes.len().saturating_sub(12);
+    let at = (from..bytes.len().saturating_sub(1)).rev().find(|&i| {
+        matches!((bytes[i], bytes[i + 1]), (b'B' | b'b', b'C' | b'c') | (b'A' | b'a', b'D' | b'd'))
+            && i > 0
+            && (bytes[i - 1] == b' ' || bytes[i - 1].is_ascii_digit())
+            && bytes.get(i + 2).is_none_or(|b| matches!(b, b' ' | b'+' | b'-' | b'Z' | b'z'))
+    });
+    let Some(at) = at else {
+        return (Cow::Borrowed(text), false);
+    };
+    let bc = bytes[at].eq_ignore_ascii_case(&b'B');
+    let (head, tail) = (text[..at].trim_end(), text[at + 2..].trim());
+    (if tail.is_empty() { Cow::Borrowed(head) } else { Cow::Owned(format!("{head}{tail}")) }, bc)
+}
+
+/// The calendar's year for a written year and era: 44 BC is -43. `None` for
+/// a year 0 or a negative one under `BC`, which PostgreSQL refuses too.
+pub(crate) fn year_of_era(year: i64, bc: bool) -> Option<i64> {
+    match (bc, year) {
+        (false, y) => Some(y),
+        (true, y) if y > 0 => Some(1 - y),
+        _ => None,
+    }
+}
+
+/// Appends a `timestamptz`'s `+00` to its rendered text, before the era as
+/// PostgreSQL writes it (`0044-03-15 12:00:00+00 BC`).
+#[inline]
+pub fn push_utc_offset(out: &mut Vec<u8>) {
+    if out.ends_with(b"infinity") {
+        // An infinity is in no zone.
+    } else if out.ends_with(b" BC") {
+        out.truncate(out.len() - 3);
+        out.extend_from_slice(b"+00 BC");
+    } else {
+        out.extend_from_slice(b"+00");
+    }
+}
+
+/// [`format_timestamp_us`] of a `timestamptz`, with UTC's offset whatever the
+/// session's zone: for text the engine keeps, sends to a peer or reads back.
+/// What a client is shown is [`show_timestamptz_us`].
+pub fn format_timestamptz_us(us: i64) -> String {
+    let mut out = Vec::with_capacity(29);
+    format_timestamp_us_into(us, &mut out);
+    push_utc_offset(&mut out);
+    String::from_utf8(out).expect("a timestamp renders as ASCII")
+}
+
+/// A `timestamptz` as the session sees it: its wall clock in the session's
+/// `TimeZone`, with the offset in force then (`session_zone`). The text names
+/// the instant wherever it is read back.
+#[inline]
+pub fn show_timestamptz_into(us: i64, out: &mut Vec<u8>) {
+    let zone = crate::core::session_zone::current();
+    if zone.is_utc() || crate::core::session_zone::is_infinite(us) {
+        format_timestamp_us_into(us, out);
+        push_utc_offset(out);
+        return;
+    }
+    let east = zone.east_at(us);
+    format_timestamp_us_into(us.saturating_add(i64::from(east) * 1_000_000), out);
+    let bc = out.ends_with(b" BC");
+    if bc {
+        out.truncate(out.len() - 3);
+    }
+    crate::core::session_zone::push_offset(east, out);
+    if bc {
+        out.extend_from_slice(b" BC");
+    }
+}
+
+/// [`show_timestamptz_into`] as a string.
+pub fn show_timestamptz_us(us: i64) -> String {
+    let mut out = Vec::with_capacity(32);
+    show_timestamptz_into(us, &mut out);
+    String::from_utf8(out).expect("a timestamp renders as ASCII")
+}
+
 /// Parses a timestamp into microseconds since the Unix epoch.
+///
+/// A text with no offset is a wall clock of the session's `TimeZone`
+/// (`session_zone`; UTC outside a session). So text the engine writes to read
+/// back itself carries one ([`format_timestamptz_us`]).
 ///
 /// Accepts the shapes a Postgres client actually emits: `YYYY-MM-DD`,
 /// `YYYY-MM-DD HH:MM[:SS[.ffffff]]`, the same with `T` instead of a space, and
-/// an optional trailing `Z` or `±HH[:MM]` offset. `YYYYMMDD` is that day; any
-/// other bare integer is taken as microseconds already, so existing callers
-/// that stored epoch values keep working.
+/// an optional trailing `Z` or `±HH[:MM]` offset, and PostgreSQL's other
+/// spellings (`date_input`). `20240101` is a day, never a count: a number
+/// written without quotes is [`written_epoch_us`]'s.
+pub fn parse_timestamp_us(text: &str) -> Option<i64> {
+    parse_timestamp(text, true)
+}
+
+/// A number written without quotes where a timestamp is stored,
+/// `VALUES (1700000000000000)`, `DEFAULT 0`, `SET ts = 5`: microseconds since
+/// the Unix epoch. In quotes the same digits are a date or nothing.
+pub(crate) fn written_epoch_us(literal: &str) -> Option<i64> {
+    let digits = literal.strip_prefix('-').unwrap_or(literal);
+    (!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())).then(|| literal.parse().ok()).flatten()
+}
+
+/// [`written_epoch_us`]'s time as a typed literal of `db_type`, a timestamp
+/// of either kind: what an expression reads for a column that is given one.
+pub(crate) fn written_epoch_literal(db_type: &crate::core::db_type::DbType, literal: &str) -> Option<String> {
+    use crate::core::db_type::DbType;
+    let us = match db_type {
+        DbType::DATETIME | DbType::TIMESTAMP => written_epoch_us(literal.trim())?,
+        _ => return None,
+    };
+    Some(match db_type {
+        DbType::TIMESTAMP => format!("'{}'::timestamp", format_timestamp_us(us)),
+        _ => format!("'{}'::timestamptz", format_timestamptz_us(us)),
+    })
+}
+
+/// [`encode_literal`] of a literal as its statement writes it, quotes and
+/// all, which tell a timestamp's text from a number ([`written_epoch_us`]).
+pub(crate) fn encode_written_literal(db_type: &crate::core::db_type::DbType, literal: &str) -> Option<Vec<u8>> {
+    use crate::core::db_type::DbType;
+    if matches!(db_type, DbType::DATETIME | DbType::TIMESTAMP)
+        && let Some(us) = written_epoch_us(literal.trim())
+    {
+        return Some(us.to_le_bytes().to_vec());
+    }
+    if number_for_a_date(db_type, literal) {
+        return None;
+    }
+    encode_literal(db_type, literal)
+}
+
+/// Whether `literal`, as its statement writes it, is a number with a point
+/// for a date or a timestamp. In quotes `2024.183` is a day of 2024; without
+/// them it is a number, which neither takes.
+pub(crate) fn number_for_a_date(db_type: &crate::core::db_type::DbType, literal: &str) -> bool {
+    use crate::core::db_type::DbType;
+    matches!(db_type, DbType::DATE | DbType::DATETIME | DbType::TIMESTAMP)
+        && literal.contains('.')
+        && literal.trim().bytes().all(|b| b.is_ascii_digit() || b == b'.')
+}
+
 /// Days in `month` of the proleptic Gregorian `year`.
 pub fn days_in_month(year: i64, month: u32) -> u32 {
     match month {
@@ -429,10 +629,6 @@ pub fn days_in_month(year: i64, month: u32) -> u32 {
         _ if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 => 29,
         _ => 28,
     }
-}
-
-pub fn parse_timestamp_us(text: &str) -> Option<i64> {
-    parse_timestamp(text, true)
 }
 
 /// [`parse_timestamp_us`] for a `timestamp` (without time zone): a trailing
@@ -444,48 +640,47 @@ pub fn parse_timestamp_local_us(text: &str) -> Option<i64> {
 }
 
 /// The text as a timestamp, a trailing zone converted to UTC when
-/// `apply_zone`, read and dropped otherwise.
+/// `apply_zone`, read and dropped otherwise: ISO first, the spelling nearly
+/// every one comes in, then PostgreSQL's others (`today`, `3:04 PM`,
+/// `Europe/Athens`).
 fn parse_timestamp(text: &str, apply_zone: bool) -> Option<i64> {
+    parse_iso_timestamp(text, apply_zone).or_else(|| crate::core::date_input::read_timestamp(text, apply_zone))
+}
+
+/// [`parse_timestamp`] for the ISO spelling only.
+pub(crate) fn parse_iso_timestamp(text: &str, apply_zone: bool) -> Option<i64> {
     let s = text.trim();
     if s.is_empty() {
         return None;
     }
 
-    // Bare integer: already an epoch value.
-    if s.chars()
-        .enumerate()
-        .all(|(i, c)| c.is_ascii_digit() || (i == 0 && c == '-'))
-    {
-        let number = s.parse::<i64>().ok()?;
-        // Eight digits that are a day of the calendar are that day
-        // (`20240101`), as PostgreSQL and a `date` column read them. As
-        // microseconds they were some seconds after 1970.
-        if s.len() == 8 && number >= 10_000_101 {
-            let (year, month, day) = (number / 10_000, (number / 100 % 100) as u32, (number % 100) as u32);
-            if (1..=12).contains(&month) && (1..=days_in_month(year, month)).contains(&day) {
-                return Some(days_from_civil(year, month, day) * 86_400 * 1_000_000);
-            }
-        }
-        return Some(number);
-    }
-
+    let (text, bc) = split_era(s);
+    let s: &str = &text;
     let bytes = s.as_bytes();
 
     // Trailing zone designator. Scanning from the right stops the `-` of a
     // negative offset from being confused with a date separator.
-    let mut offset_minutes = 0i64;
+    let mut offset_secs = 0i64;
+    let mut zoned = true;
     let mut body = s;
     if bytes.last() == Some(&b'Z') || bytes.last() == Some(&b'z') {
         body = &s[..s.len() - 1];
     } else if let Some(pos) = s.rfind(['+', '-']) {
-        // Only a separator that comes after the time part can be a zone.
-        let looks_like_zone = pos > 10;
+        // Only a `-` that comes after the time part can be a zone; a date has
+        // no `+`, so one after it is (`2026-01-01+02`: midnight in that zone).
+        let looks_like_zone = pos > 10 || (pos > 0 && bytes[pos] == b'+');
         if looks_like_zone {
             let (head, tail) = s.split_at(pos);
             let sign = if tail.starts_with('-') { -1 } else { 1 };
             let digits = &tail[1..];
+            let mut ss = 0i64;
             let (hh, mm) = match digits.split_once(':') {
-                Some((h, m)) => (h.parse::<i64>().ok()?, m.parse::<i64>().ok()?),
+                Some((h, m)) => {
+                    // A historical offset has seconds: `-00:44:30`.
+                    let (m, s) = m.split_once(':').unwrap_or((m, "0"));
+                    ss = s.parse::<i64>().ok().filter(|s| (0..=59).contains(s))?;
+                    (h.parse::<i64>().ok()?, m.parse::<i64>().ok()?)
+                }
                 None => match digits.len() {
                     // `+02`
                     1 | 2 => (digits.parse::<i64>().ok()?, 0),
@@ -498,9 +693,17 @@ fn parse_timestamp(text: &str, apply_zone: bool) -> Option<i64> {
                     _ => return None,
                 },
             };
-            offset_minutes = sign * (hh * 60 + mm);
+            // PostgreSQL's furthest zone is 15:59 from Greenwich.
+            if !(0..=15).contains(&hh) || !(0..=59).contains(&mm) {
+                return None;
+            }
+            offset_secs = sign * (hh * 3_600 + mm * 60 + ss);
             body = head;
+        } else {
+            zoned = false;
         }
+    } else {
+        zoned = false;
     }
 
     let body = body.trim();
@@ -510,7 +713,7 @@ fn parse_timestamp(text: &str, apply_zone: bool) -> Option<i64> {
     };
 
     let mut date_iter = date_part.split('-');
-    let year: i64 = date_iter.next()?.parse().ok()?;
+    let year = year_of_era(date_iter.next()?.parse().ok()?, bc)?;
     let month: u32 = date_iter.next()?.parse().ok()?;
     let day: u32 = date_iter.next()?.parse().ok()?;
     if date_iter.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
@@ -567,11 +770,13 @@ fn parse_timestamp(text: &str, apply_zone: bool) -> Option<i64> {
     }
 
     if !apply_zone {
-        offset_minutes = 0;
+        offset_secs = 0;
     }
     let days = days_from_civil(year, month, day);
     let secs = days * 86_400 + hour * 3_600 + minute * 60 + second;
-    Some((secs - offset_minutes * 60) * 1_000_000 + micros)
+    let us = (secs - offset_secs).checked_mul(1_000_000)?.checked_add(micros)?;
+    let us = if apply_zone && !zoned { crate::core::session_zone::current().to_utc(us) } else { us };
+    if bc { crate::core::pg_types::timestamp_in_range(us) } else { Some(us) }
 }
 
 /// Renders microseconds since the Unix epoch as `YYYY-MM-DD HH:MM:SS[.ffffff]`.
@@ -586,19 +791,26 @@ pub fn format_timestamp_us(us: i64) -> String {
 
 /// [`format_timestamp_us`], appended to `out` without a `format!` per field.
 pub fn format_timestamp_us_into(us: i64, out: &mut Vec<u8>) {
+    // PostgreSQL's infinities are the ends of the range.
+    if us == i64::MAX || us == i64::MIN {
+        out.extend_from_slice(if us == i64::MAX { b"infinity".as_slice() } else { b"-infinity".as_slice() });
+        return;
+    }
     let secs = us.div_euclid(1_000_000);
     let frac = us.rem_euclid(1_000_000);
     let days = secs.div_euclid(86_400);
     let tod = secs.rem_euclid(86_400) as usize;
     let (y, m, d) = civil_from_days(days);
 
-    if (0..=9999).contains(&y) {
+    // Year 0 of the calendar is 1 BC, and the era ends the text.
+    let bc = y <= 0;
+    let y = if bc { 1 - y } else { y };
+    if y <= 9999 {
         let y = y as usize;
         push_two(out, y / 100);
         push_two(out, y % 100);
     } else {
-        // `{:04}` counts a sign in the width: year -5 prints as `-005`.
-        out.extend_from_slice(format!("{:04}", y).as_bytes());
+        out.extend_from_slice(y.to_string().as_bytes());
     }
     out.push(b'-');
     push_two(out, m as usize);
@@ -619,6 +831,21 @@ pub fn format_timestamp_us_into(us: i64, out: &mut Vec<u8>) {
             out.pop();
         }
     }
+    if bc {
+        out.extend_from_slice(b" BC");
+    }
+}
+
+/// A timestamp as PostgreSQL's binary form counts it, from 2000-01-01: an
+/// infinity is the end of the range there too, not an offset from it.
+/// Wrapping, as release builds always did for a value near the bottom.
+pub fn timestamp_wire_us(us: i64) -> i64 {
+    if us == i64::MAX || us == i64::MIN { us } else { us.wrapping_sub(PG_EPOCH_OFFSET_US) }
+}
+
+/// [`timestamp_wire_us`]'s other direction; `None` for a time past the range.
+pub fn timestamp_of_wire(pg: i64) -> Option<i64> {
+    if pg == i64::MAX || pg == i64::MIN { Some(pg) } else { pg.checked_add(PG_EPOCH_OFFSET_US) }
 }
 
 #[cfg(test)]
@@ -628,6 +855,8 @@ fn format_timestamp_us_legacy(us: i64) -> String {
     let days = secs.div_euclid(86_400);
     let tod = secs.rem_euclid(86_400);
     let (y, m, d) = civil_from_days(days);
+    // Before Christ: the year of the era, and the era at the end.
+    let (y, era) = if y > 0 { (y, "") } else { (1 - y, " BC") };
 
     let base = format!(
         "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
@@ -640,13 +869,13 @@ fn format_timestamp_us_legacy(us: i64) -> String {
     );
 
     if frac == 0 {
-        base
+        base + era
     } else {
         let mut f = format!("{:06}", frac);
         while f.ends_with('0') {
             f.pop();
         }
-        format!("{}.{}", base, f)
+        format!("{}.{}{}", base, f, era)
     }
 }
 
@@ -847,10 +1076,10 @@ fn digits_past_scale(text: &str, scale: u32) -> bool {
 ///
 /// Checked after rounding to the scale, as PostgreSQL checks it:
 /// `9999999999.995` rounds to 10000000000.00 and overflows, while
-/// `9999999999.994` fits. A precision this engine cannot represent, or one
-/// below the scale, is not checked.
+/// `9999999999.994` fits. A precision this engine cannot represent is not
+/// checked. One below the scale is: `numeric(3, 5)` holds under 0.01.
 pub fn check_numeric_precision(unscaled: i128, precision: u32, scale: u32) -> Result<(), String> {
-    if precision == 0 || precision > 38 || precision < scale {
+    if precision == 0 || precision > 38 {
         return Ok(());
     }
     if unscaled.unsigned_abs() >= 10u128.pow(precision) {
@@ -859,7 +1088,7 @@ pub fn check_numeric_precision(unscaled: i128, precision: u32, scale: u32) -> Re
              absolute value less than 10^{}",
             precision,
             scale,
-            precision - scale
+            i64::from(precision) - i64::from(scale)
         ));
     }
     Ok(())
@@ -1500,7 +1729,8 @@ pub fn parse_array_literal(text: &str) -> Option<Vec<u8>> {
 /// does ([`array_order`]).
 pub fn parse_array_literal_as(text: &str, oid: i32) -> Option<Vec<u8>> {
     let parsed = parse_nested_array(text)?;
-    Some(build_array_dims(oid, &parsed.dims, parsed.elements.iter().map(|e| e.as_deref().map(str::as_bytes))))
+    let built = build_array_dims(oid, &parsed.dims, parsed.elements.iter().map(|e| e.as_deref().map(str::as_bytes)));
+    Some(if parsed.lower.is_empty() { built } else { with_array_lower(built, &parsed.lower) })
 }
 
 /// An array literal read: its dimensions' lengths, outermost first (none
@@ -1508,6 +1738,9 @@ pub fn parse_array_literal_as(text: &str, oid: i32) -> Option<Vec<u8>> {
 /// NULL).
 pub struct NestedArray {
     pub dims: Vec<usize>,
+    /// Each dimension's first subscript, where the text names them
+    /// (`[2:4]={1,2,3}`); none where every one is 1.
+    pub lower: Vec<i32>,
     pub elements: Vec<Option<String>>,
 }
 
@@ -1541,10 +1774,16 @@ pub fn parse_nested_array(text: &str) -> Option<NestedArray> {
         }
         _ => text,
     };
-    let chars: Vec<char> = text.trim().chars().collect();
+    let (bounds, text) = match text.trim_start().starts_with('[') {
+        true => array_bounds(text)?,
+        false => (Vec::new(), text),
+    };
+    // Read by its bytes (whatever it looks for is ASCII): as characters a
+    // large array took four times its size beside it.
+    let bytes = trim_array_space(text).as_bytes();
     let mut at = 0usize;
-    let level = parse_level(&chars, &mut at)?;
-    if chars[at..].iter().any(|c| !c.is_whitespace()) {
+    let level = parse_level(bytes, &mut at)?;
+    if bytes[at..].iter().any(|b| !array_space(*b)) {
         return None;
     }
     let mut dims = Vec::new();
@@ -1555,32 +1794,67 @@ pub fn parse_nested_array(text: &str) -> Option<NestedArray> {
     // Any empty level makes the whole array empty, as PostgreSQL reads
     // `{{}}`.
     if dims.contains(&0) {
-        return Some(NestedArray { dims: Vec::new(), elements: Vec::new() });
+        return bounds.is_empty().then(|| NestedArray { dims: Vec::new(), lower: Vec::new(), elements: Vec::new() });
     }
-    Some(NestedArray { dims, elements })
+    // The bounds say how many elements there are, too.
+    if !bounds.is_empty() && !bounds.iter().map(|(_, len)| *len).eq(dims.iter().copied()) {
+        return None;
+    }
+    let lower = if bounds.iter().all(|(lo, _)| *lo == 1) { Vec::new() } else { bounds.iter().map(|(lo, _)| *lo).collect() };
+    Some(NestedArray { dims, lower, elements })
 }
 
-fn parse_level(chars: &[char], at: &mut usize) -> Option<Level> {
+/// The bounds an array's text begins with (`[2:4][1:2]=`, `[3]=`), each as
+/// its first subscript and its length, and the text after them.
+fn array_bounds(text: &str) -> Option<(Vec<(i32, usize)>, &str)> {
+    let mut rest = text.trim_start();
+    let mut bounds = Vec::new();
+    while let Some(inside) = rest.strip_prefix('[') {
+        let close = inside.find(']')?;
+        let (lo, hi) = inside[..close].split_once(':').unwrap_or(("1", &inside[..close]));
+        let (lo, hi): (i32, i32) = (lo.trim().parse().ok()?, hi.trim().parse().ok()?);
+        if bounds.len() == 6 {
+            return None;
+        }
+        bounds.push((lo, usize::try_from(i64::from(hi) - i64::from(lo) + 1).ok()?));
+        rest = inside[close + 1..].trim_start();
+    }
+    Some((bounds, rest.strip_prefix('=')?))
+}
+
+/// The blanks PostgreSQL's array input skips (`array_isspace`).
+fn array_space(b: u8) -> bool {
+    b.is_ascii_whitespace() || b == 0x0b
+}
+
+/// `text` without the blanks around an unquoted element: PostgreSQL's alone.
+/// A no-break space or a line separator is the value's own, and is written
+/// without quotes, by `array_out` as by drivers.
+pub(crate) fn trim_array_space(text: &str) -> &str {
+    text.trim_matches(|c: char| c.is_ascii() && array_space(c as u8))
+}
+
+fn parse_level(chars: &[u8], at: &mut usize) -> Option<Level> {
     crate::core::stack_limit::must();
-    while *at < chars.len() && chars[*at].is_whitespace() {
+    while *at < chars.len() && array_space(chars[*at]) {
         *at += 1;
     }
-    if chars.get(*at) != Some(&'{') {
+    if chars.get(*at) != Some(&b'{') {
         return None;
     }
     *at += 1;
     let mut arrays: Vec<Level> = Vec::new();
     let mut elements: Vec<Option<String>> = Vec::new();
     loop {
-        while *at < chars.len() && chars[*at].is_whitespace() {
+        while *at < chars.len() && array_space(chars[*at]) {
             *at += 1;
         }
         match chars.get(*at)? {
-            '}' if arrays.is_empty() && elements.is_empty() => {
+            b'}' if arrays.is_empty() && elements.is_empty() => {
                 *at += 1;
                 return Some(Level::Elements(Vec::new()));
             }
-            '{' => {
+            b'{' => {
                 if !elements.is_empty() {
                     return None;
                 }
@@ -1593,12 +1867,12 @@ fn parse_level(chars: &[char], at: &mut usize) -> Option<Level> {
                 elements.push(parse_scalar(chars, at)?);
             }
         }
-        while *at < chars.len() && chars[*at].is_whitespace() {
+        while *at < chars.len() && array_space(chars[*at]) {
             *at += 1;
         }
         match chars.get(*at)? {
-            ',' => *at += 1,
-            '}' => {
+            b',' => *at += 1,
+            b'}' => {
                 *at += 1;
                 return Some(if arrays.is_empty() { Level::Elements(elements) } else { Level::Arrays(arrays) });
             }
@@ -1609,19 +1883,19 @@ fn parse_level(chars: &[char], at: &mut usize) -> Option<Level> {
 
 /// One element: quoted (exact, `\` escaping), or unquoted up to a `,` or
 /// `}` (trimmed; an unquoted `NULL` is the null element).
-fn parse_scalar(chars: &[char], at: &mut usize) -> Option<Option<String>> {
-    let mut out = String::new();
-    if chars.get(*at) == Some(&'"') {
+fn parse_scalar(chars: &[u8], at: &mut usize) -> Option<Option<String>> {
+    let mut out: Vec<u8> = Vec::new();
+    if chars.get(*at) == Some(&b'"') {
         *at += 1;
         loop {
             match chars.get(*at)? {
-                '\\' => {
+                b'\\' => {
                     *at += 1;
                     out.push(*chars.get(*at)?);
                 }
-                '"' => {
+                b'"' => {
                     *at += 1;
-                    return Some(Some(out));
+                    return Some(Some(String::from_utf8(out).ok()?));
                 }
                 c => out.push(*c),
             }
@@ -1630,9 +1904,9 @@ fn parse_scalar(chars: &[char], at: &mut usize) -> Option<Option<String>> {
     }
     while let Some(c) = chars.get(*at) {
         match c {
-            ',' | '}' => break,
-            '{' | '"' => return None,
-            '\\' => {
+            b',' | b'}' => break,
+            b'{' | b'"' => return None,
+            b'\\' => {
                 *at += 1;
                 out.push(*chars.get(*at)?);
             }
@@ -1640,7 +1914,8 @@ fn parse_scalar(chars: &[char], at: &mut usize) -> Option<Option<String>> {
         }
         *at += 1;
     }
-    let trimmed = out.trim();
+    let out = String::from_utf8(out).ok()?;
+    let trimmed = trim_array_space(&out);
     if trimmed.is_empty() {
         return None;
     }
@@ -1673,7 +1948,8 @@ fn flatten_level(level: &Level, depth: usize, dims: &mut Vec<usize>, out: &mut V
     }
 }
 
-/// [`build_array`] with each dimension's length (lower bounds 1); no
+/// A binary array of `elements` (`None` a NULL) under `oid`, with each
+/// dimension's length, each starting at 1 ([`with_array_lower`]); no
 /// dimensions is the empty array.
 pub fn build_array_dims<'a>(oid: i32, dims: &[usize], elements: impl Iterator<Item = Option<&'a [u8]>> + Clone) -> Vec<u8> {
     if dims.is_empty() {
@@ -1683,8 +1959,14 @@ pub fn build_array_dims<'a>(oid: i32, dims: &[usize], elements: impl Iterator<It
         out.extend_from_slice(&oid.to_be_bytes());
         return out;
     }
-    let has_null = elements.clone().any(|e| e.is_none());
-    let mut out = Vec::with_capacity(12 + dims.len() * 8);
+    // Its room is taken once: a large array grown by doubling took more
+    // beside it.
+    let (mut has_null, mut size) = (false, 12 + dims.len() * 8);
+    for element in elements.clone() {
+        has_null |= element.is_none();
+        size += 4 + element.map_or(0, <[u8]>::len);
+    }
+    let mut out = Vec::with_capacity(size);
     out.extend_from_slice(&(dims.len() as i32).to_be_bytes());
     out.extend_from_slice(&i32::from(has_null).to_be_bytes());
     out.extend_from_slice(&oid.to_be_bytes());
@@ -1702,6 +1984,27 @@ pub fn build_array_dims<'a>(oid: i32, dims: &[usize], elements: impl Iterator<It
         }
     }
     out
+}
+
+/// Each dimension's first subscript in a stored array, outermost first; none
+/// for an empty array.
+pub fn array_lower(raw: &[u8]) -> Vec<i32> {
+    let be32 = |at: usize| raw.get(at..at + 4).and_then(|b| b.try_into().ok()).map(i32::from_be_bytes);
+    let dims = be32(0).unwrap_or(0).clamp(0, 6) as usize;
+    (0..dims).map(|d| be32(16 + d * 8).unwrap_or(1)).collect()
+}
+
+/// `built`, an array as [`build_array_dims`] makes one, its dimensions
+/// starting at `lower`. One of other dimensions is left starting at 1.
+pub fn with_array_lower(mut built: Vec<u8>, lower: &[i32]) -> Vec<u8> {
+    if array_lower(&built).len() == lower.len() {
+        for (d, lo) in lower.iter().enumerate() {
+            if let Some(at) = built.get_mut(16 + d * 8..20 + d * 8) {
+                at.copy_from_slice(&lo.to_be_bytes());
+            }
+        }
+    }
+    built
 }
 
 /// A stored array's element OID, dimensions and elements (row-major); `None`
@@ -1738,28 +2041,6 @@ pub fn decode_array_dims(raw: &[u8]) -> Option<(i32, Vec<usize>, Vec<Option<&[u8
         at = end;
     }
     Some((oid, dims, out))
-}
-
-/// A one-dimensional binary array of `elements` (`None` a NULL) under `oid`.
-fn build_array<'a>(oid: i32, elements: impl ExactSizeIterator<Item = Option<&'a [u8]>> + Clone) -> Vec<u8> {
-    let count = elements.len();
-    let mut out = Vec::with_capacity(20 + count * 8);
-    out.extend_from_slice(&1i32.to_be_bytes()); // one dimension
-    let has_null = elements.clone().any(|e| e.is_none());
-    out.extend_from_slice(&i32::from(has_null).to_be_bytes());
-    out.extend_from_slice(&oid.to_be_bytes());
-    out.extend_from_slice(&(count as i32).to_be_bytes());
-    out.extend_from_slice(&1i32.to_be_bytes()); // lower bound, as Postgres uses
-    for element in elements {
-        match element {
-            None => out.extend_from_slice(&(-1i32).to_be_bytes()),
-            Some(value) => {
-                out.extend_from_slice(&(value.len() as i32).to_be_bytes());
-                out.extend_from_slice(value);
-            }
-        }
-    }
-    out
 }
 
 /// A stored one-dimensional array's element OID and elements (`None` a
@@ -1812,14 +2093,13 @@ pub fn element_read_type(element: &crate::core::db_type::DbType) -> Option<crate
     element_type_of_oid(array_oid_for(element))
 }
 
-/// An array's element `index` (1-based, as PostgreSQL's arrays here
-/// always are): `Some(None)` for a NULL element or one past either end,
-/// `None` for bytes that are not an array.
+/// An array's element at the subscript `index`: `Some(None)` for a NULL
+/// element or one past either end, `None` for bytes that are not an array.
 pub fn array_element_at(raw: &[u8], index: i64) -> Option<Option<Vec<u8>>> {
     array_element_at_all(raw, &[index])
 }
 
-/// `raw[i][j]…`, one index per dimension (1-based): `Some(None)` for a
+/// `raw[i][j]…`, one index per dimension: `Some(None)` for a
 /// NULL element, an index past either end, or a count of indexes other
 /// than the array's dimensions (PostgreSQL's NULL there too).
 pub fn array_element_at_all(raw: &[u8], indexes: &[i64]) -> Option<Option<Vec<u8>>> {
@@ -1828,36 +2108,67 @@ pub fn array_element_at_all(raw: &[u8], indexes: &[i64]) -> Option<Option<Vec<u8
         return Some(None);
     }
     let mut flat = 0usize;
-    for (i, d) in indexes.iter().zip(&dims) {
-        if *i < 1 || *i as u64 > *d as u64 {
+    for ((i, d), lo) in indexes.iter().zip(&dims).zip(array_lower(raw)) {
+        let Some(at) = i.checked_sub(i64::from(lo)).filter(|at| *at >= 0 && (*at as u64) < *d as u64) else {
             return Some(None);
-        }
-        flat = flat * d + (*i - 1) as usize;
+        };
+        flat = flat * d + at as usize;
     }
     Some(elements.get(flat).copied().flatten().map(<[u8]>::to_vec))
 }
 
-/// `raw[lo:hi]`, clamped to the array, as PostgreSQL slices one: empty
-/// when nothing is left. Under the array's own element OID.
-pub fn array_slice(raw: &[u8], lo: i64, hi: i64) -> Option<Vec<u8>> {
+/// The element of `raw` at place `n`, counted from 1 through every dimension:
+/// `Some(None)` for a NULL one or past the last.
+pub fn array_element_counted(raw: &[u8], n: i64) -> Option<Option<Vec<u8>>> {
+    let (_, _, elements) = decode_array_dims(raw)?;
+    let at = n.checked_sub(1).and_then(|at| usize::try_from(at).ok());
+    Some(at.and_then(|at| elements.get(at).copied()).flatten().map(<[u8]>::to_vec))
+}
+
+/// `raw[lo:hi][lo:hi]…`, clamped to the array, as PostgreSQL slices one:
+/// empty when nothing is left or there are more bounds than dimensions, whole
+/// in the dimensions no bounds are given for. A bound left out is `None`. The
+/// slice starts at 1. Under the array's own element OID.
+pub fn array_slice(raw: &[u8], bounds: &[(Option<i64>, Option<i64>)]) -> Option<Vec<u8>> {
     let (oid, dims, elements) = decode_array_dims(raw)?;
-    // A slice of a multidimensional array is not read here (the caller
-    // refuses it).
-    if dims.len() > 1 {
-        return None;
-    }
-    let lo = lo.max(1);
-    let hi = hi.min(elements.len() as i64);
-    if lo > hi {
+    if dims.is_empty() || bounds.len() > dims.len() {
         return parse_array_literal("{}");
     }
-    let part = &elements[(lo - 1) as usize..hi as usize];
-    Some(build_array(if oid == 0 { OID_TEXT } else { oid }, part.iter().copied()))
+    let Some(ranges) = slice_ranges(&dims, &array_lower(raw), bounds) else { return parse_array_literal("{}") };
+    let part: Vec<Option<&[u8]>> = slice_places(&dims, &ranges).into_iter().map(|at| elements[at]).collect();
+    let lengths: Vec<usize> = ranges.iter().map(|r| r.len()).collect();
+    Some(build_array_dims(if oid == 0 { OID_TEXT } else { oid }, &lengths, part.into_iter()))
+}
+
+/// What `bounds` leave of each of the dimensions `dims` that start at
+/// `lower`, counted from 0; `None` when one is left with nothing.
+fn slice_ranges(dims: &[usize], lower: &[i32], bounds: &[(Option<i64>, Option<i64>)]) -> Option<Vec<std::ops::Range<usize>>> {
+    dims.iter()
+        .zip(lower)
+        .enumerate()
+        .map(|(n, (len, first))| {
+            let (first, len) = (i64::from(*first), *len as i64);
+            let (lo, hi) = bounds.get(n).copied().unwrap_or((None, None));
+            let from = lo.map_or(0, |lo| lo.max(first).saturating_sub(first));
+            let to = hi.map_or(len, |hi| hi.min(first + len - 1).saturating_sub(first) + 1);
+            (from < to).then(|| from as usize..to as usize)
+        })
+        .collect()
+}
+
+/// The places in row-major order of the elements of an array of `dims` that
+/// `ranges`, one for each dimension, take in.
+pub(crate) fn slice_places(dims: &[usize], ranges: &[std::ops::Range<usize>]) -> Vec<usize> {
+    let mut places = vec![0usize];
+    for (len, range) in dims.iter().zip(ranges) {
+        places = places.iter().flat_map(|at| range.clone().map(move |i| at * len + i)).collect();
+    }
+    places
 }
 
 /// The element type an array's element OID names, for ordering its elements
 /// as that type; `None` for text, and for an OID no column type here has.
-fn element_type_of_oid(oid: i32) -> Option<crate::core::db_type::DbType> {
+pub(crate) fn element_type_of_oid(oid: i32) -> Option<crate::core::db_type::DbType> {
     use crate::core::db_type::DbType;
     Some(match oid {
         16 => DbType::BOOL,
@@ -1879,6 +2190,11 @@ fn element_type_of_oid(oid: i32) -> Option<crate::core::db_type::DbType> {
         774 => DbType::MACADDR8,
         1560 => DbType::BIT,
         1562 => DbType::VARBIT,
+        114 => DbType::JSONTEXT,
+        3802 => DbType::JSONB,
+        // (Its element's text is `records::held`, which `format_array` shows
+        // as a record's.)
+        2249 => DbType::RECORD,
         _ => return None,
     })
 }
@@ -1914,15 +2230,25 @@ pub fn hold_array_elements_to(
     }
     let target = element.pg_oid() as i32;
     let mut held: Vec<Option<Vec<u8>>> = Vec::with_capacity(elements.len());
+    // A `timestamptz[]` held as another type: its elements on the session's
+    // clock, which that type then reads.
+    let shown = oid == 1184 && *element != DbType::DATETIME && !crate::core::session_zone::current().is_utc();
     for e in &elements {
         let Some(bytes) = e else {
             held.push(None);
             continue;
         };
         let text = std::str::from_utf8(bytes).map_err(|_| refusal_message(element, &String::from_utf8_lossy(bytes)))?;
+        let on_the_clock = shown.then(|| session_element(text));
+        let text = on_the_clock.as_deref().unwrap_or(text);
         let encoded = encode_element(element, text).ok_or_else(|| refusal_message(element, text))?;
+        // (Kept in UTC, so that one instant is one text whatever the session.)
         let mut canonical =
-            crate::pgwire::format_column_text_scaled(element.clone(), &encoded, None).unwrap_or_else(|| text.to_string());
+            crate::core::session_zone::in_utc(|| crate::pgwire::format_column_text_scaled(element.clone(), &encoded, None))
+                .unwrap_or_else(|| text.to_string());
+        if *element == DbType::RECORD {
+            canonical = text.to_string();
+        }
         // A `numeric` keeps the places it was written with, as PostgreSQL's
         // does (`1.50` stays `1.50`, `01.0` is `1.0`); the formatter drops
         // trailing zeros.
@@ -1944,7 +2270,7 @@ pub fn hold_array_elements_to(
         }
         held.push(Some(canonical.into_bytes()));
     }
-    let rebuilt = build_array_dims(target, &dims, held.iter().map(|e| e.as_deref()));
+    let rebuilt = with_array_lower(build_array_dims(target, &dims, held.iter().map(|e| e.as_deref())), &array_lower(raw));
     Ok((rebuilt != raw || oid != target).then_some(rebuilt))
 }
 
@@ -1959,6 +2285,14 @@ pub fn encode_element(element: &crate::core::db_type::DbType, text: &str) -> Opt
     // held to a length).
     if *element == DbType::STRING {
         return Some(text.as_bytes().to_vec());
+    }
+    // A document's text is no literal: nothing of it is a type's name or a
+    // quote. `json` keeps it as it is.
+    if matches!(element, DbType::JSONB | DbType::JSON) {
+        return crate::core::jsonb::encode_text(text).ok();
+    }
+    if *element == DbType::JSONTEXT {
+        return check_json_text(text).is_ok().then(|| text.as_bytes().to_vec());
     }
     let t = text.trim_matches(|c: char| c.is_ascii_whitespace());
     fn integer(t: &str) -> Option<i128> {
@@ -2002,21 +2336,28 @@ pub fn encode_element(element: &crate::core::db_type::DbType, text: &str) -> Opt
             }
         }
         DbType::BOOL => {
-            // `boolin`: a unique prefix of true/yes/false/no, `on`/`off`
-            // (two letters at least), `1` or `0`, in any case.
-            let l = t.to_ascii_lowercase();
-            let is = |word: &str, at_least: usize| l.len() >= at_least && word.starts_with(l.as_str());
-            let value = if is("true", 1) || is("yes", 1) || is("on", 2) || l == "1" {
-                true
-            } else if is("false", 1) || is("no", 1) || is("off", 2) || l == "0" {
-                false
-            } else {
-                return None;
-            };
-            vec![u8::from(value)]
+            vec![u8::from(parse_bool(t)?)]
         }
         _ => return encode_literal(element, text),
     })
+}
+
+/// `text` as a boolean, as PostgreSQL's `boolin` reads one: any beginning of
+/// `true`, `yes`, `false` or `no`, `on` and `off` by two letters at least,
+/// `1` and `0`, in any case, blanks around it. The one reader of a boolean's
+/// text: each place had its own, and `'of'` was a boolean in some of them.
+pub fn parse_bool(text: &str) -> Option<bool> {
+    let text = text.trim_matches(|c: char| c.is_ascii_whitespace() || c == '\x0b').as_bytes();
+    let is = |word: &str, at_least: usize| {
+        text.len() >= at_least && word.as_bytes().get(..text.len()).is_some_and(|w| w.eq_ignore_ascii_case(text))
+    };
+    if is("true", 1) || is("yes", 1) || is("on", 2) || text == b"1" {
+        Some(true)
+    } else if is("false", 1) || is("no", 1) || is("off", 2) || text == b"0" {
+        Some(false)
+    } else {
+        None
+    }
 }
 
 /// PostgreSQL's array order (`array_cmp`): element by element, each pair as
@@ -2028,6 +2369,12 @@ pub fn encode_element(element: &crate::core::db_type::DbType, text: &str) -> Opt
 /// Arrays were ordered by their stored bytes, which put the element count
 /// first: `'{z}'` sorted before `'{a,b}'`, and `{10}` after `{9}` as text.
 pub fn array_order(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
+    array_order_as(a, b, None)
+}
+
+/// [`array_order`], both arrays' elements read as `element` when one is
+/// given: arrays of several element types have one order only by one type.
+pub fn array_order_as(a: &[u8], b: &[u8], element: Option<&crate::core::db_type::DbType>) -> std::cmp::Ordering {
     use std::cmp::Ordering;
     let (Some((oid_a, ea)), Some((oid_b, eb))) = (decode_array(a), decode_array(b)) else {
         return match (decode_array(a).is_some(), decode_array(b).is_some()) {
@@ -2036,7 +2383,7 @@ pub fn array_order(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
             _ => a.cmp(b),
         };
     };
-    let typed = element_type_of_oid(oid_a).or_else(|| element_type_of_oid(oid_b));
+    let typed = element.cloned().or_else(|| element_type_of_oid(oid_a)).or_else(|| element_type_of_oid(oid_b));
     for (x, y) in ea.iter().zip(eb.iter()) {
         let order = match (x, y) {
             (None, None) => Ordering::Equal,
@@ -2053,7 +2400,7 @@ pub fn array_order(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
     ea.len().cmp(&eb.len()).then_with(|| {
         let da = decode_array_dims(a).map(|(_, d, _)| d).unwrap_or_default();
         let db = decode_array_dims(b).map(|(_, d, _)| d).unwrap_or_default();
-        da.len().cmp(&db.len()).then_with(|| da.cmp(&db))
+        da.len().cmp(&db.len()).then_with(|| da.cmp(&db)).then_with(|| array_lower(a).cmp(&array_lower(b)))
     })
 }
 
@@ -2071,6 +2418,8 @@ pub fn compare_array_elements(oid: i32, x: &[u8], y: &[u8]) -> std::cmp::Orderin
 }
 
 fn element_order(typed: Option<&crate::core::db_type::DbType>, x: &[u8], y: &[u8]) -> std::cmp::Ordering {
+    // Both are read from their text.
+    crate::core::cancel::must_turn(128 + x.len() + y.len());
     if let Some(t) = typed
         && let (Ok(xs), Ok(ys)) = (std::str::from_utf8(x), std::str::from_utf8(y))
         && let (Some(xe), Some(ye)) = (encode_element(t, xs), encode_element(t, ys))
@@ -2080,29 +2429,64 @@ fn element_order(typed: Option<&crate::core::db_type::DbType>, x: &[u8], y: &[u8
     x.cmp(y)
 }
 
-/// `a || b` over two stored arrays, PostgreSQL's `array_cat` for one
-/// dimension: the elements of `a`, then those of `b`. An empty side gives
+/// Refuses `raw` when an element cannot be added to it, as PostgreSQL's
+/// `array_append` does: an array of more than one dimension holds arrays.
+pub fn takes_an_element(raw: &[u8]) -> Result<(), String> {
+    match decode_array_dims(raw) {
+        Some((_, dims, _)) if dims.len() > 1 => Err("argument must be empty or one-dimensional array".to_string()),
+        _ => Ok(()),
+    }
+}
+
+/// `a || b` over two stored arrays, PostgreSQL's `array_cat`: the
+/// elements of `a`, then those of `b`. An empty side gives
 /// the other. Elements of one type are spliced as they are stored; integer
 /// and floating types of different widths meet at the wider one (`int8[] ||
 /// numeric[]` is `numeric[]`), and a `text[]` side, which is also what an
 /// untyped `ARRAY['1']` builds, takes the other side's type when its
 /// elements read as it.
 pub fn array_cat(a: &[u8], b: &[u8]) -> Result<Vec<u8>, String> {
+    use crate::core::db_type::DbType;
     let unreadable = || "could not read an array operand of ||".to_string();
     let (oid_a, dims_a, elements_a) = decode_array_dims(a).ok_or_else(unreadable)?;
     let (oid_b, dims_b, elements_b) = decode_array_dims(b).ok_or_else(unreadable)?;
+    // A text side beside dates or times is read as that type first. Its text
+    // was kept as written, and a bare timestamp was then taken for UTC in a
+    // session of another zone.
+    let read_as = |side: &[u8], side_oid: i32, oid: i32| match element_type_of_oid(oid) {
+        Some(
+            t @ (DbType::DATE | DbType::TIME | DbType::TIMETZ | DbType::TIMESTAMP | DbType::DATETIME | DbType::INTERVAL),
+        ) if side_oid == OID_TEXT => hold_array_elements(side, &t),
+        _ => Ok(None),
+    };
+    if let Some(read) = read_as(a, oid_a, oid_b)? {
+        return array_cat(&read, b);
+    }
+    if let Some(read) = read_as(b, oid_b, oid_a)? {
+        return array_cat(a, &read);
+    }
     if elements_a.is_empty() {
         return Ok(b.to_vec());
     }
     if elements_b.is_empty() {
         return Ok(a.to_vec());
     }
-    if dims_a.len() > 1 || dims_b.len() > 1 {
-        return Err("|| over multidimensional arrays is not supported yet".to_string());
-    }
+    // Arrays of one shape past the first dimension are one longer array; an
+    // array of an element's shape is one more element, on its side. It starts
+    // where the first of the two does, or the one of more dimensions.
+    let (lower_a, lower_b) = (array_lower(a), array_lower(b));
+    let (dims, lower): (Vec<usize>, &[i32]) = if dims_a[1..] == dims_b[1..] && lower_a[1..] == lower_b[1..] {
+        (std::iter::once(dims_a[0] + dims_b[0]).chain(dims_a[1..].iter().copied()).collect(), &lower_a[..])
+    } else if dims_a[1..] == dims_b[..] && lower_a[1..] == lower_b[..] {
+        (std::iter::once(dims_a[0] + 1).chain(dims_b.iter().copied()).collect(), &lower_a[..])
+    } else if dims_b[1..] == dims_a[..] && lower_b[1..] == lower_a[..] {
+        (std::iter::once(dims_b[0] + 1).chain(dims_a.iter().copied()).collect(), &lower_b[..])
+    } else {
+        return Err("cannot concatenate incompatible arrays".to_string());
+    };
     let all_null = |e: &[Option<&[u8]>]| e.iter().all(Option::is_none);
     let splice = |oid: i32| {
-        build_array_dims(oid, &[elements_a.len() + elements_b.len()], elements_a.iter().chain(elements_b.iter()).copied())
+        with_array_lower(build_array_dims(oid, &dims, elements_a.iter().chain(elements_b.iter()).copied()), lower)
     };
     if oid_a == oid_b || all_null(&elements_b) {
         return Ok(splice(oid_a));
@@ -2119,14 +2503,38 @@ pub fn array_cat(a: &[u8], b: &[u8]) -> Result<Vec<u8>, String> {
         _ if oid_b == 25 => oid_a,
         _ => return Err(format!("operator does not exist: array of type {oid_a} || array of type {oid_b}")),
     };
-    let (text_a, text_b) = (format_array(a).ok_or_else(unreadable)?, format_array(b).ok_or_else(unreadable)?);
-    let literal = format!("{{{},{}}}", &text_a[1..text_a.len() - 1], &text_b[1..text_b.len() - 1]);
-    parse_array_literal_as(&literal, target).ok_or_else(|| format!("malformed array literal: \"{literal}\""))
+    // (Without the bounds an array that does not start at 1 is shown with.)
+    let shown = |raw: &[u8]| {
+        let text = format_array(raw).ok_or_else(unreadable)?;
+        let from = if text.starts_with('[') { text.find('{').unwrap_or(0) } else { 0 };
+        Ok::<String, String>(text[from..].to_string())
+    };
+    let (text_a, text_b) = (shown(a)?, shown(b)?);
+    // The side that is one element of the other keeps its braces.
+    let inside = |text: &str, sides: usize| if sides < dims.len() { text.to_string() } else { text[1..text.len() - 1].to_string() };
+    let literal = format!("{{{},{}}}", inside(&text_a, dims_a.len()), inside(&text_b, dims_b.len()));
+    parse_array_literal_as(&literal, target)
+        .map(|joined| with_array_lower(joined, lower))
+        .ok_or_else(|| format!("malformed array literal: \"{literal}\""))
+}
+
+/// A `timestamptz[]`'s element, kept in UTC, as the session shows it.
+pub(crate) fn session_element(text: &str) -> String {
+    match crate::core::session_zone::in_utc(|| parse_timestamp_us(text)) {
+        Some(us) => show_timestamptz_us(us),
+        None => text.to_string(),
+    }
 }
 
 /// Renders the binary array representation back to `{a,b,NULL}`, nested as
 /// it has dimensions (`{{1,2},{3,4}}`).
 pub fn format_array(raw: &[u8]) -> Option<String> {
+    format_array_as(raw, true)
+}
+
+/// [`format_array`], a record among the elements `shown` as PostgreSQL shows
+/// one, or as the text it reads back from (`records::held`).
+pub(crate) fn format_array_as(raw: &[u8], shown: bool) -> Option<String> {
     let (oid, dims, elements) = decode_array_dims(raw)?;
     if dims.is_empty() {
         return Some("{}".to_string());
@@ -2135,12 +2543,22 @@ pub fn format_array(raw: &[u8]) -> Option<String> {
     // inside an array; the element text kept is the spelling it came in as
     // (`array_agg(f)` printed `{true,false}`).
     let boolean = oid == 16;
+    let zoned = oid == 1184 && !crate::core::session_zone::current().is_utc();
     let rendered: Vec<String> = elements
         .iter()
         .map(|e| match e {
             None => "NULL".to_string(),
             Some(bytes) => {
                 let mut value = String::from_utf8_lossy(bytes).into_owned();
+                if oid == 2249
+                    && shown
+                    && let Some(shown) = crate::core::rql::records::read_held(&value).and_then(|raw| crate::core::rql::records::text(&raw).ok())
+                {
+                    value = shown;
+                }
+                if zoned {
+                    value = session_element(&value);
+                }
                 if boolean {
                     match value.to_ascii_lowercase().as_str() {
                         "true" | "t" => value = "t".to_string(),
@@ -2148,10 +2566,11 @@ pub fn format_array(raw: &[u8]) -> Option<String> {
                         _ => {}
                     }
                 }
-                // Quote when the value could otherwise be misread as syntax.
+                // Quote when the value could otherwise be misread as syntax:
+                // any white space `array_out` quotes, not the space alone.
                 let needs_quotes = value.is_empty()
                     || value.eq_ignore_ascii_case("NULL")
-                    || value.contains([',', '{', '}', '"', '\\', ' ']);
+                    || value.contains([',', '{', '}', '"', '\\', ' ', '\t', '\n', '\r', '\x0b', '\x0c']);
                 if needs_quotes {
                     format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
                 } else {
@@ -2161,6 +2580,14 @@ pub fn format_array(raw: &[u8]) -> Option<String> {
         })
         .collect();
     let mut out = String::new();
+    // An array that does not start at 1 says where it does: `[2:3]={5,6}`.
+    let lower = array_lower(raw);
+    if lower.iter().any(|lo| *lo != 1) {
+        for (lo, len) in lower.iter().zip(&dims) {
+            out.push_str(&format!("[{lo}:{}]", i64::from(*lo) + *len as i64 - 1));
+        }
+        out.push('=');
+    }
     write_nested(&dims, &rendered, &mut out);
     Some(out)
 }
@@ -2614,11 +3041,7 @@ pub fn coerce_literal(
             // refused as the literal's syntax.
             DbType::BYTEA => byteain(text).ok(),
             _ if has_text_literal(to) => encode_literal(to, text),
-            DbType::BOOL => match text.trim().to_ascii_lowercase().as_str() {
-                "true" | "t" | "yes" | "y" | "on" | "1" => Some(vec![1]),
-                "false" | "f" | "no" | "n" | "off" | "0" => Some(vec![0]),
-                _ => None,
-            },
+            DbType::BOOL => parse_bool(text).map(|b| vec![u8::from(b)]),
             DbType::CHAR => legacy_char_literal(text).map(|b| b.to_vec()),
             // Not `parse::<i128>().ok()?`: that `?` returned from the whole
             // function for any text that is not an integer, so the float
@@ -2628,6 +3051,11 @@ pub fn coerce_literal(
                 .trim()
                 .parse::<i128>()
                 .ok()
+                // PostgreSQL 16's other spellings: `'0x10'`, `'1_000'`.
+                .or_else(|| {
+                    let integer = !matches!(to, DbType::F32 | DbType::F64 | DbType::DATETIME | DbType::BOOL);
+                    integer.then(|| crate::core::rql::expr::pg_integer_text(text)).flatten()
+                })
                 .and_then(|v| encode_integer(v, to))
                 .or_else(|| match to {
                     DbType::F32 => parse_float4(text).map(|v| v.to_le_bytes().to_vec()),
@@ -3239,6 +3667,150 @@ pub fn canonical_float_cell(db_type: &crate::core::db_type::DbType, bytes: &[u8]
     }
 }
 
+/// Whether two values of `db_type` that `=` calls equal may be stored as
+/// different bytes, so that a key of them is [`equality_key`] and not the
+/// bytes.
+pub fn needs_equality_key(db_type: &crate::core::db_type::DbType) -> bool {
+    use crate::core::db_type::DbType;
+    matches!(db_type, DbType::JSONB | DbType::DECIMAL | DbType::F32 | DbType::F64 | DbType::CHAR)
+        || crate::core::pg_types::has_group_key(db_type)
+}
+
+/// What a stored value of one column is keyed by where equal values have to
+/// meet: the same bytes for two of them exactly when `=` calls them equal.
+/// The stored bytes themselves, borrowed, for every type
+/// [`needs_equality_key`] does not name.
+///
+/// For values of one type and one scale: a sixteen-byte NUMERIC does not say
+/// its scale, so it is its own key.
+pub fn equality_key<'a>(db_type: &crate::core::db_type::DbType, bytes: &'a [u8]) -> std::borrow::Cow<'a, [u8]> {
+    use crate::core::db_type::DbType;
+    use std::borrow::Cow;
+    let key = match db_type {
+        DbType::JSONB if !bytes.is_empty() => {
+            let mut key = Vec::with_capacity(bytes.len() + 8);
+            crate::core::jsonb::push_group_key(bytes, &mut key);
+            Some(key)
+        }
+        DbType::DECIMAL => canonical_numeric_cell(bytes),
+        DbType::F32 | DbType::F64 => canonical_float_cell(db_type, bytes),
+        DbType::CHAR => Some(legacy_char_canonical(bytes).to_vec()),
+        t if crate::core::pg_types::has_group_key(t) => return crate::core::pg_types::group_key(t, bytes),
+        _ => None,
+    };
+    key.map_or(Cow::Borrowed(bytes), Cow::Owned)
+}
+
+/// [`equality_key`] of a value an expression gave. A sixteen-byte NUMERIC is
+/// at the engine's scale there, and one expression may give it for one row
+/// and a cell carrying its own scale for the next.
+pub fn computed_equality_key<'a>(
+    db_type: &crate::core::db_type::DbType,
+    bytes: &'a [u8],
+) -> std::borrow::Cow<'a, [u8]> {
+    if *db_type == crate::core::db_type::DbType::DECIMAL
+        && let Ok(cell) = <[u8; 16]>::try_from(bytes)
+    {
+        // As `canonical_numeric_cell` has it.
+        let mut m = i128::from_le_bytes(cell);
+        let mut s = if m == 0 { 0 } else { DECIMAL_SCALE };
+        while s > 0 && m % 10 == 0 {
+            m /= 10;
+            s -= 1;
+        }
+        return std::borrow::Cow::Owned(decimal_cell_with_scale(m, s));
+    }
+    equality_key(db_type, bytes)
+}
+
+#[cfg(test)]
+mod equality_key_tests {
+    use super::{computed_equality_key, decimal_cell_with_scale, equality_key, needs_equality_key, parse_array_literal_as, DECIMAL_SCALE};
+    use crate::core::db_type::DbType;
+    use crate::core::pg_types::{encode_interval, parse_interval, parse_range};
+
+    /// Values in classes of `=`: one key within a class, another in each.
+    fn check(ty: DbType, classes: Vec<Vec<Vec<u8>>>) {
+        assert!(needs_equality_key(&ty), "{ty:?}");
+        let keys: Vec<Vec<Vec<u8>>> =
+            classes.iter().map(|c| c.iter().map(|v| equality_key(&ty, v).into_owned()).collect()).collect();
+        for (i, a) in keys.iter().enumerate() {
+            for (j, b) in keys.iter().enumerate() {
+                for x in a {
+                    for y in b {
+                        assert_eq!(x == y, i == j, "{ty:?}: classes {i} and {j}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn equal_values_have_one_key_and_others_have_others() {
+        check(
+            DbType::F64,
+            [vec![0.0f64, -0.0], vec![f64::NAN, -f64::NAN], vec![1.0], vec![-1.0], vec![f64::INFINITY]]
+                .into_iter()
+                .map(|c| c.into_iter().map(|v| v.to_le_bytes().to_vec()).collect())
+                .collect(),
+        );
+        check(
+            DbType::DECIMAL,
+            vec![
+                vec![decimal_cell_with_scale(10, 1), decimal_cell_with_scale(100, 2), decimal_cell_with_scale(1, 0)],
+                vec![decimal_cell_with_scale(0, 0), decimal_cell_with_scale(0, 3)],
+                vec![decimal_cell_with_scale(10, 0)],
+                vec![decimal_cell_with_scale(-1, 0)],
+            ],
+        );
+        let interval = |t: &str| encode_interval(parse_interval(t).expect(t));
+        check(
+            DbType::INTERVAL,
+            vec![vec![interval("1 mon"), interval("30 days"), interval("720 hours")], vec![interval("1 day"), interval("24:00:00")]],
+        );
+        let array = |t: &str| parse_array_literal_as(t, 1700).expect(t);
+        check(
+            DbType::ARRAY,
+            vec![
+                vec![array("{1.0,2}"), array("{1,2.00}")],
+                vec![array("{2,1}")],
+                vec![array("{{1,2}}")],
+                vec![array("{1,NULL}")],
+                vec![array("{}")],
+            ],
+        );
+        let range = |t: &str| parse_range(&DbType::NUMRANGE, t).expect(t);
+        check(
+            DbType::NUMRANGE,
+            vec![vec![range("[1.0,2)"), range("[1,2.00)")], vec![range("[1,2]")], vec![range("empty")], vec![range("[1,)")]],
+        );
+    }
+
+    /// A number from an expression, at the engine's scale or its own.
+    #[test]
+    fn a_computed_number_is_keyed_by_its_value() {
+        let engine = (15 * 10i128.pow(DECIMAL_SCALE - 1)).to_le_bytes();
+        let own = decimal_cell_with_scale(150, 2);
+        assert_eq!(computed_equality_key(&DbType::DECIMAL, &engine), computed_equality_key(&DbType::DECIMAL, &own));
+        assert_ne!(
+            computed_equality_key(&DbType::DECIMAL, &engine),
+            computed_equality_key(&DbType::DECIMAL, &decimal_cell_with_scale(151, 2))
+        );
+        assert_eq!(
+            computed_equality_key(&DbType::DECIMAL, &[0; 16]),
+            computed_equality_key(&DbType::DECIMAL, &decimal_cell_with_scale(0, 3))
+        );
+    }
+
+    #[test]
+    fn other_types_are_their_own_key() {
+        for ty in [DbType::I32, DbType::I64, DbType::STRING, DbType::UUID, DbType::DATETIME, DbType::DATE, DbType::BOOL] {
+            assert!(!needs_equality_key(&ty), "{ty:?}");
+            assert!(matches!(equality_key(&ty, &[1, 2, 3]), std::borrow::Cow::Borrowed(&[1, 2, 3])), "{ty:?}");
+        }
+    }
+}
+
 /// Each `NUMERIC` column's scale where it is not the engine default, as
 /// `(write_order, scale)`: what `sarg` needs to encode a literal where the
 /// column stores it. A column that keeps each value's own scale is listed
@@ -3504,6 +4076,18 @@ pub fn split_decimal_cell(bytes: &[u8]) -> Option<(i128, Option<u32>)> {
     }
 }
 
+/// The units at [`DECIMAL_SCALE`] of a `DECIMAL` cell that says its own
+/// scale, when that scale holds the value exactly.
+pub fn decimal_at_engine_scale(bytes: &[u8]) -> Option<i128> {
+    let (value, scale) = split_decimal_cell(bytes)?;
+    let scale = scale?;
+    if scale <= DECIMAL_SCALE {
+        return value.checked_mul(10i128.pow(DECIMAL_SCALE - scale));
+    }
+    let past = 10i128.pow(scale - DECIMAL_SCALE);
+    (value % past == 0).then(|| value / past)
+}
+
 /// PostgreSQL's binary `numeric` for `unscaled / 10^scale`, with the display
 /// scale *kept* at `scale`. [`encode_pg_numeric_scaled`] trims trailing zeros
 /// from it; a value whose scale is part of the answer — `0.50000000000000000000`
@@ -3572,6 +4156,7 @@ pub fn pg_input_type_name(db_type: &crate::core::db_type::DbType) -> &'static st
         DbType::HALFVEC => "halfvec",
         DbType::SPARSEVEC => "sparsevec",
         DbType::TSVECTOR => "tsvector",
+        DbType::RECORD => "record",
         DbType::POLYGON => "polygon",
         DbType::CIRCLE => "circle",
         DbType::INT4RANGE => "int4range",
@@ -3659,14 +4244,23 @@ pub fn refusal_message(db_type: &crate::core::db_type::DbType, literal: &str) ->
             Err(e) if e.starts_with(crate::core::jsonb::NUMERIC_OVERFLOW) => {
                 crate::core::jsonb::NUMERIC_OVERFLOW.to_string()
             }
-            Err(e) => format!("invalid input syntax for type json: {}", e),
+            Err(e) => crate::core::json_text::refusal(text, &e),
             Ok(_) => syntax(),
         },
         DbType::ARRAY => format!("malformed array literal: {}", double_quoted(text)),
         DbType::DATETIME | DbType::TIMESTAMP | DbType::DATE | DbType::TIME | DbType::TIMETZ => {
             // Shaped like a date/time but not one (`2026-13-45`): a field is
             // out of range. Anything else is not a date/time at all.
-            let shaped = text.bytes().any(|b| b.is_ascii_digit())
+            // A number too short for a date, or with a sign, is none either.
+            let t = text.trim();
+            let number = t.strip_prefix('-').unwrap_or(t).bytes().all(|b| b.is_ascii_digit());
+            let short = if matches!(db_type, DbType::TIME | DbType::TIMETZ) {
+                !t.contains(':') && !(number && matches!(t.len(), 4 | 6))
+            } else {
+                number && t != "0" && (t.len() < 6 || t.starts_with('-'))
+            };
+            let shaped = !short
+                && text.bytes().any(|b| b.is_ascii_digit())
                 && text
                     .bytes()
                     .all(|b| b.is_ascii_digit() || b" -:./T+Z".contains(&b));
@@ -3676,6 +4270,12 @@ pub fn refusal_message(db_type: &crate::core::db_type::DbType, literal: &str) ->
                 syntax()
             }
         }
+        // `'1-13'`, `'1:60'`: an interval with a field past its range.
+        DbType::INTERVAL
+            if crate::core::pg_types::parse_interval_in(text, 0) == Err(crate::core::pg_types::IntervalFault::OutOfRange) =>
+        {
+            format!("interval field value out of range: {}", double_quoted(text))
+        }
         // `[5,1)`: PostgreSQL's 22000, where the reader once stored `empty`.
         DbType::INT4RANGE | DbType::INT8RANGE | DbType::NUMRANGE | DbType::TSRANGE | DbType::TSTZRANGE | DbType::DATERANGE
             if crate::core::range_ops::literal_bounds_cross(db_type, text) =>
@@ -3684,23 +4284,6 @@ pub fn refusal_message(db_type: &crate::core::db_type::DbType, literal: &str) ->
         }
         _ => syntax(),
     }
-}
-
-/// [`encode_literal`] for a value as the statement writes it, quotes and all.
-///
-/// An unquoted integer written for a timestamp is a count of microseconds,
-/// whatever its digits spell; `'20240131'` is a day. Decided by the text
-/// alone, so that a peer replaying the statement reads it alike.
-pub fn encode_written_literal(db_type: &crate::core::db_type::DbType, written: &str) -> Option<Vec<u8>> {
-    use crate::core::db_type::DbType;
-    let bare = written.trim();
-    if matches!(db_type, DbType::DATETIME | DbType::TIMESTAMP)
-        && bare.len() == 8
-        && bare.bytes().all(|b| b.is_ascii_digit())
-    {
-        return bare.parse::<i64>().ok().map(|us| us.to_le_bytes().to_vec());
-    }
-    encode_literal(db_type, written)
 }
 
 pub fn encode_literal(db_type: &crate::core::db_type::DbType, literal: &str) -> Option<Vec<u8>> {
@@ -3775,6 +4358,7 @@ pub fn encode_literal(db_type: &crate::core::db_type::DbType, literal: &str) -> 
             .or_else(|_| crate::core::text_search::canonical_tsvector(literal.trim()))
             .ok()
             .map(String::into_bytes),
+        DbType::RECORD => crate::core::rql::records::read_held(text),
         DbType::POLYGON => crate::core::pg_types::parse_polygon(text),
         DbType::CIRCLE => crate::core::pg_types::parse_circle(text),
         DbType::INT4RANGE
@@ -3814,6 +4398,7 @@ pub fn has_text_literal(db_type: &crate::core::db_type::DbType) -> bool {
             | DbType::HALFVEC
             | DbType::SPARSEVEC
             | DbType::TSVECTOR
+            | DbType::RECORD
             | DbType::POLYGON
             | DbType::CIRCLE
             | DbType::INT4RANGE
@@ -3830,12 +4415,55 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_array_text_is_read_by_its_bytes() {
+        let read = |text: &str| {
+            super::parse_nested_array(text).map(|a| (a.dims, a.elements.into_iter().map(|e| e.unwrap_or("-".into())).collect::<Vec<_>>().join("|")))
+        };
+        assert_eq!(read("{ \u{e9}t\u{e9} ,\"a, \u{65e5}\\\"\",\\\u{65e5}x,NULL,\"NULL\"} "), Some((vec![5], "\u{e9}t\u{e9}|a, \u{65e5}\"|\u{65e5}x|-|NULL".to_string())));
+        assert_eq!(read("{{\u{e9},b}\t,\u{b}{c,d}}"), Some((vec![2, 2], "\u{e9}|b|c|d".to_string())));
+        assert_eq!(read("{a}b"), None);
+        assert_eq!(read("{a,\"b}"), None);
+    }
+
+    #[test]
     fn uuid_round_trips_with_and_without_hyphens() {
         let s = "3f2504e0-4f89-11d3-9a0c-0305e82c3301";
         let raw = parse_uuid(s).unwrap();
         assert_eq!(format_uuid(&raw), s);
         assert_eq!(parse_uuid(&s.replace('-', "")).unwrap(), raw);
         assert_eq!(parse_uuid(&s.to_uppercase()).unwrap(), raw);
+    }
+
+    /// A bare timestamp of a text array joined to a `timestamptz[]` is the
+    /// session's wall clock, not UTC's.
+    #[test]
+    fn a_text_array_joined_to_timestamps_is_read_as_them() {
+        use crate::core::{session_zone, statement_clock};
+        let stored = parse_array_literal_as("{\"2026-07-01 10:00:00+00\"}", 1184).unwrap();
+        let written = parse_array_literal("{2026-07-01 12:00,NULL}").unwrap();
+        let shown = |zone: &str| {
+            let zone = session_zone::parse(zone).unwrap().0;
+            let clock = statement_clock::StatementClock { zone, ..statement_clock::StatementClock::starting(None) };
+            statement_clock::on_thread(Some(clock), || {
+                let both = [array_cat(&stored, &written).unwrap(), array_cat(&written, &stored).unwrap()];
+                both.map(|joined| format_array(&joined).unwrap())
+            })
+        };
+        assert_eq!(
+            shown("UTC"),
+            [
+                "{\"2026-07-01 10:00:00+00\",\"2026-07-01 12:00:00+00\",NULL}",
+                "{\"2026-07-01 12:00:00+00\",NULL,\"2026-07-01 10:00:00+00\"}"
+            ]
+        );
+        assert_eq!(
+            shown("Europe/Sofia"),
+            [
+                "{\"2026-07-01 13:00:00+03\",\"2026-07-01 12:00:00+03\",NULL}",
+                "{\"2026-07-01 12:00:00+03\",NULL,\"2026-07-01 13:00:00+03\"}"
+            ]
+        );
+        assert!(array_cat(&stored, &parse_array_literal("{x}").unwrap()).is_err());
     }
 
     #[test]
@@ -3876,6 +4504,23 @@ mod tests {
             let raw = parse_inet(s).unwrap();
             assert_eq!(format_inet(&raw).unwrap(), s, "{}", s);
         }
+    }
+
+    #[test]
+    fn inet_moves_and_measures() {
+        let at = |t: &str| parse_inet(t).unwrap();
+        for (from, by, to) in [
+            ("10.0.0.5/24", -1, Some("10.0.0.4/24")), ("10.0.0.5", 300, Some("10.0.1.49")), ("0.0.0.0", -1, None),
+            ("255.255.255.255", 1, None), ("::1", 1, Some("::2")), ("::", -1, None),
+        ] {
+            assert_eq!(inet_moved(&at(from), by), to.map(at), "{from} + {by}");
+        }
+        assert_eq!(inet_distance(&at("10.0.0.5/24"), &at("10.0.0.9")), Ok(-4));
+        assert_eq!(inet_distance(&at("::ffff"), &at("::1")), Ok(65534));
+        assert_eq!(inet_distance(&at("::1"), &at("::ffff")), Ok(-65534));
+        assert!(inet_distance(&at("ffff::"), &at("::1")).is_err());
+        assert!(inet_distance(&at("::1"), &at("ffff::")).is_err());
+        assert!(inet_distance(&at("::1"), &at("10.0.0.1")).is_err());
     }
 
     #[test]
@@ -3928,6 +4573,86 @@ mod tests {
         );
         assert_eq!(parse_timestamp_us("2026-08-20 14:00:00+0200").unwrap(), utc);
         assert_eq!(parse_timestamp_us("2026-08-20 10:00:00-02").unwrap(), utc);
+    }
+
+    /// A zone after a date alone: midnight there, as PostgreSQL reads it.
+    #[test]
+    fn a_date_with_a_zone_is_midnight_in_it() {
+        for (text, instant) in [
+            ("2026-01-01+00", "2026-01-01 00:00:00"),
+            ("2026-01-01+02", "2025-12-31 22:00:00"),
+            ("2026-01-01 +05:30", "2025-12-31 18:30:00"),
+            ("2026-01-01+0530", "2025-12-31 18:30:00"),
+            ("2026-01-01 -05", "2026-01-01 05:00:00"),
+            ("2026-1-1+15:59", "2025-12-31 08:01:00"),
+        ] {
+            assert_eq!(parse_timestamp_us(text), parse_timestamp_us(instant), "{text}");
+            assert!(parse_timestamp_us(text).is_some(), "{text}");
+        }
+        assert_eq!(parse_timestamp_local_us("2026-01-01+02"), parse_timestamp_us("2026-01-01"));
+        for text in ["2026-01-01-05:30", "2026-01-01-0530", "2026-01-01+16", "2026-01-01 10:00+16", "2026-01-01+15:60", "2026-01-01+"] {
+            assert_eq!(parse_timestamp_us(text), None, "{text}");
+        }
+        for text in ["2026-01-01+02", "2026-01-01+05:30", "2026-01-01Z"] {
+            assert_eq!(crate::core::pg_types::parse_date(text), crate::core::pg_types::parse_date("2026-01-01"), "{text}");
+        }
+        for text in ["2026-01-01+", "2026-01-01+zz", "2026-01-01ZZ"] {
+            assert_eq!(crate::core::pg_types::parse_date(text), None, "{text}");
+        }
+    }
+
+    /// Each as PostgreSQL 18 reads it under `DateStyle = ISO, MDY`.
+    #[test]
+    fn a_date_is_read_in_its_written_spellings() {
+        use crate::core::pg_types::parse_date;
+        let second = parse_date("2024-01-02");
+        assert!(second.is_some());
+        for text in [
+            "Jan 2 2024", "2 January 2024", "January 2, 2024", "2024 Jan 2", "2024-Jan-02", "2-Jan-2024", "Jan-02-2024", "20240102",
+            "1/2/2024", "01-02-2024", "2024/1/2", "2024-002", "Jan 2 2024 10:00", "20240102 10:00",
+        ] {
+            assert_eq!(parse_date(text), second, "{text}");
+        }
+        assert_eq!(parse_date("2024-366"), parse_date("2024-12-31"));
+        assert_eq!(parse_date("2023-365"), parse_date("2023-12-31"));
+        // The 366th day of a year of 365 is the next year's first.
+        for text in ["2023-366", "2023/366", "2023.366", "2023-366 10:00"] {
+            assert_eq!(parse_date(text), parse_date("2024-01-01"), "{text}");
+        }
+        for text in ["2024.002", "2024/002", "2024.002 10:00", "2024/002T10:00", "2024.01.02", "01.02.2024", "2024.1.2"] {
+            assert_eq!(parse_date(text), second, "{text}");
+        }
+        for text in ["2024-367", "2023-367", "2024.000", "2024.2", "2024.12", "2024/12", "002.2024", "2024.1-2", "20240102.5", "2024.002.1"] {
+            assert_eq!(parse_date(text), None, "{text}");
+        }
+        for (text, same) in [
+            ("2024.183 10:00", "2024-07-01 10:00"), ("2024/183 1000", "2024-07-01 10:00"), ("2024.183T10:00", "2024-07-01 10:00"),
+            ("2023-366 10:00", "2024-01-01 10:00"),
+        ] {
+            assert!(parse_timestamp_us(same).is_some());
+            assert_eq!(parse_timestamp_us(text), parse_timestamp_us(same), "{text}");
+        }
+        assert_eq!(parse_date("Sept 2 2024"), parse_date("2024-09-02"));
+        assert_eq!(parse_date("240102"), second);
+        assert_eq!(parse_date("20240102 101500"), second);
+        for text in [
+            "13/2/2024", "Feb 30 2024", "20240230", "2024-000", "Janu 2 2024", "2024-1", "nope", "1 2 2024", "2/1/2024 25:00", "",
+        ] {
+            assert_eq!(parse_date(text), None, "{text}");
+        }
+    }
+
+    /// `||` over arrays of arrays, as PostgreSQL's `array_cat`.
+    #[test]
+    fn arrays_of_arrays_are_joined() {
+        let read = |text: &str| super::parse_array_literal_as(text, 23).expect("an array");
+        let joined = |a: &str, b: &str| super::array_cat(&read(a), &read(b)).map(|raw| super::format_array(&raw).expect("text"));
+        assert_eq!(joined("{{1,2}}", "{{3,4}}").unwrap(), "{{1,2},{3,4}}");
+        assert_eq!(joined("{{1,2}}", "{3,4}").unwrap(), "{{1,2},{3,4}}");
+        assert_eq!(joined("{1,2}", "{{3,4}}").unwrap(), "{{1,2},{3,4}}");
+        assert_eq!(joined("{}", "{{3}}").unwrap(), "{{3}}");
+        assert!(joined("{{1,2}}", "{{3}}").is_err());
+        assert!(joined("{{1,2}}", "{3}").is_err());
     }
 
     /// Each against PostgreSQL 17: `INSERT INTO t (v text) VALUES (<raw>)`
@@ -4057,35 +4782,146 @@ mod tests {
         assert_eq!(format_timestamp_us(us), "1900-06-15 12:00:00");
     }
 
+    /// PostgreSQL 17's texts. Mutation caught: ` BC` dropped by the reader
+    /// (4713 BC stored as the year 4713), left out by the writer, or written
+    /// before the offset.
     #[test]
-    fn eight_digits_are_a_day_where_the_calendar_has_it() {
-        let day = parse_timestamp_us("2024-01-31");
-        assert_eq!(parse_timestamp_us("20240131"), day);
-        assert_eq!(parse_timestamp_local_us(" 20240131 "), day);
-        // No such day, or not eight digits: a count of microseconds.
-        for count in [20240230i64, 20241301, 2024013, 202401310, 1_767_225_600_000_000, -2024013] {
-            assert_eq!(parse_timestamp_us(&count.to_string()), Some(count), "{count}");
+    fn a_year_before_christ_keeps_its_era() {
+        use crate::core::pg_types::{format_date, parse_date};
+        for text in ["4714-11-24 BC", "4713-01-01 BC", "0044-03-15 BC", "0001-12-31 BC", "0001-01-01", "2024-02-29"] {
+            let days = parse_date(text).unwrap_or_else(|| panic!("{text}"));
+            assert_eq!(format_date(&days.to_be_bytes()).as_deref(), Some(text));
         }
+        assert_eq!(parse_date("0001-01-01").unwrap() - parse_date("0001-12-31 BC").unwrap(), 1, "there is no year 0");
+        assert_eq!(parse_date("0044-03-15 12:00:00 bc"), parse_date("0044-03-15 BC"));
+        assert_eq!(parse_date("2024-02-29 AD"), parse_date("2024-02-29"));
+        assert_eq!(parse_date("0000-01-01 BC"), None);
+        assert_eq!(parse_date("4714-11-23 BC"), None, "PostgreSQL's first day is the 24th");
+        assert_eq!(parse_date("0001-02-29 BC").map(|_| ()), Some(()), "1 BC is a leap year");
+
+        let us = parse_timestamp_us("0044-03-15 12:30:00.5 BC").expect("a timestamp BC");
+        assert_eq!(format_timestamp_us(us), "0044-03-15 12:30:00.5 BC");
+        assert_eq!(format_timestamptz_us(us), "0044-03-15 12:30:00.5+00 BC");
+        for text in ["0044-03-15 12:30:00.5+00 BC", "0044-03-15 12:30:00.5 BC+00", "0044-03-15 14:30:00.5+02 BC"] {
+            assert_eq!(parse_timestamp_us(text), Some(us), "{text}");
+        }
+        assert_eq!(format_timestamptz_us(0), "1970-01-01 00:00:00+00");
     }
 
-    /// Written without quotes the digits are a count of microseconds.
+    /// Digits in quotes are a date, as PostgreSQL 18 reads them; a number
+    /// without quotes is a count, which the encoder of a written value alone
+    /// reads.
     #[test]
-    fn an_unquoted_integer_is_a_count_of_microseconds() {
+    fn digits_are_a_date_in_quotes_and_a_count_without() {
         use crate::core::db_type::DbType;
-        let bytes = |us: i64| Some(us.to_le_bytes().to_vec());
-        let day = parse_timestamp_us("2024-01-31").unwrap();
-        for ty in [DbType::DATETIME, DbType::TIMESTAMP] {
-            assert_eq!(encode_written_literal(&ty, " 20240131 "), bytes(20_240_131));
-            assert_eq!(encode_written_literal(&ty, "'20240131'"), bytes(day));
-            assert_eq!(encode_written_literal(&ty, "'2024-01-31'"), bytes(day));
-            assert_eq!(encode_written_literal(&ty, "1767225600000000"), bytes(1_767_225_600_000_000));
+        for (text, same) in [
+            ("20240101", "2024-01-01"), ("240101", "2024-01-01"), ("690101", "2069-01-01"), ("700101", "1970-01-01"),
+            ("120240101", "12024-01-01"), ("20240101 101500", "2024-01-01 10:15"), ("20240101T101500", "2024-01-01 10:15"),
+            ("20240101 1015", "2024-01-01 10:15"), ("2024-01-01 101500.25", "2024-01-01 10:15:00.25"),
+            ("2024-01-01T1015", "2024-01-01 10:15"), ("Jan 1 2024 1015", "2024-01-01 10:15"), ("20240101 101560", "2024-01-01 10:16"),
+            ("20240101 1060", "2024-01-01 11:00"), ("20240101 2400", "2024-01-02"), ("20240101 1015 PM", "2024-01-01 22:15"),
+            ("20240101T101500+02", "2024-01-01 10:15+02"), ("20240101 101500-0530", "2024-01-01 10:15-05:30"),
+            ("20240101+02", "2024-01-01+02"), ("20240101Z", "2024-01-01"),
+        ] {
+            assert!(parse_timestamp_us(same).is_some(), "{same}");
+            assert_eq!(parse_timestamp_us(text), parse_timestamp_us(same), "{text}");
+            assert_eq!(parse_timestamp_local_us(text), parse_timestamp_local_us(same), "{text}");
         }
-    }
-
-    #[test]
-    fn timestamp_accepts_a_bare_epoch_integer() {
-        assert_eq!(parse_timestamp_us("0").unwrap(), 0);
-        assert_eq!(parse_timestamp_us("-1000").unwrap(), -1000);
+        for text in [
+            "0", "1", "5", "-1000", "2024", "24001", "2024001", "20240230", "20241301", "1700000000000000", "20240101101500",
+            "202401011015", "+20240101", "20240101 10", "20240101-05", "1015 20240101", "100000 20240101", "20240101 246060",
+            "99999999999999999999",
+        ] {
+            assert_eq!(parse_timestamp_us(text), None, "{text}");
+            assert_eq!(parse_timestamp_local_us(text), None, "{text}");
+        }
+        for t in [DbType::DATETIME, DbType::TIMESTAMP] {
+            let count = |us: i64| Some(us.to_le_bytes().to_vec());
+            let day = parse_timestamp_us("2024-01-01").expect("a day");
+            assert_eq!(encode_written_literal(&t, "1700000000000000"), count(1_700_000_000_000_000));
+            assert_eq!(encode_written_literal(&t, " -5 "), count(-5));
+            assert_eq!(encode_written_literal(&t, "20240101"), count(20_240_101));
+            assert_eq!(encode_written_literal(&t, "'20240101'"), count(day));
+            assert_eq!(encode_written_literal(&t, "'1700000000000000'"), None);
+            assert_eq!(encode_literal(&t, "20240101"), count(day));
+            // In quotes a year and its day, without them a number.
+            assert_eq!(encode_written_literal(&t, "'2024.001'"), count(day));
+            assert_eq!(encode_written_literal(&t, "2024.001"), None);
+        }
+        for (literal, number) in [("2024.183", true), (" 2024.183 ", true), ("'2024.183'", false), ("'2024-07-01'", false), ("20240701", false)] {
+            assert_eq!(number_for_a_date(&DbType::DATE, literal), number, "{literal}");
+            assert!(!number_for_a_date(&DbType::STRING, literal));
+        }
+        let clock = |text: &str| crate::core::pg_types::parse_time(text);
+        for (text, same) in [
+            ("1000", "10:00"), ("100000", "10:00"), ("101500.25", "10:15:00.25"), ("T1000", "10:00"), ("1000 PM", "22:00"),
+            ("10:00 PM", "22:00"), ("20240101 10:15", "10:15"),
+        ] {
+            assert!(clock(same).is_some());
+            assert_eq!(clock(text), clock(same), "{text}");
+        }
+        for text in ["10", "T10", "246060", "100", "12345"] {
+            assert_eq!(clock(text), None, "{text}");
+        }
+        let zoned = crate::core::pg_types::parse_timetz;
+        assert_eq!(zoned("1000+02"), zoned("10:00+02"));
+        assert_eq!(zoned("100000-0530"), zoned("10:00-05:30"));
+        assert_eq!(zoned("10:00-0530"), zoned("10:00-05:30"));
+        assert_eq!(zoned("10:00 EST"), zoned("10:00-05"));
+        assert_eq!(zoned("2024-07-01 10:00 Europe/Sofia"), zoned("10:00+03"));
+        assert_eq!(zoned("2024-07-01 1000 Europe/Sofia"), zoned("10:00+03"));
+        assert_eq!((zoned("10:00 Europe/Sofia"), clock("10:00 Europe/Sofia")), (None, None));
+        assert_eq!(zoned("2024-07-01T1000 Europe/Sofia"), zoned("10:00+03"));
+        assert_eq!(zoned("07/01/2024 1000 PM Europe/Sofia"), zoned("22:00+03"));
+        assert_eq!(clock("2024-07-01 1000 Europe/Sofia"), clock("10:00"));
+        assert_eq!(zoned("2024-183 1000 Europe/Sofia"), zoned("10:00+03"));
+        assert_eq!(clock("2024-183 1000 Europe/Sofia"), clock("10:00"));
+        assert_eq!(zoned("2024-183 100000.5 Europe/Sofia"), zoned("10:00:00.5+03"));
+        // The digits after a date are a time only there.
+        for text in [
+            "2024-07-01 1000 Mon Europe/Sofia",
+            "2024-07-01 Mon 1000 Europe/Sofia",
+            "2024-183",
+            "2024-183 1000",
+            "2024-000 1000 Europe/Sofia",
+            "2024-7 1000 Europe/Sofia",
+        ] {
+            assert_eq!((zoned(text), clock(text)), (None, None), "{text}");
+        }
+        for text in ["2024.183 1000 Europe/Sofia", "2024/183 1000 Europe/Sofia", "2024-07-01 10:00 Europe/Sofia"] {
+            assert_eq!((zoned(text), clock(text)), (zoned("10:00+03"), clock("10:00")), "{text}");
+        }
+        assert_eq!(clock("2023-366 1000 Europe/Sofia"), clock("10:00"));
+        // A date before a time of day is dropped, and an era after it.
+        for text in ["2024-07-01 10:00", "0044-03-15 10:00:00 BC", "2024/183 10:00", "2024.07.01 10:00", "2024-07-01 10:00+02", "EST 10:00", "+02 10:00",
+            // A day by its Julian number.
+            "J2460311 10:00", "j0 10:00", "J2460311 10:00 BC", "J2460311 1000", "J2460311 10:00 UTC", "J2460311 10:00 Europe/Sofia",
+        ] {
+            assert_eq!(clock(text), clock("10:00"), "{text}");
+        }
+        assert_eq!(zoned("0044-03-15 10:00:00 BC"), zoned("10:00"));
+        assert_eq!(zoned("EST 10:00"), zoned("10:00-05"));
+        assert_eq!(zoned("J2460311 10:00"), zoned("10:00"));
+        assert_eq!(zoned("J2460311 1000+02"), zoned("10:00+02"));
+        assert_eq!(zoned("J2460311 10:00 Europe/Sofia"), zoned("10:00+02"));
+        assert_eq!(zoned("J2460493 10:00 Europe/Sofia"), zoned("10:00+03"));
+        assert_eq!(clock("J2460311 10:00 PM"), clock("22:00"));
+        for text in ["PM 10:00", "2024-07-01 10:00 PM"] {
+            assert_eq!((zoned(text), clock(text)), (zoned("22:00"), clock("22:00")), "{text}");
+        }
+        // Any other word is not: a day's name, a word that is none, a day
+        // that is not there.
+        for text in [
+            "J 10:00", "J2460311.5 10:00", "J99999999999 10:00", "J2460311", "J2460311 Mon 10:00", "J2460311 2024-01-01 10:00", "J2460311 PM",
+            "Mon 10:00", "10:00 Mon", "Monday 10:00", "Mon 10:00 PM", "Mon 1000", "Mon 2024-01-01 10:00", "2024-01-01 Mon 10:00",
+            "2024-01-01 10:00 Mon", "foo 10:00", "today 10:00", "1 10:00", "2024 10:00", "2024-02-30 10:00", "2023-367 10:00",
+            "2024-01-01 10:00 junk", "2024-01-01 10:00 11:00", "2024-01-01Tjunk 10:00", "2024.183 10:00",
+        ] {
+            assert_eq!((zoned(text), clock(text)), (None, None), "{text}");
+        }
+        for text in ["2024-07-01 1000", "2024-07-01 1000 EST", "20240701 1000 Europe/Sofia", "Mon 2024-07-01 1000 Europe/Sofia", "1000 Europe/Sofia"] {
+            assert_eq!((zoned(text), clock(text)), (None, None), "{text}");
+        }
     }
 
     #[test]
@@ -4634,6 +5470,17 @@ pub fn truncate_timestamp_us(us: i64, unit: &str) -> Option<i64> {
         }
         // Months, quarters and years vary in length, so they are floored on the
         // calendar rather than by arithmetic.
+        // A century and a millennium begin with the year 1, as PostgreSQL
+        // counts them, and a decade with a year that ends in 0.
+        "decade" | "decades" | "century" | "centuries" | "millennium" | "millennia" => {
+            let (y, _, _) = civil_from_days(us.div_euclid(DAY));
+            let year = match unit {
+                "decade" | "decades" => y.div_euclid(10) * 10,
+                "century" | "centuries" => (y - 1).div_euclid(100) * 100 + 1,
+                _ => (y - 1).div_euclid(1000) * 1000 + 1,
+            };
+            return Some(days_from_civil(year, 1, 1) * DAY);
+        }
         "month" | "months" | "quarter" | "quarters" | "year" | "years" => {
             let days = us.div_euclid(1_000_000).div_euclid(86_400);
             let (y, m, _) = civil_from_days(days);
@@ -4669,6 +5516,9 @@ mod truncate_tests {
             ("month", "2026-08-01 00:00:00"),
             ("quarter", "2026-07-01 00:00:00"),
             ("year", "2026-01-01 00:00:00"),
+            ("decade", "2020-01-01 00:00:00"),
+            ("century", "2001-01-01 00:00:00"),
+            ("millennium", "2001-01-01 00:00:00"),
         ] {
             let got = truncate_timestamp_us(t, unit).unwrap_or_else(|| panic!("{}", unit));
             assert_eq!(format_timestamp_us(got), expected, "unit {}", unit);
@@ -4923,7 +5773,7 @@ mod wire_fast_path_tests {
 
     #[test]
     fn timestamps_match_the_original() {
-        let mut values: Vec<i64> = vec![0, 1, -1, 999_999, -999_999, 1_000_000, -1_000_000, 10, 100_000, 120, i64::MAX, i64::MIN];
+        let mut values: Vec<i64> = vec![0, 1, -1, 999_999, -999_999, 1_000_000, -1_000_000, 10, 100_000, 120, i64::MAX - 1, i64::MIN + 1];
         // Year boundaries: 0000, 0999/1000, 9999/10000, and BC.
         for (y, m, d) in [(0, 1, 1), (1, 1, 1), (999, 12, 31), (1000, 1, 1), (1970, 1, 1), (2000, 2, 29), (9999, 12, 31), (10000, 1, 1), (-1, 12, 31), (-5, 6, 15), (-10000, 1, 1), (275_000, 1, 1)] {
             let base = days_from_civil(y, m, d) * 86_400_000_000;
@@ -5321,6 +6171,21 @@ mod byteain_tests {
         assert_eq!(byteain(&escaped).unwrap(), all);
     }
 
+    /// What is a blank to Unicode and none to PostgreSQL's array input is the
+    /// element's own: `unnest($1::text[])` lost it at either end of a value.
+    #[test]
+    fn an_array_element_keeps_a_blank_that_is_not_ascii() {
+        for blank in ['\u{85}', '\u{a0}', '\u{1680}', '\u{2003}', '\u{2028}', '\u{2029}', '\u{202f}', '\u{205f}', '\u{3000}', '\t', '\x0b', ' '] {
+            for value in [format!("{blank}x"), format!("x{blank}"), blank.to_string()] {
+                let raw = build_array_dims(OID_TEXT, &[1], [Some(value.as_bytes())].into_iter());
+                let text = format_array(&raw).unwrap();
+                assert_eq!(parse_nested_array(&text).unwrap().elements, [Some(value)], "{text:?}");
+            }
+        }
+        let elements = |text: &str| parse_nested_array(text).unwrap().elements;
+        assert_eq!(elements("{ a\t,\x0b b , NULL }"), [Some("a".to_string()), Some("b".to_string()), None]);
+    }
+
     #[test]
     fn sql_literals_are_unquoted_exactly_once() {
         assert_eq!(encode_bytea_sql("'it''s'").unwrap(), b"it's");
@@ -5372,7 +6237,7 @@ mod byteain_tests {
 pub fn check_json_text(text: &str) -> Result<(), String> {
     serde_json::from_str::<serde::de::IgnoredAny>(text)
         .map(|_| ())
-        .map_err(|e| format!("invalid input syntax for type json: {e}"))
+        .map_err(|e| crate::core::json_text::refusal(text, &e.to_string()))
 }
 
 #[cfg(test)]
@@ -5425,5 +6290,16 @@ mod typed_array_tests {
         assert_eq!(array_order(&text("{z}"), &text("{a,b}")), Greater);
         assert_eq!(array_order(&text("{10}"), &text("{9}")), Less);
         assert_eq!(array_order(&int("{1,2}"), &int("{01,2}")), Equal);
+    }
+    #[test]
+    fn an_address_constant_is_its_cast_to_text() {
+        let read = |text: &str| address_constant_text(text);
+        assert_eq!(read("'10.0.0.1'::inet").as_deref(), Some("10.0.0.1/32"));
+        assert_eq!(read(" '10.0.0.1/24' :: INET ").as_deref(), Some("10.0.0.1/24"));
+        assert_eq!(read("'fe80::1'::inet").as_deref(), Some("fe80::1/128"));
+        assert_eq!(read("'10.0.0.0/8'::cidr").as_deref(), Some("10.0.0.0/8"));
+        for other in ["'10.0.0.1'", "'a::inet'", "'x'::inet", "'10.0.0.1/8'::cidr", "ip::inet", "inet", "é"] {
+            assert_eq!(read(other), None, "{other}");
+        }
     }
 }

@@ -129,25 +129,27 @@ pub(crate) fn lock_error_message(error: LockError, table: &str, mode: TableMode)
     }
 }
 
-/// PostgreSQL's name for one of the four modes.
+/// PostgreSQL's name for one of the five modes.
 pub(crate) fn mode_name(mode: TableMode) -> &'static str {
     match mode {
         TableMode::AccessShare => "AccessShareLock",
         TableMode::RowExclusive => "RowExclusiveLock",
         TableMode::Share => "ShareLock",
+        TableMode::Exclusive => "ExclusiveLock",
         TableMode::AccessExclusive => "AccessExclusiveLock",
     }
 }
 
 /// The stronger of two modes a statement wants on one table. Lock sets hold
-/// AS, RX and AE only (S comes from `LOCK TABLE` alone), which this orders
-/// AS < RX < AE; S and RX together, which no set asks for, become AE, the
+/// AS, RX and AE only (S and X come from `LOCK TABLE`), which this orders
+/// AS < RX < X < AE; S and RX together, which no set asks for, become AE, the
 /// one mode that covers both.
 pub(crate) fn stronger(a: TableMode, b: TableMode) -> TableMode {
     use TableMode::*;
     match (a, b) {
         (x, y) if x == y => x,
         (AccessExclusive, _) | (_, AccessExclusive) => AccessExclusive,
+        (Exclusive, _) | (_, Exclusive) => Exclusive,
         (Share, RowExclusive) | (RowExclusive, Share) => AccessExclusive,
         (Share, _) | (_, Share) => Share,
         (RowExclusive, _) | (_, RowExclusive) => RowExclusive,
@@ -495,10 +497,26 @@ impl Database {
             }
         }
         wanted.sort_unstable_by(|a, b| a.0.cmp(b.0));
+        self.parents_first(&mut wanted);
         for (name, mode) in wanted {
             self.lock_table(name, owner, mode).await?;
         }
         Ok(())
+    }
+
+    /// Whether another holds a lock on table `name` that `mode`, no strong
+    /// one, would wait for now.
+    pub(crate) fn would_wait(&self, name: &str, owner: StatementOwner, mode: TableMode) -> bool {
+        self.row_locks.table_locks().conflicting_holder(owner.owner, &self.lock_key(name), mode).is_some()
+    }
+
+    /// Puts the parents of partitions made by `PARTITION BY RANGE` or `LIST`
+    /// before the rest: every statement on one locks it before it knows its
+    /// partitions, so a `DROP TABLE` that names both does too.
+    fn parents_first(&self, wanted: &mut [(&str, TableMode)]) {
+        if wanted.len() > 1 && !self.declared_partitions.is_empty() {
+            wanted.sort_by_cached_key(|(name, _)| !self.declared_partitions.contains(name));
+        }
     }
 
     /// Whether the running statement may change `name` as a DDL does: its
@@ -516,6 +534,43 @@ impl Database {
                 .holds(o.owner, &self.lock_key(name))
                 .contains(TableMode::AccessExclusive)
         })
+    }
+
+    /// Whether a table `name` is there and no one is making, dropping or
+    /// changing it: all that `CREATE TABLE IF NOT EXISTS` needs to know.
+    pub(crate) fn table_stands(&self, name: &str) -> bool {
+        (self.has_table(name) || self.is_partitioned(name))
+            && crate::core::mvcc::owner::ensure().is_none_or(|o| {
+                let (locks, key) = (self.row_locks.table_locks(), self.lock_key(name));
+                // (Only ACCESS EXCLUSIVE conflicts with this one.)
+                !locks.holds(o.owner, &key).contains(TableMode::AccessExclusive)
+                    && locks.conflicting_holder(o.owner, &key, TableMode::AccessShare).is_none()
+            })
+    }
+
+    /// Gives back the running statement's ACCESS EXCLUSIVE on `name`.
+    pub(crate) fn release_exclusive(&self, name: &str) {
+        if let Some(o) = crate::core::mvcc::owner::current() {
+            self.row_locks.table_locks().release_mode(o.owner, &self.lock_key(name), TableMode::AccessExclusive);
+        }
+    }
+
+    /// The names the running statement's owner holds ACCESS EXCLUSIVE on.
+    pub(crate) fn exclusive_names(&self) -> Vec<String> {
+        crate::core::mvcc::owner::current().map_or_else(Vec::new, |o| self.row_locks.table_locks().exclusive_tables(o.owner))
+    }
+
+    /// After a block's `DROP TABLE IF EXISTS`: gives back its locks on names
+    /// that no table has, but those of `before` (a rename of the block's may
+    /// need one). Every `DROP TABLE IF EXISTS t; CREATE TEMP TABLE t` of
+    /// another session waited for the block's end.
+    pub(crate) fn release_absent(&self, before: &[String]) {
+        let Some(o) = crate::core::mvcc::owner::current() else { return };
+        for name in self.exclusive_names() {
+            if !before.contains(&name) && !self.has_table(&name) && !self.is_partitioned(&name) {
+                self.row_locks.table_locks().release_mode(o.owner, &name, TableMode::AccessExclusive);
+            }
+        }
     }
 
     /// The instance registered under `name`, for a DDL's internals that run
@@ -579,6 +634,7 @@ impl Database {
             }
         }
         wanted.sort_unstable_by(|a, b| a.0.cmp(b.0));
+        self.parents_first(&mut wanted);
         for (name, mode) in wanted {
             if !self.has_table(name) && !self.is_partitioned(name) {
                 continue;

@@ -66,6 +66,7 @@ answer! {
     stamp_ = DbType::DATETIME;
     vector_ = DbType::TSVECTOR;
     point_ = DbType::POINT;
+    record_ = DbType::RECORD;
 }
 
 fn as_first(types: &[DbType]) -> DbType {
@@ -100,8 +101,8 @@ pub static MORE: &[More] = &[
     f("GET_BIT", (2, 2), i32_, get_bit),
     f("SET_BIT", (3, 3), as_first, set_bit),
     f("BIT_COUNT", (1, 1), i64_, bit_count),
-    f("CRC32", (1, 1), i64_, |a| Ok(i64_value(crc(&octets(&a[0]), 0xEDB8_8320) as i64))),
-    f("CRC32C", (1, 1), i64_, |a| Ok(i64_value(crc(&octets(&a[0]), 0x82F6_3B78) as i64))),
+    f("CRC32", (1, 1), i64_, |a| Ok(i64_value(crc(&bytea_argument(&a[0]), 0xEDB8_8320) as i64))),
+    f("CRC32C", (1, 1), i64_, |a| Ok(i64_value(crc(&bytea_argument(&a[0]), 0x82F6_3B78) as i64))),
     f("HASHTEXT", (1, 1), i32_, |a| Ok(i32_value(hash_bytes(text_of(&a[0]).as_bytes(), 0) as i32))),
     f("HASHTEXTEXTENDED", (2, 2), i64_, |a| {
         Ok(i64_value(hash_bytes(text_of(&a[0]).as_bytes(), int_of(&a[1], "the seed")? as u64) as i64))
@@ -150,6 +151,14 @@ pub static MORE: &[More] = &[
         if a[0].is_null() { Ok(text_value("NULL".to_string())) } else { call(PgFunc::QuoteLiteral, a) }
     }),
     f("UNISTR", (1, 1), text_, |a| unistr(&text_of(&a[0])).map(text_value)),
+    nullable("__RDB_CI_SPELL", (3, 3), text_, spelled_as),
+    nullable("__RDB_CI_SPELL_ARRAY", (3, 3), array_, spelled_elements),
+    f("__RDB_CI_KEYS", (2, 2), array_, keys_of),
+    // A text under a collation the statement gives it (`collated::GIVEN`).
+    f("__RDB_CI_TEXT", (1, 1), as_first, |a| Ok(a[0].clone())),
+    f("__RDB_CI_AI_TEXT", (1, 1), as_first, |a| Ok(a[0].clone())),
+    nullable("__RDB_CI_GREATEST", (2, ANY), as_first, |a| Ok(furthest(a, std::cmp::Ordering::Greater))),
+    nullable("__RDB_CI_LEAST", (2, ANY), as_first, |a| Ok(furthest(a, std::cmp::Ordering::Less))),
     f("CASEFOLD", (1, 1), text_, |a| Ok(text_value(pg_lower(&text_of(&a[0])).replace('ß', "ss").replace('ς', "σ")))),
     f("__RDB_SUBSTRING_REGEX", (2, 2), text_, |a| substring_regex(&text_of(&a[0]), &text_of(&a[1]))),
     nullable("__RDB_SUBSTRING_SIMILAR", (3, 3), text_, substring_similar),
@@ -161,6 +170,8 @@ pub static MORE: &[More] = &[
     f("MAKE_TIME", (3, 3), time_, make_time),
     f("MAKE_TIMESTAMPTZ", (6, 7), stamp_, make_timestamptz),
     f("__RDB_DATE_SHIFT", (3, 4), stamp_, date_shift),
+    // `date_trunc(unit, at, zone)`, `at` an instant.
+    f("__RDB_DATE_TRUNC_ZONE", (3, 3), stamp_, date_trunc_zone),
     // TimescaleDB's: the start of the `width`-long bucket `at` falls in,
     // counted from 2000-01-03, a Monday, or for months from 2000-01-01.
     f("TIME_BUCKET", (2, 3), as_second, time_bucket),
@@ -168,10 +179,29 @@ pub static MORE: &[More] = &[
     f("DATE_DIFF", (3, 3), i64_, date_diff),
     // Arrays.
     nullable("ARRAY_POSITIONS", (2, 2), array_, array_positions),
+    // The places in an enum's labels of an array's elements
+    // (`rql::enum_order`): the type's name, its labels, the array.
+    f("__RDB_LABELS_AT", (3, 3), array_, labels_at),
+    // The labels at an array's places in them: the labels, the array.
+    f("__RDB_LABELS_OF", (2, 2), array_, labels_of),
+    // A `character(n)` value with its blanks (`rql::char_blanks`), which the
+    // expression reader makes a cast of its own: any other argument is itself.
+    f("__RDB_SHOWN", (1, 1), as_first, |a| Ok(a[0].clone())),
+    // `x LIKE ANY (array)` and its kin over the array of a row
+    // (`rql::pattern_arrays`): the value, the array, the operator and `ANY`
+    // or `ALL`.
+    nullable("__RDB_MATCHES", (3, 3), bool_, matches_of),
     f("ARRAY_REVERSE", (1, 1), array_, array_reverse),
+    // PL/pgSQL's `FOREACH … SLICE n` (`triggers::foreach_loop`).
+    nullable("__RDB_ARRAY_SLICES", (2, 2), array_, array_slices),
     f("ARRAY_SORT", (1, 3), array_, array_sort),
     f("ARRAY_TO_JSON", (1, 2), json_, |a| Ok(data(array_json(&a[0])?.into_bytes(), DbType::JSONTEXT))),
     nullable("__RDB_ARRAY_NESTED", (1, ANY), array_, array_nested),
+    // An `UPDATE`'s or an `INSERT`'s `a[1] = v` and `a[1:2] = v`
+    // (`rql::subscript_assignments`): the column, the value, then the
+    // subscripts, or for each bound of the slice whether it is written, and it.
+    nullable("__RDB_ARRAY_ASSIGN", (3, ANY), array_, array_assign),
+    nullable("__RDB_ARRAY_ASSIGN_SLICE", (6, ANY), array_, array_assign_slice),
     // `x IN (SELECT …)` over a long list (`rql::key_set`).
     f("__RDB_IN_KEYS", (2, 2), bool_, |a| {
         let (key, id) = (int_of(&a[0], "the value")?, int_of(&a[1], "the list")?);
@@ -190,6 +220,9 @@ pub static MORE: &[More] = &[
     f("JSON_EXTRACT_PATH", (1, ANY), json_, |a| extract_path(a, false, true)),
     f("JSON_EXTRACT_PATH_TEXT", (1, ANY), text_, |a| extract_path(a, true, true)),
     nullable("JSONB_SET_LAX", (3, 5), jsonb_, jsonb_set_lax),
+    // An `UPDATE`'s `js['k'] = v` (`rql::subscript_assignments`): the
+    // column, its name, the value, the subscripts.
+    nullable("__RDB_JSONB_ASSIGN", (4, ANY), jsonb_, jsonb_assign),
     f("JSONB_PATH_EXISTS", (2, 4), bool_, |a| path_call(a, |p, d, v, silent| p.exists(d, v, silent).map(bool_or_null))),
     f("JSONB_PATH_MATCH", (2, 4), bool_, |a| path_call(a, |p, d, v, silent| p.matches(d, v, silent).map(bool_or_null))),
     f("JSONB_PATH_QUERY_ARRAY", (2, 4), jsonb_, |a| {
@@ -262,9 +295,90 @@ pub static MORE: &[More] = &[
     f("CENTER", (1, 1), point_, center),
     f("DIAMETER", (1, 1), f64_, |a| radius_of(&a[0]).map(|r| float_value(2.0 * r))),
     f("RADIUS", (1, 1), f64_, |a| radius_of(&a[0]).map(float_value)),
+    // What the catalogue knows by an oid (`catalog_model`, the statement's
+    // model). NULL for an oid that names nothing, as PostgreSQL answers.
+    volatile("PG_GET_TRIGGERDEF", (1, 2), text_, |a| {
+        let pretty = a.get(1).is_some_and(|v| text_of(v).starts_with('t'));
+        let text = crate::core::rql::catalog_model::trigger_definition_of(int_of(&a[0], "the trigger's oid")?, pretty);
+        Ok(text.map_or(Value::Null, text_value))
+    }),
+    volatile("PG_GET_FUNCTIONDEF", (1, 1), text_, |a| {
+        let text = crate::core::rql::catalog_model::function_definition(int_of(&a[0], "the function's oid")?);
+        Ok(text.map_or(Value::Null, text_value))
+    }),
+    // A body here is always text, never the SQL-standard form (`prosqlbody`).
+    volatile("PG_GET_FUNCTION_SQLBODY", (1, 1), text_, |_| Ok(Value::Null)),
+    // No extended statistics exist here.
+    volatile("PG_GET_STATISTICSOBJDEF_EXPRESSIONS", (1, 1), array_, |_| Ok(Value::Null)),
+    volatile("PG_TABLESPACE_SIZE", (1, 1), i64_, |a| {
+        let bytes = crate::core::rql::catalog_model::tablespace_bytes(&text_of(&a[0]))?;
+        Ok(bytes.map_or(Value::Null, i64_value))
+    }),
+    volatile("PG_IS_WAL_REPLAY_PAUSED", (0, 0), bool_, |_| Err("recovery is not in progress".to_string())),
+    // A relation's counters. PostgreSQL answers 0 for one it has counted
+    // nothing for; this engine counts rows alone.
+    volatile("PG_STAT_GET_NUMSCANS", (1, 1), i64_, |_| Ok(i64_value(0))),
+    volatile("PG_STAT_GET_LIVE_TUPLES", (1, 1), i64_, |a| {
+        Ok(i64_value(crate::core::rql::catalog_model::live_tuples(int_of(&a[0], "the relation's oid")?)))
+    }),
+    volatile("PG_STAT_GET_TUPLES_RETURNED", (1, 1), i64_, |_| Ok(i64_value(0))),
+    volatile("PG_STAT_GET_TUPLES_FETCHED", (1, 1), i64_, |_| Ok(i64_value(0))),
+    volatile("PG_STAT_GET_TUPLES_INSERTED", (1, 1), i64_, |_| Ok(i64_value(0))),
+    volatile("PG_STAT_GET_TUPLES_UPDATED", (1, 1), i64_, |_| Ok(i64_value(0))),
+    volatile("PG_STAT_GET_TUPLES_DELETED", (1, 1), i64_, |_| Ok(i64_value(0))),
+    volatile("PG_STAT_GET_TUPLES_HOT_UPDATED", (1, 1), i64_, |_| Ok(i64_value(0))),
+    volatile("PG_STAT_GET_DEAD_TUPLES", (1, 1), i64_, |_| Ok(i64_value(0))),
+    volatile("PG_STAT_GET_MOD_SINCE_ANALYZE", (1, 1), i64_, |_| Ok(i64_value(0))),
+    volatile("PG_STAT_GET_INS_SINCE_VACUUM", (1, 1), i64_, |_| Ok(i64_value(0))),
+    volatile("PG_STAT_GET_BLOCKS_FETCHED", (1, 1), i64_, |_| Ok(i64_value(0))),
+    volatile("PG_STAT_GET_BLOCKS_HIT", (1, 1), i64_, |_| Ok(i64_value(0))),
+    volatile("PG_STAT_GET_VACUUM_COUNT", (1, 1), i64_, |_| Ok(i64_value(0))),
+    volatile("PG_STAT_GET_AUTOVACUUM_COUNT", (1, 1), i64_, |_| Ok(i64_value(0))),
+    volatile("PG_STAT_GET_ANALYZE_COUNT", (1, 1), i64_, |_| Ok(i64_value(0))),
+    volatile("PG_STAT_GET_AUTOANALYZE_COUNT", (1, 1), i64_, |_| Ok(i64_value(0))),
+    volatile("PG_STAT_GET_LASTSCAN", (1, 1), stamp_, |_| Ok(Value::Null)),
+    volatile("PG_STAT_GET_LAST_VACUUM_TIME", (1, 1), stamp_, |_| Ok(Value::Null)),
+    volatile("PG_STAT_GET_LAST_AUTOVACUUM_TIME", (1, 1), stamp_, |_| Ok(Value::Null)),
+    volatile("PG_STAT_GET_LAST_ANALYZE_TIME", (1, 1), stamp_, |_| Ok(Value::Null)),
+    volatile("PG_STAT_GET_LAST_AUTOANALYZE_TIME", (1, 1), stamp_, |_| Ok(Value::Null)),
     // What `more_syntax` writes its spellings to.
-    f("__RDB_JULIAN", (1, 1), numeric_, julian),
-    nullable("__RDB_RECORD_JSON", (0, ANY), json_, record_json),
+    f("__RDB_JULIAN", (1, 2), numeric_, julian),
+    nullable("__RDB_RECORD_JSON", (0, ANY), json_, |a| record_json(a, ",")),
+    // A row an outer join may leave out, NULL where the first argument is 0,
+    // as `json_agg`'s element and as a value (`whole_rows`).
+    nullable("__RDB_ROW_JSON", (1, ANY), json_, |a| if is_there(&a[0]) { record_json(&a[1..], ",") } else { Ok(Value::Null) }),
+    nullable("__RDB_RECORD_JSON_OF", (2, ANY), json_, |a| {
+        if is_there(&a[1]) { record_json(&a[2..], if is_there(&a[0]) { ",\n " } else { "," }) } else { Ok(Value::Null) }
+    }),
+    // A row as a value, and one an outer join may leave out (`records`).
+    nullable("__RDB_RECORD", (0, ANY), record_, |a| crate::core::rql::records::make(a)),
+    nullable("__RDB_RECORD_OF", (1, ANY), record_, |a| {
+        if is_there(&a[0]) { crate::core::rql::records::make(&a[1..]) } else { Ok(Value::Null) }
+    }),
+    // Where a privilege function was given a name nothing has (its code, and
+    // the message): an error for the row that asks, not for the statement.
+    f("__RDB_REFUSED", (2, 2), bool_, |a| Err(format!("{}: {}", text_of(&a[0]), text_of(&a[1])))),
+    // One field of a row that is a value, as its text (`whole_rows`).
+    f("__RDB_RECORD_FIELD", (2, 2), text_, |a| {
+        let n = crate::core::rql::expr::as_i64(&a[1]).and_then(|n| usize::try_from(n).ok()).unwrap_or(0);
+        crate::core::rql::records::field_text(&a[0], n)
+    }),
+    // Of a relation's row it is `__rdb_record_json` (`whole_rows`).
+    f("ROW_TO_JSON", (1, 1), json_, |a| match &a[0] {
+        Value::Data { bytes, db_type: DbType::RECORD } => Ok(data(crate::core::rql::records::json(bytes)?.into_bytes(), DbType::JSONTEXT)),
+        Value::Data { db_type, .. } => Err(format!("function row_to_json({}) does not exist", codec::pg_input_type_name(db_type))),
+        Value::Null => Ok(Value::Null),
+    }),
+    // One text for every row value `=` calls equal (`count(DISTINCT (a, b))`).
+    nullable("__RDB_ROW_KEY", (0, ANY), text_, row_key),
+    nullable("__RDB_WITH_DELIMITER", (2, 2), as_first, with_delimiter),
+    // The rows a PL/pgSQL function returned for these arguments.
+    More { name: "__RDB_KEPT_ROWS", args: (1, ANY), strict: false, answers: text_, eval: crate::core::rql::kept_rows::find, fixed: false },
+    // The first argument, evaluated in the zone the second names
+    // (`expr::in_its_own_zone`).
+    nullable("__RDB_IN_ZONE", (2, 2), as_first, |a| Ok(a[0].clone())),
+    // Its argument, evaluated over the row an `UPDATE` makes (`expr::of_new_row`).
+    nullable("__RDB_OF_NEW_ROW", (1, 1), as_first, |a| Ok(a[0].clone())),
     f("__RDB_OBJECT_AGG", (4, 4), |_| DbType::JSONTEXT, |a| object_agg(a, false)),
     f("__RDB_OBJECT_AGG_B", (4, 4), jsonb_, |a| object_agg(a, true)),
     f("__RDB_REGRESSION", (3, 3), f64_, regression),
@@ -284,7 +398,53 @@ pub static MORE: &[More] = &[
         Ok(float_value(x.log2()))
     }),
     f("ENDS_WITH", (2, 2), bool_, |a| Ok(bool_value(text_of(&a[0]).ends_with(&text_of(&a[1]))))),
+    f("GETDATABASEENCODING", (0, 0), text_, |_| Ok(text_value("UTF8".to_string()))),
+    f("PG_CLIENT_ENCODING", (0, 0), text_, |_| Ok(text_value("UTF8".to_string()))),
+    f("PG_CHAR_TO_ENCODING", (1, 1), i32_, |a| Ok(i32_value(encoding_number(&text_of(&a[0]))))),
 ];
+
+/// The encodings' names, each at its number.
+const ENCODINGS: [&str; 42] = [
+    "SQL_ASCII", "EUC_JP", "EUC_CN", "EUC_KR", "EUC_TW", "EUC_JIS_2004", "UTF8", "MULE_INTERNAL", "LATIN1", "LATIN2", "LATIN3",
+    "LATIN4", "LATIN5", "LATIN6", "LATIN7", "LATIN8", "LATIN9", "LATIN10", "WIN1256", "WIN1258", "WIN866", "WIN874", "KOI8R",
+    "WIN1251", "WIN1252", "ISO_8859_5", "ISO_8859_6", "ISO_8859_7", "ISO_8859_8", "WIN1250", "WIN1253", "WIN1254", "WIN1255",
+    "WIN1257", "KOI8U", "SJIS", "BIG5", "GBK", "UHC", "GB18030", "JOHAB", "SHIFT_JIS_2004",
+];
+
+/// `pg_encoding_to_char`: empty for a number that is none's.
+pub(super) fn encoding_name(number: i64) -> &'static str {
+    usize::try_from(number).ok().and_then(|n| ENCODINGS.get(n)).copied().unwrap_or("")
+}
+
+/// `pg_char_to_encoding`: -1 for a name that is none's. As PostgreSQL reads
+/// one, only its letters and digits count.
+fn encoding_number(name: &str) -> i32 {
+    let plain = |name: &str| name.chars().filter(char::is_ascii_alphanumeric).collect::<String>().to_ascii_lowercase();
+    let mut asked = plain(name);
+    if let Some(page) = asked.strip_prefix("windows") {
+        asked = format!("win{page}");
+    }
+    let known = match asked.as_str() {
+        "unicode" => "utf8",
+        "iso88591" => "latin1",
+        "iso88592" => "latin2",
+        "iso88593" => "latin3",
+        "iso88594" => "latin4",
+        "iso88599" => "latin5",
+        "iso885910" => "latin6",
+        "iso885913" => "latin7",
+        "iso885914" => "latin8",
+        "iso885915" => "latin9",
+        "iso885916" => "latin10",
+        "koi8" => "koi8r",
+        "abc" | "tcvn" | "tcvn5712" | "vscii" => "win1258",
+        "alt" => "win866",
+        "win" => "win1251",
+        "mskanji" | "shiftjis" => "sjis",
+        other => other,
+    };
+    ENCODINGS.iter().position(|e| plain(e) == known).map_or(-1, |at| at as i32)
+}
 
 /// The entry `upper` names, called with `n` arguments: `Some(Err(()))` for
 /// one that takes another number of them.
@@ -294,6 +454,10 @@ pub fn find(upper: &str, n: usize) -> Option<Result<u16, ()>> {
         let (least, most) = MORE[**i as usize].args;
         (least..=most).contains(&n)
     });
+    // (A text that came here rewritten: a stored one, or another node's.)
+    if upper.starts_with("__RDB_CI_") {
+        crate::core::rql::collated::mark_given();
+    }
     Some(found.copied().ok_or(()))
 }
 
@@ -310,16 +474,51 @@ fn by_name() -> &'static std::collections::HashMap<&'static str, Vec<u16>> {
 
 /// Whether a call of this name is one of these, in any case.
 pub fn is_name(name: &str) -> bool {
-    name.len() <= 32 && by_name().contains_key(name.to_ascii_uppercase().as_str())
+    name.len() <= 48 && by_name().contains_key(name.to_ascii_uppercase().as_str())
 }
 
 pub fn answers(index: u16, types: &[DbType]) -> DbType {
     (MORE[index as usize].answers)(types)
 }
 
+/// The function's name, in capitals.
+pub fn name(index: u16) -> &'static str {
+    MORE[index as usize].name
+}
+
 /// Whether a call answers a timestamp when its second argument is one.
 pub fn is_of_its_second(index: u16) -> bool {
     matches!(MORE[index as usize].name, "DATE_BIN" | "TIME_BUCKET")
+}
+
+/// Where the names and values of a row written as JSON start among the
+/// arguments; `None` for any other function.
+pub fn record_fields(index: u16) -> Option<usize> {
+    match MORE[index as usize].name {
+        "__RDB_RECORD_JSON" => Some(0),
+        "__RDB_ROW_JSON" => Some(1),
+        "__RDB_RECORD_JSON_OF" => Some(2),
+        _ => None,
+    }
+}
+
+/// As [`record_fields`], of a call that makes a record.
+pub fn record_value_fields(index: u16) -> Option<usize> {
+    match MORE[index as usize].name {
+        "__RDB_RECORD" => Some(0),
+        "__RDB_RECORD_OF" => Some(1),
+        _ => None,
+    }
+}
+
+/// Whether this is `__rdb_in_zone(x, 'zone')`.
+pub fn is_in_zone(index: u16) -> bool {
+    MORE[index as usize].name == "__RDB_IN_ZONE"
+}
+
+/// Whether this is `__rdb_of_new_row(x)`.
+pub fn is_of_new_row(index: u16) -> bool {
+    MORE[index as usize].name == "__RDB_OF_NEW_ROW"
 }
 
 pub fn eval(index: u16, args: &[Value]) -> Result<Value, String> {
@@ -357,7 +556,7 @@ fn octets(v: &Value) -> Vec<u8> {
 }
 
 fn bit_length(a: &[Value]) -> Result<Value, String> {
-    if let Value::Data { bytes, db_type: DbType::BIT } = &a[0] {
+    if let Value::Data { bytes, db_type: DbType::BIT | DbType::VARBIT } = &a[0] {
         return Ok(i32_value(bits_of(bytes).ok_or("could not read the bit string")?.0 as i32));
     }
     Ok(i32_value(octets(&a[0]).len() as i32 * 8))
@@ -1073,6 +1272,33 @@ fn regexp_replace_from(a: &[Value]) -> Result<Value, String> {
     Ok(text_value(out))
 }
 
+/// `__rdb_with_delimiter(value, delimiter)`: what `string_agg`
+/// collects where each value has a delimiter of its own.
+fn with_delimiter(a: &[Value]) -> Result<Value, String> {
+    use crate::core::rql::aggregate;
+    let Value::Data { bytes, db_type } = &a[0] else { return Ok(Value::Null) };
+    let of_kind = |v: &Value| match v {
+        Value::Null => true,
+        Value::Data { db_type: t, .. } => (*db_type == DbType::BYTEA) == (*t == DbType::BYTEA) && matches!(t, DbType::STRING | DbType::CHAR | DbType::BYTEA),
+    };
+    if !of_kind(&a[0]) || !of_kind(&a[1]) {
+        let named = |v: &Value| match v {
+            Value::Data { db_type, .. } => codec::pg_input_type_name(db_type),
+            Value::Null => "unknown",
+        };
+        return Err(format!("function string_agg({}, {}) does not exist", named(&a[0]), named(&a[1])));
+    }
+    if *db_type == DbType::BYTEA {
+        let own = match &a[1] {
+            Value::Data { bytes, .. } => Some(bytes.as_slice()),
+            Value::Null => None,
+        };
+        return Ok(data(aggregate::bytes_with_delimiter(bytes, own), DbType::BYTEA));
+    }
+    let own = (!a[1].is_null()).then(|| text_of(&a[1]));
+    Ok(text_value(aggregate::with_delimiter(&text_of(&a[0]), own.as_deref())))
+}
+
 // ---------------------------------------------------------------------------
 // dates and times
 
@@ -1096,15 +1322,27 @@ fn stamp_like(us: i64, like: &Value) -> Value {
     }
 }
 
+/// Whether `v` is `infinity` or `-infinity`, which stays itself whatever is
+/// added to it.
+fn is_infinite(v: &Value) -> bool {
+    matches!(v, Value::Data { bytes, db_type } if crate::core::date_input::infinity_of(db_type, bytes).is_some())
+}
+
 /// `at` brought down to a multiple of `stride` from `origin`.
 fn bin(stride: &Value, at: &Value, origin: i64) -> Result<Value, String> {
     let iv = interval_of(stride)?;
+    if iv.infinity().is_some() {
+        return Err("timestamps cannot be binned into infinite intervals".to_string());
+    }
     if iv.months != 0 {
         return Err("0A000: timestamps cannot be binned into intervals containing months or years".to_string());
     }
     let width = iv.days as i64 * 86_400_000_000 + iv.micros;
     if width <= 0 {
         return Err("stride must be greater than zero".to_string());
+    }
+    if is_infinite(at) {
+        return Ok(at.clone());
     }
     let us = timestamp_of(at)?;
     let moved = us.checked_sub(origin).ok_or("interval out of range")?.div_euclid(width) * width + origin;
@@ -1113,6 +1351,9 @@ fn bin(stride: &Value, at: &Value, origin: i64) -> Result<Value, String> {
 
 fn time_bucket(a: &[Value]) -> Result<Value, String> {
     let iv = interval_of(&a[0])?;
+    if iv.infinity().is_some() {
+        return Err("timestamps cannot be binned into infinite intervals".to_string());
+    }
     if iv.months == 0 {
         // 2000-01-03.
         let origin = a.get(2).map(timestamp_of).transpose()?.unwrap_or(946_857_600_000_000);
@@ -1178,10 +1419,16 @@ fn make_timestamptz(a: &[Value]) -> Result<Value, String> {
 /// `date_subtract`: the days and months counted on the zone's clock.
 fn date_shift(a: &[Value]) -> Result<Value, String> {
     let sign = int_of(&a[0], "the direction")?;
-    let at = timestamp_of(&a[1])?;
     let iv = interval_of(&a[2])?;
-    let iv = Interval { months: iv.months * sign as i32, days: iv.days * sign as i32, micros: iv.micros * sign };
+    let iv = if sign < 0 { iv.negated().ok_or("interval out of range")? } else { iv };
     let out_of_range = || "timestamp out of range".to_string();
+    if is_infinite(&a[1]) || iv.infinity().is_some() {
+        let Value::Data { bytes, .. } = crate::core::rql::expr::cast(a[1].clone(), &DbType::DATETIME)? else { return Ok(Value::Null) };
+        let at = i64::from_le_bytes(bytes.as_slice().try_into().map_err(|_| "a timestamp could not be read")?);
+        let us = pg_types::shift_timestamp(at, iv).ok_or_else(out_of_range)?;
+        return Ok(data(us.to_le_bytes().to_vec(), DbType::DATETIME));
+    }
+    let at = timestamp_of(&a[1])?;
     let us = match a.get(3) {
         None => pg_types::shift_timestamp(at, iv).ok_or_else(out_of_range)?,
         Some(zone) => {
@@ -1194,9 +1441,47 @@ fn date_shift(a: &[Value]) -> Result<Value, String> {
     Ok(data(us.to_le_bytes().to_vec(), DbType::DATETIME))
 }
 
+/// The instant `at` truncated to a unit of the wall clock of a zone.
+fn date_trunc_zone(a: &[Value]) -> Result<Value, String> {
+    let unit = text_of(&a[0]).trim().to_ascii_lowercase();
+    let truncated = |us: i64| {
+        codec::truncate_timestamp_us(us, &unit).ok_or_else(|| {
+            format!("unit \"{unit}\" not recognized for type timestamp with time zone")
+        })
+    };
+    truncated(0)?;
+    let zone = zone_of(&a[2])?;
+    if let Value::Data { bytes, .. } = &a[1]
+        && is_infinite(&a[1])
+    {
+        return Ok(data(bytes.clone(), DbType::DATETIME));
+    }
+    let at = timestamp_of(&a[1])?;
+    let local = shift_zone(at, &zone, true)?;
+    let start = truncated(local)?;
+    // Below a day the offset stays: an hour the clock repeats is truncated
+    // to itself, not to the other one.
+    let below_a_day = ["microsecond", "millisecond", "second", "minute", "hour"].contains(&unit.trim_end_matches('s'));
+    let us = if below_a_day {
+        at.checked_sub(local - start).ok_or("timestamp out of range")?
+    } else {
+        shift_zone(start, &zone, false)?
+    };
+    Ok(data(us.to_le_bytes().to_vec(), DbType::DATETIME))
+}
+
 /// `extract(julian from at)`: a date's number, or a timestamp's with the
-/// part of the day that has passed.
+/// part of the day that has passed. `date_part`'s has a second argument, and
+/// is then cast to a float: only a float has an infinity here.
 fn julian(a: &[Value]) -> Result<Value, String> {
+    if let Value::Data { bytes, db_type } = &a[0]
+        && let Some(last) = crate::core::date_input::infinity_of(db_type, bytes)
+    {
+        if a.len() < 2 {
+            return Err("the julian of an infinite date or timestamp is not supported".to_string());
+        }
+        return Ok(float_value(if last { f64::INFINITY } else { f64::NEG_INFINITY }));
+    }
     let us = timestamp_of(&a[0])?;
     let day = PgNum::int(2_440_588 + us.div_euclid(86_400_000_000) as i128);
     if matches!(&a[0], Value::Data { db_type: DbType::DATE, .. }) {
@@ -1276,6 +1561,63 @@ fn array_of(v: &Value) -> Result<Parts<'_>, String> {
     }
 }
 
+/// Where each dimension of `v` starts; nothing for one that is no array.
+fn array_lower_of(v: &Value) -> Vec<i32> {
+    match v {
+        Value::Data { bytes, db_type: DbType::ARRAY } => codec::array_lower(bytes),
+        _ => Vec::new(),
+    }
+}
+
+/// `built`, an array of the dimensions of `like`, starting where that does.
+fn placed_as(built: Vec<u8>, like: &Value) -> Value {
+    data(codec::with_array_lower(built, &array_lower_of(like)), DbType::ARRAY)
+}
+
+fn labels_at(a: &[Value]) -> Result<Value, String> {
+    let (_, _, labels) = array_of(&a[1])?;
+    let (_, dims, elements) = array_of(&a[2])?;
+    let mut found: Vec<Option<String>> = Vec::with_capacity(elements.len());
+    for element in &elements {
+        found.push(match element {
+            None => None,
+            Some(value) => match labels.iter().position(|l| *l == Some(*value)) {
+                Some(at) => Some((at + 1).to_string()),
+                None => {
+                    return Err(format!(
+                        "invalid input value for enum {}: \"{}\"",
+                        text_of(&a[0]),
+                        String::from_utf8_lossy(value)
+                    ));
+                }
+            },
+        });
+    }
+    Ok(placed_as(
+        codec::build_array_dims(23, if found.is_empty() { &[] } else { &dims }, found.iter().map(|f| f.as_ref().map(|f| f.as_bytes()))),
+        &a[2],
+    ))
+}
+
+/// The labels `a[0]` at the places `a[1]`, what [`labels_at`] was given.
+fn labels_of(a: &[Value]) -> Result<Value, String> {
+    let (oid, _, labels) = array_of(&a[0])?;
+    let (_, dims, places) = array_of(&a[1])?;
+    let mut found: Vec<Option<&[u8]>> = Vec::with_capacity(places.len());
+    for place in &places {
+        found.push(match place {
+            None => None,
+            Some(at) => std::str::from_utf8(at)
+                .ok()
+                .and_then(|at| at.parse::<usize>().ok())
+                .and_then(|at| at.checked_sub(1))
+                .and_then(|at| labels.get(at).copied())
+                .flatten(),
+        });
+    }
+    Ok(placed_as(codec::build_array_dims(oid, if found.is_empty() { &[] } else { &dims }, found.iter().copied()), &a[1]))
+}
+
 fn array_positions(a: &[Value]) -> Result<Value, String> {
     if a[0].is_null() {
         return Ok(Value::Null);
@@ -1284,7 +1626,8 @@ fn array_positions(a: &[Value]) -> Result<Value, String> {
     if dims.len() > 1 {
         return Err("searching for elements in multidimensional arrays is not supported".to_string());
     }
-    let wanted = (!a[1].is_null()).then(|| text_of(&a[1]).into_bytes());
+    let wanted = (!a[1].is_null()).then(|| element_text(&a[1]).into_bytes());
+    let first = array_lower_of(&a[0]).first().map_or(1, |lo| i64::from(*lo));
     let found: Vec<String> = elements
         .iter()
         .enumerate()
@@ -1293,7 +1636,7 @@ fn array_positions(a: &[Value]) -> Result<Value, String> {
             (Some(e), Some(w)) => codec::array_elements_equal(oid, e, w),
             _ => false,
         })
-        .map(|(i, _)| (i + 1).to_string())
+        .map(|(i, _)| (first + i as i64).to_string())
         .collect();
     let dims = [found.len()];
     Ok(data(
@@ -1308,10 +1651,191 @@ fn slices<'a>(dims: &[usize], elements: &'a [Option<&'a [u8]>]) -> Vec<&'a [Opti
     elements.chunks(each).collect()
 }
 
+/// The most elements an assignment past an array's end may add before it:
+/// one written `a[2000000000] = 1` asks for that many.
+const MOST_ADDED: i64 = 1 << 22;
+
+fn subscript(v: &Value) -> Result<i64, String> {
+    if v.is_null() {
+        return Err("array subscript in assignment must not be null".to_string());
+    }
+    crate::core::rql::expr::as_i64(v).ok_or_else(|| "array subscript must have type integer".to_string())
+}
+
+/// What an array of one dimension of `count` elements that starts at `first`
+/// is once it also takes in the subscripts `lo` to `hi`: how many elements it
+/// gains before its first, and how many it has then.
+fn widened(first: i64, count: usize, lo: i64, hi: i64) -> Result<(usize, usize), String> {
+    let end = first + count as i64;
+    let (from, to) = (lo.min(first), hi.saturating_add(1).max(end));
+    // A subscript is an integer, and so is one past the last.
+    let kept = i64::from(i32::MIN)..=i64::from(i32::MAX);
+    if !kept.contains(&from) || !kept.contains(&to) {
+        return Err("array subscript out of range".to_string());
+    }
+    if to - from - count as i64 > MOST_ADDED {
+        return Err(format!("array size exceeds the maximum allowed ({MOST_ADDED})"));
+    }
+    Ok(((first - from) as usize, (to - from) as usize))
+}
+
+/// `array[i][j] = value`: the array with the element, longer where `i` is
+/// past either end of one with one dimension.
+fn array_assign(a: &[Value]) -> Result<Value, String> {
+    let at: Vec<i64> = a[2..].iter().map(subscript).collect::<Result<_, _>>()?;
+    if at.len() > 6 {
+        return Err(format!("number of array dimensions ({}) exceeds the maximum allowed (6)", at.len()));
+    }
+    let (oid, dims, elements) = if a[0].is_null() { (0, Vec::new(), Vec::new()) } else { array_of(&a[0])? };
+    let mut lower = array_lower_of(&a[0]);
+    // The value as an array of one has it: its text, and its type.
+    let one = call(PgFunc::ArrayCtor, std::slice::from_ref(&a[1]))?;
+    let Value::Data { bytes: mut one, .. } = one else { return Err("could not read the value assigned".to_string()) };
+    if let Some(kind @ (DbType::TIMESTAMP | DbType::DATETIME)) = codec::element_type_of_oid(oid)
+        && crate::core::session_zone::current().is_utc()
+    {
+        // Under UTC a value does not say which of the two it is.
+        one = codec::hold_array_elements(&one, &kind)?.unwrap_or(one);
+    }
+    let (own, _, values) = codec::decode_array_dims(&one).ok_or("could not read the value assigned")?;
+    let value = values.first().copied().flatten();
+    if elements.is_empty() {
+        // One element, at the place it is assigned to.
+        for i in &at {
+            widened(*i, 0, *i, *i)?;
+        }
+        let lower: Vec<i32> = at.iter().map(|i| *i as i32).collect();
+        let built = codec::build_array_dims(own, &vec![1usize; at.len()], std::iter::once(value));
+        return Ok(data(codec::with_array_lower(built, &lower), DbType::ARRAY));
+    }
+    if at.len() != dims.len() {
+        return Err("wrong number of array subscripts".to_string());
+    }
+    let mut elements = elements;
+    let mut dims = dims;
+    if let [i] = at[..] {
+        let first = i64::from(lower[0]);
+        let (before, count) = widened(first, elements.len(), i, i)?;
+        if before > 0 {
+            drop(elements.splice(0..0, std::iter::repeat_n(None, before)));
+        }
+        elements.resize(count, None);
+        dims[0] = count;
+        lower[0] = i.min(first) as i32;
+        elements[(i - i64::from(lower[0])) as usize] = value;
+    } else {
+        let mut flat = 0usize;
+        for ((i, d), lo) in at.iter().zip(&dims).zip(&lower) {
+            let i = i.saturating_sub(i64::from(*lo));
+            if i < 0 || i as u64 >= *d as u64 {
+                return Err("array subscript out of range".to_string());
+            }
+            flat = flat * d + i as usize;
+        }
+        elements[flat] = value;
+    }
+    Ok(data(codec::with_array_lower(codec::build_array_dims(oid, &dims, elements.into_iter()), &lower), DbType::ARRAY))
+}
+
+/// `array[lo:hi][lo:hi]… = value`, an array: for each dimension whether its
+/// lower bound is written, that bound, and the same of its upper one.
+fn array_assign_slice(a: &[Value]) -> Result<Value, String> {
+    let mut bounds: Vec<(Option<i64>, Option<i64>)> = Vec::with_capacity(a.len() / 4);
+    for given in a[2..].chunks_exact(4) {
+        let bound = |written: &Value, at: &Value| -> Result<Option<i64>, String> {
+            if bool_argument(written)? { subscript(at).map(Some) } else { Ok(None) }
+        };
+        bounds.push((bound(&given[0], &given[1])?, bound(&given[2], &given[3])?));
+    }
+    if bounds.len() > 6 {
+        return Err(format!("number of array dimensions ({}) exceeds the maximum allowed (6)", bounds.len()));
+    }
+    // As PostgreSQL has it: no array is assigned nowhere.
+    if a[1].is_null() {
+        return Ok(a[0].clone());
+    }
+    let (oid, dims, mut elements) = if a[0].is_null() { (0, Vec::new(), Vec::new()) } else { array_of(&a[0])? };
+    let mut lower = array_lower_of(&a[0]);
+    let (own, _, values) = array_of(&a[1])?;
+    let oid = if oid == 0 { own } else { oid };
+    let crossed = || "upper bound cannot be less than lower bound".to_string();
+    let short = || "source array too small".to_string();
+    if elements.is_empty() {
+        // An array of its own, which starts where the slice does.
+        let mut dims = Vec::with_capacity(bounds.len());
+        let mut lower = Vec::with_capacity(bounds.len());
+        for bound in &bounds {
+            let (Some(lo), Some(hi)) = *bound else {
+                return Err("array slice subscript must provide both boundaries".to_string());
+            };
+            if lo > hi {
+                return Err(crossed());
+            }
+            widened(lo, 0, lo, hi)?;
+            dims.push((hi - lo + 1) as usize);
+            lower.push(lo as i32);
+        }
+        let count = dims.iter().try_fold(1usize, |all, d| all.checked_mul(*d)).ok_or_else(short)?;
+        if count > values.len() {
+            return Err(short());
+        }
+        let built = codec::build_array_dims(oid, &dims, values[..count].iter().copied());
+        return Ok(data(codec::with_array_lower(built, &lower), DbType::ARRAY));
+    }
+    if bounds.len() > dims.len() {
+        return Err("wrong number of array subscripts".to_string());
+    }
+    if dims.len() == 1 {
+        let first = i64::from(lower[0]);
+        let last = first + elements.len() as i64 - 1;
+        let (lo, hi) = (bounds[0].0.unwrap_or(first), bounds[0].1.unwrap_or(last));
+        if lo > hi {
+            return Err(crossed());
+        }
+        let (before, count) = widened(first, elements.len(), lo, hi)?;
+        let wanted = (hi - lo + 1) as usize;
+        if wanted > values.len() {
+            return Err(short());
+        }
+        if before > 0 {
+            drop(elements.splice(0..0, std::iter::repeat_n(None, before)));
+        }
+        elements.resize(count, None);
+        lower[0] = lo.min(first) as i32;
+        let at = (lo - i64::from(lower[0])) as usize;
+        elements[at..at + wanted].copy_from_slice(&values[..wanted]);
+        let built = codec::build_array_dims(oid, &[count], elements.into_iter());
+        return Ok(data(codec::with_array_lower(built, &lower), DbType::ARRAY));
+    }
+    // One of several dimensions keeps its shape.
+    let mut ranges = Vec::with_capacity(dims.len());
+    for (n, (len, first)) in dims.iter().zip(&lower).enumerate() {
+        let first = i64::from(*first);
+        let last = first + *len as i64 - 1;
+        let (lo, hi) = bounds.get(n).copied().unwrap_or((None, None));
+        let (lo, hi) = (lo.unwrap_or(first), hi.unwrap_or(last));
+        if lo > hi {
+            return Err(crossed());
+        }
+        if lo < first || hi > last {
+            return Err("array subscript out of range".to_string());
+        }
+        ranges.push((lo - first) as usize..(hi - first + 1) as usize);
+    }
+    let places = codec::slice_places(&dims, &ranges);
+    if places.len() > values.len() {
+        return Err(short());
+    }
+    for (at, value) in places.into_iter().zip(&values) {
+        elements[at] = *value;
+    }
+    Ok(data(codec::with_array_lower(codec::build_array_dims(oid, &dims, elements.into_iter()), &lower), DbType::ARRAY))
+}
+
 fn array_reverse(a: &[Value]) -> Result<Value, String> {
     let (oid, dims, elements) = array_of(&a[0])?;
     let turned: Vec<Option<&[u8]>> = slices(&dims, &elements).into_iter().rev().flatten().copied().collect();
-    Ok(data(codec::build_array_dims(oid, &dims, turned.into_iter()), DbType::ARRAY))
+    Ok(placed_as(codec::build_array_dims(oid, &dims, turned.into_iter()), &a[0]))
 }
 
 fn array_sort(a: &[Value]) -> Result<Value, String> {
@@ -1337,7 +1861,7 @@ fn array_sort(a: &[Value]) -> Result<Value, String> {
         std::cmp::Ordering::Equal
     });
     let sorted: Vec<Option<&[u8]>> = parts.into_iter().flatten().copied().collect();
-    Ok(data(codec::build_array_dims(oid, &dims, sorted.into_iter()), DbType::ARRAY))
+    Ok(placed_as(codec::build_array_dims(oid, &dims, sorted.into_iter()), &a[0]))
 }
 
 /// One element of an array of `oid`s as JSON.
@@ -1349,13 +1873,21 @@ fn element_json(oid: i32, e: &Option<&[u8]>) -> String {
         700 | 701 | 1700 if text.parse::<f64>().is_ok_and(f64::is_finite) => text.into_owned(),
         16 => if matches!(&*text, "t" | "true") { "true" } else { "false" }.to_string(),
         114 | 3802 => text.into_owned(),
-        1114 | 1184 => json_string(&text.replacen(' ', "T", 1)),
+        2249 => crate::core::rql::records::read_held(&text)
+            .and_then(|raw| crate::core::rql::records::json(&raw).ok())
+            .unwrap_or_else(|| "null".to_string()),
+        1184 if !crate::core::session_zone::current().is_utc() => {
+            json_string(&crate::core::rql::aggregate::json_timestamptz(&codec::session_element(&text)))
+        }
+        // (`ARRAY[…]` of a `timestamp` is of this type too, and has no offset.)
+        1184 => json_string(&crate::core::rql::aggregate::json_timestamptz(&text)),
+        1114 => json_string(&text.replacen(' ', "T", 1)),
         _ => json_string(&text),
     }
 }
 
 /// An array as the JSON `array_to_json` writes.
-fn array_json(v: &Value) -> Result<String, String> {
+pub(crate) fn array_json(v: &Value) -> Result<String, String> {
     let (oid, dims, elements) = array_of(v)?;
     fn level(dims: &[usize], items: &[String], out: &mut String) {
         crate::core::stack_limit::must();
@@ -1380,13 +1912,43 @@ fn array_json(v: &Value) -> Result<String, String> {
     Ok(out)
 }
 
+/// The parts of an array over its last `n` dimensions, in storage order, each
+/// as an array's text: a `text[]`, as no array holds arrays. Each keeps the
+/// bounds of those dimensions.
+fn array_slices(a: &[Value]) -> Result<Value, String> {
+    if a[0].is_null() {
+        return Err("FOREACH expression must not be null".to_string());
+    }
+    if !matches!(a[0], Value::Data { db_type: DbType::ARRAY, .. }) {
+        return Err("FOREACH expression must yield an array".to_string());
+    }
+    let n = subscript(&a[1])?;
+    let (oid, dims, elements) = array_of(&a[0])?;
+    let Some(outer) = usize::try_from(n).ok().and_then(|n| dims.len().checked_sub(n)) else {
+        return Err(format!("slice dimension ({n}) is out of the valid range 0..{}", dims.len()));
+    };
+    let (inner, lower) = (&dims[outer..], array_lower_of(&a[0]));
+    let size = inner.iter().product::<usize>().max(1);
+    let mut room = crate::core::large_memory::Growth::default();
+    let (mut parts, mut made) = (Vec::with_capacity(elements.len() / size), 0u64);
+    for part in elements.chunks(size) {
+        let part = codec::with_array_lower(codec::build_array_dims(oid, inner, part.iter().copied()), &lower[outer..]);
+        let text = codec::format_array(&part).ok_or("could not read the array")?;
+        made += text.len() as u64;
+        room.reach_value(made)?;
+        parts.push(text);
+    }
+    Ok(text_array(&parts))
+}
+
 /// `ARRAY[ARRAY[…], ARRAY[…]]`: arrays of one shape as one array of a
 /// dimension more.
 fn array_nested(a: &[Value]) -> Result<Value, String> {
     let mismatch = || "multidimensional arrays must have array expressions with matching dimensions".to_string();
     let parts = a.iter().map(|v| if v.is_null() { Err(mismatch()) } else { array_of(v) }).collect::<Result<Vec<_>, _>>()?;
     let (oid, inner, _) = &parts[0];
-    if parts.iter().any(|(_, dims, _)| dims != inner) {
+    let mut lower = array_lower_of(&a[0]);
+    if parts.iter().any(|(_, dims, _)| dims != inner) || a.iter().any(|v| array_lower_of(v) != lower) {
         return Err(mismatch());
     }
     if inner.len() >= 6 {
@@ -1399,7 +1961,8 @@ fn array_nested(a: &[Value]) -> Result<Value, String> {
     let mut dims = vec![parts.len()];
     dims.extend(inner);
     let elements: Vec<Option<&[u8]>> = parts.iter().flat_map(|(_, _, e)| e.iter().copied()).collect();
-    Ok(data(codec::build_array_dims(oid, &dims, elements.into_iter()), DbType::ARRAY))
+    lower.insert(0, 1);
+    Ok(data(codec::with_array_lower(codec::build_array_dims(oid, &dims, elements.into_iter()), &lower), DbType::ARRAY))
 }
 
 // ---------------------------------------------------------------------------
@@ -1503,6 +2066,43 @@ fn jsonb_set_lax(a: &[Value]) -> Result<Value, String> {
     ))
 }
 
+/// `document[k1][k2] = value`.
+fn jsonb_assign(a: &[Value]) -> Result<Value, String> {
+    let value = match &a[2] {
+        // A NULL is the document `null`.
+        v if v.is_null() => jsonb::encode_text("null")?,
+        v @ Value::Data { db_type: DbType::JSONB | DbType::JSONTEXT | DbType::JSON, .. } => jsonb_of(v)?,
+        Value::Data { bytes, db_type } => {
+            let of = match db_type {
+                DbType::ARRAY => {
+                    let element = codec::array_element_type(bytes);
+                    format!("{}[]", element.as_ref().map_or("text", codec::pg_input_type_name))
+                }
+                t => codec::pg_input_type_name(t).to_string(),
+            };
+            return Err(format!(
+                "subscripted assignment to \"{}\" requires type jsonb but expression is of type {of}",
+                text_of(&a[1])
+            ));
+        }
+        Value::Null => return Ok(Value::Null),
+    };
+    let mut steps = Vec::with_capacity(a.len() - 3);
+    for step in &a[3..] {
+        match step {
+            v if v.is_null() => return Err("jsonb subscript in assignment must not be null".to_string()),
+            Value::Data { db_type: t @ (DbType::DECIMAL | DbType::F32 | DbType::F64 | DbType::BOOL), .. } => {
+                return Err(format!("subscript type {} is not supported", codec::pg_input_type_name(t)));
+            }
+            v => steps.push(text_of(v)),
+        }
+    }
+    // A missing document is an array for a number, an object for a name.
+    let number = crate::core::rql::expr::as_i64(&a[3]).is_some();
+    let doc = if a[0].is_null() { jsonb::encode_text(if number { "[]" } else { "{}" })? } else { jsonb_of(&a[0])? };
+    Ok(data(jsonb::assign_path(&doc, &steps, &value)?, DbType::JSONB))
+}
+
 fn path_of(v: &Value) -> Result<std::sync::Arc<jsonpath::JsonPath>, String> {
     jsonpath::cached(&text_of(v))
 }
@@ -1588,17 +2188,59 @@ fn repeats_a_key(text: &str) -> bool {
     false
 }
 
+fn is_there(count: &Value) -> bool {
+    !count.is_null() && text_of(count) != "0"
+}
+
+/// The fields of a row value as one text, the same for two rows exactly when
+/// each field of one equals the other's or both are NULL. A field's length
+/// stands before it, so that no field's text reads as two.
+fn row_key(a: &[Value]) -> Result<Value, String> {
+    use std::fmt::Write;
+    let mut out = String::new();
+    for value in a {
+        let Value::Data { bytes, db_type } = value else {
+            out.push('n');
+            continue;
+        };
+        if *db_type == DbType::DECIMAL {
+            // 1.50 is 1.5, by its digits: a cell need not say its scale.
+            let text = text_of(value);
+            let text = if text.contains('.') { text.trim_end_matches('0').trim_end_matches('.') } else { text.as_str() };
+            let text = if text == "-0" { "0" } else { text };
+            let _ = write!(out, "t{}:{text}", text.len());
+            continue;
+        }
+        let key = codec::computed_equality_key(db_type, bytes);
+        match std::str::from_utf8(&key) {
+            Ok(text) => {
+                let _ = write!(out, "t{}:{text}", text.len());
+            }
+            Err(_) => {
+                let _ = write!(out, "h{}:", key.len());
+                for b in key.iter() {
+                    let _ = write!(out, "{b:02x}");
+                }
+            }
+        }
+    }
+    Ok(text_value(out))
+}
+
 /// `row_to_json(row(…))`: the names and values in turn, written tight.
-fn record_json(a: &[Value]) -> Result<Value, String> {
+fn record_json(a: &[Value], between: &str) -> Result<Value, String> {
     let fields =
         a.chunks(2).map(|p| Ok(format!("{}:{}", json_string(&text_of(&p[0])), json_of(&p[1])?))).collect::<Result<Vec<_>, String>>()?;
-    Ok(data(format!("{{{}}}", fields.join(",")).into_bytes(), DbType::JSONTEXT))
+    Ok(data(format!("{{{}}}", fields.join(between)).into_bytes(), DbType::JSONTEXT))
 }
 
 /// `json_object_agg` and its like from the keys' array and the values':
 /// `(null key's error, unique, keys, values)`.
 fn object_agg(a: &[Value], binary: bool) -> Result<Value, String> {
     let unique = bool_argument(&a[1])?;
+    // The values are JSON already (`array_agg(to_json(v))`): an array of
+    // `json`, of arrays or of rows has no other way to say what it holds.
+    // Or booleans, which `more_syntax::json_value` leaves as they are.
     let ((_, _, keys), (oid, _, values)) = (array_of(&a[2])?, array_of(&a[3])?);
     let mut seen = std::collections::HashSet::new();
     let mut out = String::from("{");
@@ -1611,7 +2253,11 @@ fn object_agg(a: &[Value], binary: bool) -> Result<Value, String> {
         out.push_str(if i > 0 { ", " } else { " " });
         out.push_str(&json_string(&String::from_utf8_lossy(k)));
         out.push_str(" : ");
-        out.push_str(&element_json(oid, v));
+        if oid == 16 {
+            out.push_str(&element_json(oid, v));
+        } else {
+            out.push_str(&v.map_or(std::borrow::Cow::Borrowed("null"), String::from_utf8_lossy));
+        }
     }
     out.push_str(" }");
     Ok(if binary { data(jsonb::encode_text(&out)?, DbType::JSONB) } else { data(out.into_bytes(), DbType::JSONTEXT) })
@@ -2027,6 +2673,141 @@ fn point_of(v: &Value) -> Result<(f64, f64), String> {
         other => pg_types::parse_point(&text_of(other)).ok_or_else(|| format!("invalid input syntax for type point: \"{}\"", text_of(other)))?,
     };
     pg_types::geometry_points(&DbType::POINT, &raw).and_then(|p| p.first().copied()).ok_or("could not read the point".to_string())
+}
+
+/// `__rdb_ci_spell(text, part, accents)`: `text` with each place that is
+/// `part` under a case-insensitive collation written as `part` is, so that a
+/// search by the bytes finds it (`collated::searched`).
+fn spelled_as(a: &[Value]) -> Result<Value, String> {
+    if a[0].is_null() || a[1].is_null() {
+        return Ok(a[0].clone());
+    }
+    Ok(text_value(crate::core::rql::collation::spelled(&text_of(&a[0]), &text_of(&a[1]), strength_said(&a[2]))))
+}
+
+/// `__rdb_ci_spell_array(array, value, accents)`: `array` with each element
+/// that is `value` under a case-insensitive collation written as `value` is
+/// (`collated::searched_array`).
+fn spelled_elements(a: &[Value]) -> Result<Value, String> {
+    let (false, false, Ok((oid, dims, elements))) = (a[0].is_null(), a[1].is_null(), array_of(&a[0])) else {
+        return Ok(a[0].clone());
+    };
+    let strength = strength_said(&a[2]);
+    let value = element_text(&a[1]).into_bytes();
+    let key = crate::core::rql::collation::key_bytes(&value, strength);
+    let is_it = |e: &[u8]| e != value.as_slice() && crate::core::rql::collation::key_bytes(e, strength) == key;
+    if !elements.iter().flatten().any(|e| is_it(*e)) {
+        return Ok(a[0].clone());
+    }
+    let spelled = elements.iter().map(|e| e.map(|e| if is_it(e) { value.as_slice() } else { e }));
+    Ok(placed_as(codec::build_array_dims(oid, &dims, spelled), &a[0]))
+}
+
+fn strength_said(tag: &Value) -> crate::core::rql::collation::Strength {
+    match text_of(tag).as_str() {
+        "accents" => crate::core::rql::collation::Strength::CaseAccentInsensitive,
+        _ => crate::core::rql::collation::Strength::CaseInsensitive,
+    }
+}
+
+/// The array `a[0]` with each element's text as the key it compares by under
+/// the collation `a[1]` says.
+fn keys_of(a: &[Value]) -> Result<Value, String> {
+    let (oid, dims, elements) = array_of(&a[0])?;
+    let strength = strength_said(&a[1]);
+    let keys: Vec<Option<Vec<u8>>> =
+        elements.iter().map(|e| e.map(|e| crate::core::rql::collation::key_bytes(e, strength))).collect();
+    Ok(data(
+        codec::build_array_dims(oid, if keys.is_empty() { &[] } else { &dims }, keys.iter().map(|k| k.as_deref())),
+        DbType::ARRAY,
+    ))
+}
+
+/// `value op ANY (array)`, or `ALL`, for the operators that match a pattern.
+/// No element decides it for a value that is NULL too, as in PostgreSQL.
+fn matches_of(a: &[Value]) -> Result<Value, String> {
+    if a[1].is_null() {
+        return Ok(Value::Null);
+    }
+    let tag = text_of(&a[2]);
+    let Some((operator, quantifier)) = tag.rsplit_once(' ') else {
+        return Err("__rdb_matches takes an operator and ANY or ALL".to_string());
+    };
+    let all = quantifier == "ALL";
+    let Ok((oid, _, elements)) = array_of(&a[1]) else {
+        return Err("op ANY/ALL (array) requires array on right side".to_string());
+    };
+    if elements.is_empty() {
+        return Ok(bool_value(all));
+    }
+    let (negated, like, fold) = match operator {
+        "LIKE" => (false, true, false),
+        "NOT LIKE" => (true, true, false),
+        "ILIKE" => (false, true, true),
+        "NOT ILIKE" => (true, true, true),
+        "~" => (false, false, false),
+        "!~" => (true, false, false),
+        "~*" => (false, false, true),
+        "!~*" => (true, false, true),
+        other => return Err(format!("operator {other} is not supported with ANY/ALL")),
+    };
+    if let Some(element) = codec::element_type_of_oid(oid).filter(|t| !matches!(t, DbType::STRING | DbType::CHAR | DbType::BPCHAR(_))) {
+        let sign = match operator {
+            "LIKE" => "~~",
+            "NOT LIKE" => "!~~",
+            "ILIKE" => "~~*",
+            "NOT ILIKE" => "!~~*",
+            other => other,
+        };
+        return Err(format!("operator does not exist: text {sign} {}", codec::pg_input_type_name(&element)));
+    }
+    if a[0].is_null() {
+        return Ok(Value::Null);
+    }
+    let value = if like && fold { pg_lower(&text_of(&a[0])) } else { text_of(&a[0]) };
+    let mut unknown = false;
+    for element in elements {
+        let Some(element) = element else {
+            unknown = true;
+            continue;
+        };
+        let pattern = String::from_utf8_lossy(element);
+        let found = if like {
+            if pattern.bytes().rev().take_while(|b| *b == b'\\').count() % 2 == 1 {
+                return Err("LIKE pattern must not end with escape character".to_string());
+            }
+            let folded = if fold { std::borrow::Cow::Owned(pg_lower(&pattern)) } else { pattern };
+            crate::core::row::common::like_match(value.as_bytes(), folded.as_bytes(), false)
+        } else {
+            let re = crate::core::rql::pg_regex::compile_cached(&pattern, if fold { "i" } else { "" }).map_err(|e| e.message())?;
+            match re.matches(&value) {
+                Some(found) => found,
+                None => {
+                    let what = "a locale-dependent class or case-insensitivity over a non-ASCII value".to_string();
+                    return Err(crate::core::rql::pg_regex::PgRegexError::Unsupported(what).message());
+                }
+            }
+        };
+        if (found != negated) != all {
+            return Ok(bool_value(!all));
+        }
+    }
+    Ok(if unknown { Value::Null } else { bool_value(all) })
+}
+
+/// The value that goes furthest `towards` one end under the collation the
+/// last argument says: the first of equal ones, a NULL left out.
+fn furthest(a: &[Value], towards: std::cmp::Ordering) -> Value {
+    let Some((tag, values)) = a.split_last() else { return Value::Null };
+    let strength = strength_said(tag);
+    let mut best: Option<(Vec<u8>, &Value)> = None;
+    for value in values.iter().filter(|v| !v.is_null()) {
+        let key = crate::core::rql::collation::key_bytes(text_of(value).as_bytes(), strength);
+        if best.as_ref().is_none_or(|(held, _)| key.cmp(held) == towards) {
+            best = Some((key, value));
+        }
+    }
+    best.map_or(Value::Null, |(_, value)| value.clone())
 }
 
 pub(super) fn point_distance(a: &[Value]) -> Result<Value, String> {

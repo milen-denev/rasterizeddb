@@ -193,7 +193,8 @@ fn shape(spec: &Spec, args: &[Vec<u8>]) -> Shape {
         SetNx | Incr | Decr | IncrBy | DecrBy | Append | StrLen | SetRange | SetBit | GetBit | BitCount | Del
         | Unlink | Exists | Touch | Expire | PExpire | ExpireAt | PExpireAt | Ttl | PTtl | ExpireTime
         | PExpireTime | Persist | RenameNx | Copy | DbSize | HSet | HSetNx | HDel | HExists | HLen
-        | HIncrBy | HStrLen | LPush | RPush | LPushX | RPushX | LLen | LRem | LInsert | LPos | SAdd | SRem
+        | HIncrBy | HStrLen | HExpire | HPExpire | HExpireAt | HPExpireAt | HTtl | HPTtl | HExpireTime
+        | HPExpireTime | HPersist | LPush | RPush | LPushX | RPushX | LLen | LRem | LInsert | LPos | SAdd | SRem
         | SIsMember | SMIsMember | SCard | SInterStore | SUnionStore | SDiffStore | SInterCard | SMove
         | ZRem | ZCard | ZCount | ZLexCount | ZRemRangeByRank | ZRemRangeByScore | ZRemRangeByLex
         | ZUnionStore | ZInterStore | ZDiffStore | Publish | LastSave | MSetNx | Move => Shape::Value(Kind::Int),
@@ -218,6 +219,7 @@ fn shape(spec: &Spec, args: &[Vec<u8>]) -> Shape {
         SScan => Shape::Scan(ScanKind::Members),
         ZScan => Shape::Scan(ScanKind::MemberScores),
         Info => Shape::Info,
+        SlowLog if args.get(1).is_some_and(|a| eq(a, b"LEN")) => Shape::Value(Kind::Int),
         _ => Shape::Value(Kind::Text),
     }
 }
@@ -307,6 +309,10 @@ pub async fn execute(sql: &str, handle: &super::KvCacheHandle, process_admin: bo
     }
 }
 
+/// A statement that reached the stores as they were written for the last
+/// time: what it did may not be there after the restart.
+const STOPPING: &str = "57P01: the server is stopping, and a key/value write now may not be kept";
+
 async fn run(sql: &str, handle: &super::KvCacheHandle, process_admin: bool) -> Result<Vec<Vec<Cell>>, String> {
     let (args, binary) = statement(sql)?;
     let (spec, shape) = plan(&args)?;
@@ -315,6 +321,16 @@ async fn run(sql: &str, handle: &super::KvCacheHandle, process_admin: bool) -> R
             "permission denied: KV {} administers the server",
             spec.name.to_ascii_uppercase()
         ));
+    }
+    let about_keys = !matches!(
+        spec.cmd,
+        Cmd::Info | Cmd::Config | Cmd::Command | Cmd::SlowLog | Cmd::LastSave | Cmd::Publish | Cmd::PubSubCmd
+    );
+    if about_keys {
+        handle.loaded().await;
+        if handle.closing() {
+            return Err(STOPPING.into());
+        }
     }
     let refs: Vec<&[u8]> = args.iter().map(|a| a.as_slice()).collect();
     let mut out = if spec.is(commands::WRITE) { Collect::default() } else { Collect::bounded() };
@@ -373,6 +389,9 @@ async fn run(sql: &str, handle: &super::KvCacheHandle, process_admin: bool) -> R
                 }
             }
         }
+    }
+    if about_keys && handle.closing() {
+        return Err(STOPPING.into());
     }
     if let Some(e) = out.refused() {
         return Err(e);
@@ -600,9 +619,6 @@ fn encode_rows(rows: Vec<Vec<Cell>>) -> Vec<u8> {
         let row = Row {
             position: 0,
             columns,
-            #[cfg(feature = "enable_long_row")]
-            length: length as u64,
-            #[cfg(not(feature = "enable_long_row"))]
             length: length as u32,
         };
         row.extend_serialized(&mut out);
