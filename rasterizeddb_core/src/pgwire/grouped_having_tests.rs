@@ -115,3 +115,33 @@ async fn a_declared_numeric_past_38_digits_stores_them() {
         ["12345678901234567890123456789012345678901234.5678901234"]
     );
 }
+
+/// `mode()` and the percentiles beside a HAVING that is read as a filter over
+/// the groups: what they are ordered by goes with them (1.3.0 left it behind
+/// and refused the statement).
+#[tokio::test(flavor = "multi_thread")]
+async fn an_ordered_set_aggregate_beside_a_having_with_a_case() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE osh (k text, v int, name text)").await;
+    ok(&db, &mut s, "INSERT INTO osh VALUES ('a',6,'x'),('a',7,'y'),('a',8,'y'),('b',1,'z')").await;
+    let having = "HAVING sum(CASE WHEN v >= 5 THEN 1 ELSE 0 END) > 0";
+    for (q, want) in [
+        (format!("SELECT k, mode() WITHIN GROUP (ORDER BY name) FROM osh GROUP BY 1 {having}"), vec!["a|y"]),
+        (format!("SELECT k, mode() WITHIN GROUP (ORDER BY CASE WHEN v >= 5 THEN name END) FROM osh GROUP BY k {having}"), vec!["a|y"]),
+        (format!("SELECT k, percentile_cont(0.5) WITHIN GROUP (ORDER BY v) FROM osh GROUP BY k {having}"), vec!["a|7"]),
+        (format!("SELECT k, percentile_disc(0) WITHIN GROUP (ORDER BY v DESC) FROM osh GROUP BY k {having}"), vec!["a|8"]),
+        (format!("SELECT k, mode() WITHIN GROUP (ORDER BY name) FILTER (WHERE v < 7) FROM osh GROUP BY k {having}"), vec!["a|x"]),
+        (format!("SELECT k FROM osh GROUP BY k {having} AND mode() WITHIN GROUP (ORDER BY name) = 'y'"), vec!["a"]),
+        (format!("SELECT mode() WITHIN GROUP (ORDER BY name) FROM osh {having}"), vec!["y"]),
+        (format!("SELECT * FROM (SELECT k, mode() WITHIN GROUP (ORDER BY name) AS m FROM osh GROUP BY 1 {having}) q"), vec!["a|y"]),
+        (
+            "SELECT k FROM osh GROUP BY k HAVING sum(CASE WHEN v >= 5 THEN 1 ELSE 0 END) >= 0 ORDER BY mode() WITHIN GROUP (ORDER BY name) DESC".to_string(),
+            vec!["b", "a"],
+        ),
+    ] {
+        assert_eq!(texts(pg_rows(&db, &mut s, &q).await), want, "{q}");
+    }
+    ok(&db, &mut s, &format!("CREATE VIEW oshv AS SELECT k, mode() WITHIN GROUP (ORDER BY name) AS m FROM osh GROUP BY k {having}")).await;
+    assert_eq!(texts(pg_rows(&db, &mut s, "SELECT * FROM oshv").await), ["a|y"]);
+}

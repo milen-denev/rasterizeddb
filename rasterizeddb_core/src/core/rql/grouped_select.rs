@@ -207,6 +207,10 @@ pub(crate) fn having_as_filter(sql: &str, database: &Database) -> Option<String>
     if !crate::core::sql_scan::contains_ignore_ascii_case(sql, b"having") {
         return None;
     }
+    // `mode() WITHIN GROUP (ORDER BY x)` as the one call it is: an aggregate is
+    // taken up to its closing parenthesis, and lost what it is ordered by.
+    let ordered = crate::core::sql_scan::within_group(sql);
+    let sql = ordered.as_ref();
     const SETS: &[&str] = &["UNION", "INTERSECT", "EXCEPT"];
     let mut text: Option<String> = None;
     // Innermost first; each rewritten leaves one `HAVING` less.
