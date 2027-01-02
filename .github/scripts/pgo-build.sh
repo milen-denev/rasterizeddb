@@ -34,6 +34,23 @@
 # for BOLT, llvm-bolt on PATH or in $LLVM_BOLT.
 set -euo pipefail
 
+# On a GitHub Linux runner the build gets a memory group of its own, 2.5 GB
+# short of the machine. The 1.3.0 server's compile jumps to all 16 GB of a
+# runner within a minute, and BOLT's pass over it peaks at 36 GB. Without a
+# limit that pushes the runner's own agent out of memory too, and GitHub ends
+# a job whose agent is silent ("the hosted runner lost communication").
+# Inside the group only the build swaps.
+if [ "${GITHUB_ACTIONS:-}" = true ] && [ "$(uname -s)" = Linux ]; then
+  group=/sys/fs/cgroup/release-build
+  limit_mb=$(( $(awk '/^MemTotal/ {print $2}' /proc/meminfo) / 1024 - 2560 ))
+  if sudo mkdir -p "$group" && echo "${limit_mb}M" | sudo tee "$group/memory.max" >/dev/null \
+    && echo $$ | sudo tee "$group/cgroup.procs" >/dev/null; then
+    echo "the build may use ${limit_mb} MB of memory, and swap beyond that"
+  else
+    echo "::warning::no memory group: the build may starve the runner"
+  fi
+fi
+
 TARGET="${1:?usage: pgo-build.sh <target triple> [--no-bolt]}"
 BOLT=1
 if [ "${2:-}" = "--no-bolt" ]; then BOLT=0; fi
